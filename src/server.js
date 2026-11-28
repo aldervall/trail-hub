@@ -7,6 +7,7 @@ import { bootstrapInitialAdmin, hasAnyUsers } from './auth.js';
 import { handleApiRequest } from './api.js';
 import { createMcpHandler } from './mcp.js';
 import { createOidcHandler } from './oidc.js';
+import { createLiveHub } from './live.js';
 import { sendJson, sendText, serveStaticFile } from './http-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -23,7 +24,8 @@ export function createApp(overrides = {}) {
   const db = openDatabase(config.dbPath);
   bootstrapInitialAdmin(db, config);
 
-  const handleMcp = createMcpHandler(db, config);
+  const liveHub = createLiveHub(db);
+  const handleMcp = createMcpHandler(db, config, liveHub);
   const oidcHandler = createOidcHandler(db, config, overrides.fetchImpl || fetch);
   const startedAt = Date.now();
 
@@ -60,7 +62,16 @@ export function createApp(overrides = {}) {
 
     // REST API
     if (path.startsWith('/api/v1/')) {
-      return handleApiRequest(db, config, req, res, url, oidcHandler, overrides.fetchImpl || fetch);
+      return handleApiRequest(
+        db,
+        config,
+        req,
+        res,
+        url,
+        oidcHandler,
+        overrides.fetchImpl || fetch,
+        liveHub,
+      );
     }
 
     // Uploaded brand assets
@@ -72,6 +83,9 @@ export function createApp(overrides = {}) {
 
     // Static web UI
     if (req.method === 'GET') {
+      if (path === '/tv' || path === '/tv/') {
+        if (serveStaticFile(res, PUBLIC_DIR, 'tv.html')) return;
+      }
       const rel = path === '/' ? 'index.html' : path.slice(1);
       if (serveStaticFile(res, PUBLIC_DIR, rel)) return;
       // SPA fallback
@@ -87,7 +101,9 @@ export function createApp(overrides = {}) {
     server,
     db,
     config,
+    liveHub,
     close() {
+      liveHub.close();
       return new Promise((resolve) => {
         server.close(() => {
           try {

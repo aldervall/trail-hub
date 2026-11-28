@@ -28,6 +28,11 @@ const state = {
   teams: [],
   users: [],
   graphView: null,
+  liveEvents: [],
+  liveSource: null,
+  liveConnected: false,
+  tvMode: false,
+  liveAutoFollow: true,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -68,7 +73,27 @@ async function api(path, opts = {}) {
 
 // ---------------- AUTH & BOOTSTRAP ----------------
 
+async function exchangeHashTokenIfPresent() {
+  const hash = window.location.hash.replace(/^#/, '');
+  if (!hash) return;
+  const params = new URLSearchParams(hash);
+  const token = params.get('token');
+  if (!token) return;
+  params.delete('token');
+  const nextHash = params.toString() ? `#${params.toString()}` : '';
+  window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+  try {
+    await fetch('/api/v1/auth/token-cookie', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    /* ignore; boot() will check auth status */
+  }
+}
+
 async function boot() {
+  await exchangeHashTokenIfPresent();
   const status = await api('/api/v1/auth/status');
   state.publicUrl = status.publicUrl || window.location.origin;
 
@@ -86,6 +111,7 @@ async function boot() {
   initGraphView();
   applyHashNavigation();
   await refreshActiveTab();
+  connectLiveStream();
 }
 
 function showAuthGate(isSetup, oidc = null) {
@@ -183,12 +209,26 @@ async function loadWorkspaces(selectSlug = null) {
 
   state.activeWorkspace = target;
   if (target) sel.value = target.slug;
+  syncTvWorkspaceSelect();
+}
+
+function syncTvWorkspaceSelect() {
+  const tvSel = $('tvWorkspaceSelect');
+  if (!tvSel) return;
+  tvSel.innerHTML = [
+    `<option value="all">All Projects (Live)</option>`,
+    ...state.workspaces.map(
+      (w) => `<option value="${esc(w.slug)}">${esc(w.name)} (${w.learning_count}m)</option>`,
+    ),
+  ].join('');
+  tvSel.value = $('graphAllWs')?.checked ? 'all' : state.activeWorkspace?.slug || 'all';
 }
 
 $('workspaceSelect').addEventListener('change', async (e) => {
   state.activeWorkspace = state.workspaces.find((w) => w.slug === e.target.value) || null;
   state.activeDeck = null;
   state.activeSlideIndex = 0;
+  connectLiveStream();
   await refreshActiveTab();
 });
 
@@ -208,18 +248,36 @@ function switchTab(tab) {
 
 function applyHashNavigation() {
   const hash = window.location.hash.replace(/^#/, '');
-  if (!hash) return;
   const params = new URLSearchParams(hash);
   const w = params.get('w');
   const tab = params.get('tab');
+  const pairCode = params.get('pair');
+  const isLivePath = window.location.pathname === '/live';
+  const wantTv = isLivePath || params.get('tv') === '1';
+  const wantAll = params.get('all') === '1';
+
+  if (pairCode) {
+    setTimeout(() => openPairTvModal(pairCode), 120);
+  }
+
   if (w && state.workspaces.some((x) => x.slug === w)) {
     state.activeWorkspace = state.workspaces.find((x) => x.slug === w);
     $('workspaceSelect').value = w;
   }
+  if (wantAll) {
+    $('graphAllWs').checked = true;
+  }
+  if (wantTv) {
+    state.activeTab = 'graph';
+    document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'graph'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-graph'));
+    setTvMode(true);
+    return;
+  }
   if (tab && ['graph', 'memories', 'brand', 'slides', 'connect'].includes(tab)) {
     state.activeTab = tab;
     document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-graph` ? false : p.id === `tab-${tab}`));
   }
 }
 
@@ -323,7 +381,10 @@ function initGraphView() {
   });
 
   $('graphSearch').addEventListener('input', (e) => state.graphView.setSearch(e.target.value));
-  $('graphAllWs').addEventListener('change', loadGraph);
+  $('graphAllWs').addEventListener('change', () => {
+    connectLiveStream();
+    loadGraph();
+  });
   $('graphShowTags').addEventListener('change', loadGraph);
   $('graphFreezeBtn').addEventListener('click', () => {
     const next = !state.graphView.frozen;
@@ -334,6 +395,57 @@ function initGraphView() {
   $('graphZoomIn').addEventListener('click', () => state.graphView.zoomBy(1.25));
   $('graphZoomOut').addEventListener('click', () => state.graphView.zoomBy(0.8));
   $('graphAddMemBtn').addEventListener('click', () => openMemoryModal());
+  $('graphTvBtn').addEventListener('click', () => setTvMode(true));
+  $('graphCopyTvBtn').addEventListener('click', () => openCopyTvLinkModal());
+  $('pairTvBtn')?.addEventListener('click', () => openPairTvModal());
+  $('tvWorkspaceSelect')?.addEventListener('change', async (e) => {
+    const val = e.target.value;
+    if (val === 'all') {
+      $('graphAllWs').checked = true;
+    } else {
+      $('graphAllWs').checked = false;
+      const found = state.workspaces.find((w) => w.slug === val);
+      if (found) {
+        state.activeWorkspace = found;
+        $('workspaceSelect').value = found.slug;
+      }
+    }
+    connectLiveStream();
+    await loadGraph();
+  });
+
+  $('tvExitBtn').addEventListener('click', () => setTvMode(false));
+  $('tvFitBtn').addEventListener('click', () => state.graphView.fitToScreen());
+  $('tvAllWsBtn').addEventListener('click', () => {
+    $('graphAllWs').checked = !$('graphAllWs').checked;
+    connectLiveStream();
+    loadGraph();
+  });
+  $('tvAutoFollowBtn').addEventListener('click', () => {
+    state.liveAutoFollow = !state.liveAutoFollow;
+    state.graphView.setAutoFollow(state.tvMode && state.liveAutoFollow);
+    $('tvAutoFollowBtn').classList.toggle('active', state.liveAutoFollow);
+    $('tvAutoFollowBtn').textContent = `Auto-Follow: ${state.liveAutoFollow ? 'ON' : 'OFF'}`;
+  });
+  $('tvLayoutBtn').addEventListener('click', () => {
+    const next = state.graphView.layout === 'constellation' ? 'orbit' : 'constellation';
+    state.graphView.setLayout(next);
+    $('layoutConstellationBtn').classList.toggle('active', next === 'constellation');
+    $('layoutOrbitBtn').classList.toggle('active', next === 'orbit');
+    $('tvLayoutBtn').textContent = next === 'orbit' ? 'Constellation' : 'Orbit';
+  });
+  $('tvFullscreenBtn').addEventListener('click', () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.tvMode && $('modalBackdrop').hidden) {
+      setTvMode(false);
+    }
+  });
 
   [$('layoutConstellationBtn'), $('layoutOrbitBtn')].forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -358,9 +470,288 @@ async function loadGraph() {
   const ws = allWs ? 'all' : state.activeWorkspace?.slug || 'all';
   const data = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws)}&tags=${tags}`);
   state.graphData = data;
-  $('graphStats').textContent = `${data.stats.nodeCount} nodes · ${data.stats.edgeCount} links`;
+  const statsText = `${data.stats.nodeCount} nodes · ${data.stats.edgeCount} links`;
+  $('graphStats').textContent = statsText;
+  if ($('tvStats')) $('tvStats').textContent = statsText;
+  syncTvWorkspaceSelect();
+  if ($('tvAllWsBtn')) {
+    $('tvAllWsBtn').classList.toggle('active', allWs);
+    $('tvAllWsBtn').textContent = allWs ? 'All Projects: ON' : 'All Projects';
+  }
   state.graphView.setData(data);
   state.graphView.resize();
+}
+
+// ---------------- LIVE MEMORY STREAM & TV MAP ----------------
+
+function formatTimeAgo(iso) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso || '')) / 1000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ago`;
+}
+
+function toolLabel(event) {
+  if (event.tool === 'check_diff' && Number(event.meta?.conflicts || 0) > 0) return 'CONFLICT';
+  return String(event.tool || 'event').replace(/_/g, ' ').toUpperCase();
+}
+
+function toolBadgeClass(event) {
+  if (event.tool === 'check_diff' && Number(event.meta?.conflicts || 0) > 0) return 'check_diff_conflict';
+  return event.tool || 'get_context';
+}
+
+function setLiveStatus(connected) {
+  state.liveConnected = connected;
+  [
+    [$('liveStatusPill'), $('liveStatusText'), connected ? 'Live' : 'Reconnecting'],
+    [$('tvLivePill'), $('tvLiveText'), connected ? 'LIVE' : 'RECONNECTING'],
+  ].forEach(([pill, label, text]) => {
+    if (!pill || !label) return;
+    pill.classList.toggle('offline', !connected);
+    label.textContent = text;
+  });
+}
+
+function renderTvSpotlight(event) {
+  const el = $('tvSpotlight');
+  if (!el) return;
+  if (!event) {
+    el.innerHTML = `<div class="tv-spotlight-head">
+      <span class="tv-tool-badge idle">WAITING FOR AGENT</span>
+      <span class="muted sm">Code in any connected repo to watch memories light up live</span>
+    </div>`;
+    return;
+  }
+  const hits = Array.isArray(event.meta?.hits) ? event.meta.hits : [];
+  const files = Array.isArray(event.meta?.files) ? event.meta.files : [];
+  el.innerHTML = `
+    <div class="tv-spotlight-head">
+      <span class="tv-tool-badge ${esc(toolBadgeClass(event))}">${esc(toolLabel(event))}</span>
+      <span class="tv-spotlight-actor">${esc(event.actor_name)} · ${esc(event.repo || event.workspace_name || event.workspace_slug)} · ${esc(formatTimeAgo(event.created_at))}</span>
+    </div>
+    ${event.query ? `<div class="tv-spotlight-query">${esc(event.query)}</div>` : ''}
+    ${event.summary ? `<div class="tv-spotlight-summary">${esc(event.summary)}</div>` : ''}
+    ${files.length ? `<div class="live-event-meta">Files: ${esc(files.slice(0, 4).join(', '))}</div>` : ''}
+    ${
+      hits.length
+        ? `<div class="tv-spotlight-hits">${hits
+            .slice(0, 7)
+            .map((h) => `<span class="tv-hit-chip ${esc(h.type || 'learning')}">${esc(h.title)}</span>`)
+            .join('')}</div>`
+        : ''
+    }
+  `;
+}
+
+function renderLiveFeeds() {
+  const events = state.liveEvents || [];
+  if ($('liveEventCount')) {
+    $('liveEventCount').textContent = `${events.length} event${events.length === 1 ? '' : 's'}`;
+  }
+  const buildItems = (list, limit) => {
+    if (!list.length) {
+      return '<div class="muted xs">No live agent calls yet. Ask an agent to code or run <code>get_context</code>.</div>';
+    }
+    return list
+      .slice(0, limit)
+      .map(
+        (ev) => `<button type="button" class="live-event-item" data-event-id="${esc(ev.id)}">
+          <div class="live-event-top">
+            <span class="tv-tool-badge ${esc(toolBadgeClass(ev))}">${esc(toolLabel(ev))}</span>
+            <span class="muted xs">${esc(formatTimeAgo(ev.created_at))}</span>
+          </div>
+          <div class="live-event-summary">${esc(ev.summary || ev.query || ev.tool)}</div>
+          <div class="live-event-meta">${esc(ev.actor_name)} · ${esc(ev.repo || ev.workspace_slug || '')}</div>
+        </button>`,
+      )
+      .join('');
+  };
+
+  const bindClicks = (container) => {
+    if (!container) return;
+    container.querySelectorAll('.live-event-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ev = state.liveEvents.find((x) => x.id === btn.dataset.eventId);
+        if (!ev || !state.graphView) return;
+        state.graphView.triggerLiveEvent(ev);
+        const focusIds = (ev.node_ids || []).filter((id) => !id.startsWith('ws:'));
+        if (focusIds.length) state.graphView.focusNodeSet(focusIds);
+        renderTvSpotlight(ev);
+      });
+    });
+  };
+
+  if ($('liveInspectorFeed')) {
+    $('liveInspectorFeed').innerHTML = buildItems(events, 12);
+    bindClicks($('liveInspectorFeed'));
+  }
+  if ($('tvFeedList')) {
+    $('tvFeedList').innerHTML = buildItems(events, 10);
+    bindClicks($('tvFeedList'));
+  }
+  renderTvSpotlight(events[0] || null);
+}
+
+function connectLiveStream() {
+  if (state.liveSource) {
+    state.liveSource.close();
+    state.liveSource = null;
+  }
+  const allWs = $('graphAllWs')?.checked;
+  const ws = allWs ? 'all' : state.activeWorkspace?.slug || 'all';
+  setLiveStatus(false);
+
+  const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}`);
+  state.liveSource = es;
+
+  es.addEventListener('open', () => setLiveStatus(true));
+  es.addEventListener('error', () => setLiveStatus(false));
+
+  es.addEventListener('hello', (msg) => {
+    setLiveStatus(true);
+    try {
+      const payload = JSON.parse(msg.data);
+      state.liveEvents = payload.history || [];
+      renderLiveFeeds();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('memory_event', async (msg) => {
+    setLiveStatus(true);
+    try {
+      const ev = JSON.parse(msg.data);
+      state.liveEvents = [ev, ...(state.liveEvents || []).filter((x) => x.id !== ev.id)].slice(0, 40);
+      renderLiveFeeds();
+      if (ev.meta?.graphChanged && state.activeTab === 'graph') {
+        await loadGraph();
+      }
+      if (state.graphView) {
+        state.graphView.triggerLiveEvent(ev);
+      }
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+function setTvMode(enabled) {
+  state.tvMode = Boolean(enabled);
+  document.body.classList.toggle('tv-mode', state.tvMode);
+  $('tvHud').hidden = !state.tvMode;
+  if (state.graphView) {
+    state.graphView.setAutoFollow(state.tvMode && state.liveAutoFollow);
+    requestAnimationFrame(() => {
+      state.graphView.resize();
+      setTimeout(() => state.graphView.fitToScreen(), 90);
+    });
+  }
+  const slug = state.activeWorkspace?.slug;
+  const allFlag = $('graphAllWs')?.checked ? '&all=1' : '';
+  if (state.tvMode) {
+    const hash = slug ? `#w=${encodeURIComponent(slug)}&tv=1${allFlag}` : `#tv=1${allFlag}`;
+    window.history.replaceState({}, '', `/live${hash}`);
+  } else if (window.location.pathname === '/live' || window.location.hash.includes('tv=1')) {
+    const hash = slug ? `#w=${encodeURIComponent(slug)}&tab=graph` : '#tab=graph';
+    window.history.replaceState({}, '', `/${hash}`);
+  }
+  renderLiveFeeds();
+}
+
+function openPairTvModal(prefill = '') {
+  openModal(
+    'Pair a TV Display',
+    `<form id="pairTvForm" class="stack sm">
+      <p class="muted sm">Open the <b>Trail Live TV</b> app (or <code>${esc(state.publicUrl || window.location.origin)}/tv</code>) on your TV and enter the 6-character code shown on screen.</p>
+      <label>
+        <span>TV Pairing Code</span>
+        <input id="pairCodeInput" required placeholder="ABC-123" value="${esc(prefill)}" style="text-transform:uppercase;letter-spacing:0.14em;font-family:monospace;font-size:18px" />
+      </label>
+      <div id="pairTvErr" class="error-banner" hidden></div>
+      <div class="row gap-sm">
+        <button type="submit" class="btn primary">Authorize TV</button>
+        <a href="/download/trail-tv.apk" class="btn ghost" download>Download Android TV APK</a>
+      </div>
+    </form>`,
+    (body) => {
+      const form = body.querySelector('#pairTvForm');
+      const input = body.querySelector('#pairCodeInput');
+      const errEl = body.querySelector('#pairTvErr');
+      input.focus();
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errEl.hidden = true;
+        try {
+          const res = await api(`/api/v1/tv/pair/${encodeURIComponent(input.value.trim())}/approve`, {
+            method: 'POST',
+          });
+          closeModal();
+          toast(`TV ${res.code} paired!`);
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.hidden = false;
+        }
+      });
+    },
+  );
+}
+
+function openCopyTvLinkModal() {
+  const slug = state.activeWorkspace?.slug || 'all';
+  const origin = state.publicUrl || window.location.origin;
+  const tvUrl = `${origin}/tv${slug && slug !== 'all' ? `#w=${encodeURIComponent(slug)}` : ''}`;
+  const apkUrl = `${origin}/download/trail-tv.apk`;
+  openModal(
+    'TV Live Map & Android TV App',
+    `<div class="stack sm">
+      <p class="muted sm">Dedicated TV-only view with a simple project dropdown and live memory cascades.</p>
+      <label>
+        <span>Dedicated TV URL (supports Pair TV code)</span>
+        <input id="tvStandardUrl" readonly value="${esc(tvUrl)}" />
+      </label>
+      <label>
+        <span>Android TV APK (for Downloader app / sideload)</span>
+        <input id="tvApkUrl" readonly value="${esc(apkUrl)}" />
+      </label>
+      <div class="row gap-sm" style="flex-wrap:wrap">
+        <button id="copyStdTvBtn" type="button" class="btn primary">Copy TV URL</button>
+        <a href="/download/trail-tv.apk" class="btn ghost" download>Download APK</a>
+        <button id="openPairFromModalBtn" type="button" class="btn ghost">Pair TV Code</button>
+        <button id="genAutoTvBtn" type="button" class="btn ghost">Generate Auto-Login Link</button>
+      </div>
+      <div id="autoTvBox" class="token-reveal" hidden></div>
+    </div>`,
+    (body) => {
+      body.querySelector('#copyStdTvBtn').addEventListener('click', async () => {
+        await navigator.clipboard.writeText(tvUrl);
+        toast('TV Live Map URL copied');
+      });
+      body.querySelector('#openPairFromModalBtn').addEventListener('click', () => {
+        closeModal();
+        openPairTvModal();
+      });
+      body.querySelector('#genAutoTvBtn').addEventListener('click', async () => {
+        const created = await api('/api/v1/tokens', {
+          method: 'POST',
+          body: { name: `TV Live Map (${slug})`, workspace: slug === 'all' ? undefined : slug },
+        });
+        const sep = tvUrl.includes('#') ? '&' : '#';
+        const autoUrl = `${tvUrl}${sep}token=${encodeURIComponent(created.token)}`;
+        const box = body.querySelector('#autoTvBox');
+        box.hidden = false;
+        box.innerHTML = `<b>Auto-login TV URL (token shown once):</b><br/><code>${esc(autoUrl)}</code><div style="margin-top:8px"><button id="copyAutoTvBtn" type="button" class="btn primary sm">Copy Auto-Login Link</button></div>`;
+        box.querySelector('#copyAutoTvBtn').addEventListener('click', async () => {
+          await navigator.clipboard.writeText(autoUrl);
+          toast('Auto-login TV link copied');
+        });
+      });
+    },
+  );
 }
 
 function renderInspector(node, neighbors) {
@@ -369,7 +760,15 @@ function renderInspector(node, neighbors) {
     el.innerHTML = `<div class="inspector-empty">
       <h3>Memory Knowledge Graph</h3>
       <p class="muted">Select any node to inspect its memory, rules, connected files, or link it to other learnings.</p>
+    </div>
+    <div class="live-sidebar-section">
+      <div class="live-sidebar-head">
+        <span>Live Memory Trail</span>
+        <span class="muted xs" id="liveEventCount">0 events</span>
+      </div>
+      <div id="liveInspectorFeed" class="live-feed-list"></div>
     </div>`;
+    renderLiveFeeds();
     return;
   }
 

@@ -70,6 +70,7 @@
       </nav>
 
       <div class="topbar-right">
+        <button id="pairTvBtn" class="btn ghost sm" title="Authorize a TV Live Map display">Pair TV</button>
         <span id="userBadge" class="user-badge"></span>
         <button id="logoutBtn" class="btn ghost sm">Sign out</button>
       </div>
@@ -100,12 +101,15 @@
             <button class="chip active" data-type="deck"><i class="sw sw-deck"></i>Deck</button>
           </div>
           <div class="toolbar-group">
+            <span id="liveStatusPill" class="live-pill" title="Live MCP memory stream"><span class="live-dot"></span><span id="liveStatusText">Live</span></span>
             <span id="graphStats" class="muted sm">0 nodes</span>
             <div class="segmented" role="group" aria-label="Graph layout">
               <button id="layoutConstellationBtn" class="seg-btn active" data-layout="constellation">Constellation</button>
               <button id="layoutOrbitBtn" class="seg-btn" data-layout="orbit">Orbit</button>
             </div>
             <button id="graphFreezeBtn" class="btn ghost sm">Freeze</button>
+            <button id="graphTvBtn" class="btn ghost sm" title="Open full-screen TV Live Map">TV Map</button>
+            <button id="graphCopyTvBtn" class="btn ghost sm" title="Copy shareable TV Live Map link">Copy TV Link</button>
             <button id="graphAddMemBtn" class="btn primary sm">+ Memory</button>
           </div>
         </div>
@@ -124,11 +128,52 @@
               <span><b>Scroll</b> zoom</span>
               <span><b>Click</b> inspect</span>
             </div>
+
+            <!-- TV Live Map HUD (visible when tv=1 / TV Mode is active) -->
+            <div id="tvHud" class="tv-hud" hidden>
+              <div class="tv-hud-top">
+                <div class="tv-brand">
+                  <span class="dot"></span>
+                  <span class="tv-title">Trail Live Map</span>
+                  <select id="tvWorkspaceSelect" class="input sm" aria-label="Choose project live memory stream"></select>
+                  <span id="tvLivePill" class="live-pill"><span class="live-dot"></span><span id="tvLiveText">LIVE</span></span>
+                </div>
+                <div class="tv-controls">
+                  <span id="tvStats" class="tv-stats">0 nodes</span>
+                  <button id="tvAllWsBtn" class="btn ghost xs">All Projects</button>
+                  <button id="tvAutoFollowBtn" class="btn ghost xs active">Auto-Follow: ON</button>
+                  <button id="tvLayoutBtn" class="btn ghost xs">Orbit</button>
+                  <button id="tvFitBtn" class="btn ghost xs">Fit</button>
+                  <button id="tvFullscreenBtn" class="btn ghost xs">Fullscreen</button>
+                  <button id="tvExitBtn" class="btn ghost xs">Exit TV</button>
+                </div>
+              </div>
+
+              <div class="tv-hud-bottom">
+                <div id="tvSpotlight" class="tv-spotlight">
+                  <div class="tv-spotlight-head">
+                    <span class="tv-tool-badge idle">WAITING FOR AGENT</span>
+                    <span class="muted sm">Code in any connected repo to watch memories light up live</span>
+                  </div>
+                </div>
+                <div class="tv-feed-panel">
+                  <div class="tv-feed-title">Live Memory Trail</div>
+                  <div id="tvFeedList" class="tv-feed-list"></div>
+                </div>
+              </div>
+            </div>
           </div>
           <aside class="inspector" id="graphInspector">
             <div class="inspector-empty">
               <h3>Memory Knowledge Graph</h3>
               <p class="muted">Select any node to inspect its memory, rules, connected files, or link it to other learnings.</p>
+            </div>
+            <div class="live-sidebar-section">
+              <div class="live-sidebar-head">
+                <span>Live Memory Trail</span>
+                <span class="muted xs" id="liveEventCount">0 events</span>
+              </div>
+              <div id="liveInspectorFeed" class="live-feed-list"></div>
             </div>
           </aside>
         </div>

@@ -228,6 +228,33 @@ export function openDatabase(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_ai_usage_ws ON ai_usage(workspace_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS memory_events (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      actor_name TEXT NOT NULL DEFAULT '',
+      tool TEXT NOT NULL,
+      query TEXT NOT NULL DEFAULT '',
+      repo TEXT NOT NULL DEFAULT '',
+      node_ids_json TEXT NOT NULL DEFAULT '[]',
+      summary TEXT NOT NULL DEFAULT '',
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_memory_events_ws ON memory_events(workspace_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS tv_pairings (
+      code TEXT PRIMARY KEY,
+      secret_hash TEXT NOT NULL,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tv_pairings_exp ON tv_pairings(expires_at);
   `);
 
   // Safe idempotent column migrations for existing trail.db files

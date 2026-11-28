@@ -32,6 +32,28 @@ const EDGE_COLORS = {
 
 const DIRECTIONAL_EDGES = new Set(['replaces', 'depends_on', 'derived_from']);
 
+const TOOL_COLORS = {
+  get_context: '#38bdf8',
+  search_learnings: '#22d3ee',
+  check_diff: '#f59e0b',
+  check_diff_conflict: '#ef4444',
+  save_learning: '#10b981',
+  update_learning: '#34d399',
+  delete_learning: '#fb7185',
+  link_memory: '#818cf8',
+  use_skill: '#a855f7',
+  edit_skill: '#a855f7',
+  finish_skill: '#34d399',
+  get_brand: '#ec4899',
+  make_collateral: '#ec4899',
+  save_deck: '#f472b6',
+  team_overview: '#38bdf8',
+  trail_ask: '#38bdf8',
+  file_edit: '#f59e0b',
+  test_pulse: '#22d3ee',
+  live_activity: '#38bdf8',
+};
+
 function roundRectPath(ctx, x, y, w, h, r) {
   const rad = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
@@ -105,6 +127,13 @@ export class MemoryGraphView {
     this.tickCount = 0;
     this.pendingFit = false;
 
+    // Live memory activity state
+    this.nodePulses = new Map();
+    this.livePackets = [];
+    this.autoFollow = false;
+    this.tvDisplay = false;
+    this.autoFollowResetTimer = null;
+
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas.parentElement);
     this.resize();
@@ -114,12 +143,18 @@ export class MemoryGraphView {
 
   resize() {
     const rect = this.canvas.parentElement.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDpr = this.tvDisplay ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     this.width = Math.max(300, rect.width);
     this.height = Math.max(240, rect.height);
     this.canvas.width = Math.floor(this.width * dpr);
     this.canvas.height = Math.floor(this.height * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  setTvDisplayMode(val) {
+    this.tvDisplay = Boolean(val);
+    this.resize();
   }
 
   setData(graph) {
@@ -288,6 +323,153 @@ export class MemoryGraphView {
   setFrozen(val) {
     this.frozen = val;
     if (!val) this.energy = 0.6;
+  }
+
+  setAutoFollow(val) {
+    this.autoFollow = Boolean(val);
+    if (!this.autoFollow && this.autoFollowResetTimer) {
+      clearTimeout(this.autoFollowResetTimer);
+      this.autoFollowResetTimer = null;
+    }
+  }
+
+  getActivePulse(nodeId, nowMs = performance.now()) {
+    const p = this.nodePulses.get(nodeId);
+    if (!p) return null;
+    if (nowMs >= p.expiresAt) {
+      this.nodePulses.delete(nodeId);
+      return null;
+    }
+    return p;
+  }
+
+  focusNodeSet(nodeIds) {
+    const targets = (nodeIds || [])
+      .map((id) => this.nodeMap.get(id))
+      .filter((n) => n && this.isVisible(n));
+    if (!targets.length) return;
+    if (targets.length === 1) {
+      this.targetCamera = {
+        x: -targets[0].x * 1.05,
+        y: -targets[0].y * 1.05,
+        zoom: Math.max(this.camera.zoom, 1.05),
+      };
+      return;
+    }
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
+    for (const n of targets) {
+      minX = Math.min(minX, n.x - n.radius - 70);
+      maxX = Math.max(maxX, n.x + n.radius + 70);
+      minY = Math.min(minY, n.y - n.radius - 60);
+      maxY = Math.max(maxY, n.y + n.radius + 75);
+    }
+    const bw = Math.max(220, maxX - minX);
+    const bh = Math.max(200, maxY - minY);
+    const pad = 72;
+    const zoom = Math.max(
+      0.52,
+      Math.min(1.35, Math.min((this.width - pad * 2) / bw, (this.height - pad * 2) / bh)),
+    );
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    this.targetCamera = { x: -cx * zoom, y: -cy * zoom, zoom };
+  }
+
+  triggerLiveEvent(event) {
+    if (!event) return;
+    const now = performance.now();
+    const isConflict = event.tool === 'check_diff' && Number(event.meta?.conflicts || 0) > 0;
+    const color = isConflict
+      ? TOOL_COLORS.check_diff_conflict
+      : TOOL_COLORS[event.tool] || '#38bdf8';
+    const rawIds = Array.isArray(event.node_ids) ? event.node_ids : [];
+    const hitSet = new Set(rawIds);
+
+    // Auto-bridge intermediate parent repo/brand/workspace hubs so packets always cascade cleanly
+    for (const e of this.edges) {
+      if (hitSet.has(e.target) && (e.source.startsWith('repo:') || e.source.startsWith('brand:') || e.source.startsWith('ws:'))) {
+        hitSet.add(e.source);
+      }
+      if (hitSet.has(e.source) && (e.target.startsWith('repo:') || e.target.startsWith('brand:') || e.target.startsWith('ws:'))) {
+        hitSet.add(e.target);
+      }
+    }
+
+    for (const id of hitSet) {
+      const isHub = id.startsWith('ws:');
+      const isBridge = id.startsWith('repo:') || id.startsWith('brand:');
+      const delay = isHub ? 0 : isBridge ? 140 : 260;
+      this.nodePulses.set(id, {
+        startedAt: now + delay,
+        expiresAt: now + delay + (isHub ? 5200 : isBridge ? 6400 : 8600),
+        color,
+        tool: event.tool,
+        isHub,
+      });
+    }
+
+    // Spawn multi-hop cascaded light packets: ws -> repo/brand -> mem -> linked mem
+    const hopRank = (id) => {
+      if (id.startsWith('ws:')) return 0;
+      if (id.startsWith('repo:') || id.startsWith('brand:')) return 1;
+      if (id.startsWith('mem:') || id.startsWith('deck:')) return 2;
+      return 3;
+    };
+
+    let hop0Count = 0;
+    let hop1Count = 0;
+    let hop2Count = 0;
+
+    for (const e of this.edges) {
+      if (!hitSet.has(e.source) || !hitSet.has(e.target)) continue;
+      const rA = hopRank(e.source);
+      const rB = hopRank(e.target);
+      const reverse = rB < rA;
+      const src = reverse ? e.targetNode : e.sourceNode;
+      const dst = reverse ? e.sourceNode : e.targetNode;
+      const curve = reverse ? -e.curve : e.curve;
+      const minRank = Math.min(rA, rB);
+
+      let delay = 0;
+      if (minRank === 0) {
+        delay = hop0Count++ * 35;
+      } else if (minRank === 1) {
+        delay = 220 + hop1Count++ * 40;
+      } else {
+        delay = 500 + hop2Count++ * 45;
+      }
+
+      this.livePackets.push({
+        sourceNode: src,
+        targetNode: dst,
+        curve,
+        startedAt: now + delay,
+        durationMs: minRank === 0 ? 780 : 1050,
+        color,
+      });
+    }
+
+    // Keep packet queue bounded
+    if (this.livePackets.length > 110) {
+      this.livePackets.splice(0, this.livePackets.length - 110);
+    }
+
+    // Auto-follow active trail on TV mode
+    if (this.autoFollow) {
+      const focusIds = [...hitSet].filter((id) => !id.startsWith('ws:') && this.nodeMap.has(id));
+      if (focusIds.length) {
+        this.focusNodeSet(focusIds);
+      } else if (hitSet.size) {
+        this.focusNodeSet([...hitSet]);
+      }
+      if (this.autoFollowResetTimer) clearTimeout(this.autoFollowResetTimer);
+      this.autoFollowResetTimer = setTimeout(() => {
+        if (this.autoFollow) this.fitToScreen();
+      }, 9000);
+    }
   }
 
   zoomBy(factor) {
@@ -648,13 +830,17 @@ export class MemoryGraphView {
   }
 
   drawEdges(ctx, activeId, timeSec) {
+    const nowEdgeMs = performance.now();
     for (const e of this.edges) {
       const a = e.sourceNode;
       const b = e.targetNode;
       if (!this.isVisible(a) || !this.isVisible(b)) continue;
 
+      const pA = this.getActivePulse(e.source, nowEdgeMs);
+      const pB = this.getActivePulse(e.target, nowEdgeMs);
+      const liveEdge = Boolean(pA && pB && nowEdgeMs >= Math.min(pA.startedAt, pB.startedAt));
       const highlighted = Boolean(activeId && (e.source === activeId || e.target === activeId));
-      const dimmed = Boolean(activeId && !highlighted);
+      const dimmed = Boolean(activeId && !highlighted && !liveEdge);
 
       const dx = b.x - a.x;
       const dy = b.y - a.y;
@@ -667,16 +853,23 @@ export class MemoryGraphView {
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.quadraticCurveTo(mx, my, b.x, b.y);
-      ctx.strokeStyle = highlighted
-        ? e.explicit
-          ? '#fde047'
-          : 'rgba(226, 239, 255, 0.85)'
-        : EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)';
-      ctx.lineWidth = highlighted ? 2 : e.explicit ? 1.5 : 1;
+      ctx.strokeStyle = liveEdge
+        ? pB.color || pA.color
+        : highlighted
+          ? e.explicit
+            ? '#fde047'
+            : 'rgba(226, 239, 255, 0.85)'
+          : EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)';
+      ctx.lineWidth = liveEdge ? 2.5 : highlighted ? 2 : e.explicit ? 1.5 : 1;
+      if (liveEdge) {
+        ctx.shadowColor = pB.color || pA.color;
+        ctx.shadowBlur = 10;
+      }
       if (e.type === 'shared_file' || e.type === 'tagged') {
         ctx.setLineDash([4, 4]);
       }
       ctx.stroke();
+      ctx.shadowBlur = 0;
       ctx.setLineDash([]);
 
       // Directional arrowhead for explicit causal/superseding links
@@ -713,10 +906,80 @@ export class MemoryGraphView {
 
       ctx.restore();
     }
+
+    // Live event packets travelling along activated edges
+    const nowMs = performance.now();
+    this.livePackets = this.livePackets.filter((p) => nowMs <= p.startedAt + p.durationMs);
+    for (const p of this.livePackets) {
+      if (nowMs < p.startedAt) continue;
+      const t = Math.min(1, (nowMs - p.startedAt) / p.durationMs);
+      const a = p.sourceNode;
+      const b = p.targetNode;
+      if (!a || !b || !this.isVisible(a) || !this.isVisible(b)) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const mx = (a.x + b.x) / 2 - dy * p.curve;
+      const my = (a.y + b.y) / 2 + dx * p.curve;
+
+      const px = (1 - t) * (1 - t) * a.x + 2 * (1 - t) * t * mx + t * t * b.x;
+      const py = (1 - t) * (1 - t) * a.y + 2 * (1 - t) * t * my + t * t * b.y;
+      const tTail = Math.max(0, t - 0.08);
+      const tx = (1 - tTail) * (1 - tTail) * a.x + 2 * (1 - tTail) * tTail * mx + tTail * tTail * b.x;
+      const ty = (1 - tTail) * (1 - tTail) * a.y + 2 * (1 - tTail) * tTail * my + tTail * tTail * b.y;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(px, py);
+      ctx.strokeStyle = p.color;
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      ctx.shadowColor = p.color;
+      ctx.shadowBlur = 12;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   drawNodeShape(ctx, n, color, isSelected, isHovered, isMatch, timeSec) {
     const r = n.radius;
+    const pulseInfo = this.getActivePulse(n.id);
+
+    // Live sonar ripple rings when an agent touches this memory
+    if (pulseInfo && performance.now() >= pulseInfo.startedAt) {
+      const nowMs = performance.now();
+      const elapsed = (nowMs - pulseInfo.startedAt) / 1000;
+      const life = Math.max(0, 1 - (nowMs - pulseInfo.startedAt) / (pulseInfo.expiresAt - pulseInfo.startedAt));
+      const pColor = pulseInfo.color;
+
+      const haloR = r + 18 + Math.sin(elapsed * 5) * 4;
+      const g = ctx.createRadialGradient(n.x, n.y, r * 0.4, n.x, n.y, haloR);
+      g.addColorStop(0, `${pColor}aa`);
+      g.addColorStop(1, `${pColor}00`);
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, haloR, 0, Math.PI * 2);
+      ctx.fillStyle = g;
+      ctx.fill();
+
+      for (let wave = 0; wave < 2; wave++) {
+        const phase = (elapsed * 0.75 + wave * 0.5) % 1;
+        const ringR = r + 4 + phase * (pulseInfo.isHub ? 38 : 30);
+        const alpha = Math.max(0, (1 - phase) * life * 0.85);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = pColor;
+        ctx.lineWidth = 2.4 - phase * 1.2;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     // Soft bloom glow for hubs, selected, hovered, or matched nodes
     if (isSelected || isHovered || isMatch || n.type === 'workspace' || n.type === 'rule') {
@@ -860,9 +1123,11 @@ export class MemoryGraphView {
   }
 
   drawLabels(ctx, activeId, neighborSet) {
+    const nowMs = performance.now();
     // Priority-ordered collision-avoiding screen-space pill labels
     const priority = (n) => {
       if (n.id === this.selectedId || n.id === this.hoveredId) return 100;
+      if (this.getActivePulse(n.id, nowMs)) return 97;
       if (this.searchTerm && this.matchesSearch(n)) return 95;
       if (n.type === 'workspace') return 90;
       if (activeId && neighborSet.has(n.id)) return 80;
@@ -882,8 +1147,9 @@ export class MemoryGraphView {
 
     for (const n of candidates) {
       const p = priority(n);
+      const livePulse = this.getActivePulse(n.id, nowMs);
       const isFocused = n.id === this.selectedId || n.id === this.hoveredId;
-      const isMatch = this.searchTerm && this.matchesSearch(n);
+      const isMatch = Boolean((this.searchTerm && this.matchesSearch(n)) || livePulse);
       const dimmed =
         (activeId && !neighborSet.has(n.id)) || (this.searchTerm && !isMatch && !isFocused);
 
@@ -895,7 +1161,15 @@ export class MemoryGraphView {
       const pos = this.worldToScreen(n.x, n.y);
       const maxChars = isFocused ? 46 : n.type === 'workspace' ? 30 : 26;
       const label = n.label.length > maxChars ? `${n.label.slice(0, maxChars - 1)}…` : n.label;
-      const fontSize = n.type === 'workspace' ? 12 : 11;
+      const fontSize = this.tvDisplay
+        ? n.type === 'workspace'
+          ? 14
+          : livePulse
+            ? 13.5
+            : 12.5
+        : n.type === 'workspace'
+          ? 12
+          : 11;
       ctx.font = `${n.type === 'workspace' || isFocused ? '650' : '500'} ${fontSize}px system-ui, sans-serif`;
 
       const textW = ctx.measureText(label).width;
@@ -921,9 +1195,11 @@ export class MemoryGraphView {
       ctx.fill();
       ctx.strokeStyle = isFocused
         ? NODE_COLORS[n.type] || '#e5534b'
-        : isMatch
-          ? 'rgba(253, 224, 71, 0.7)'
-          : 'rgba(148, 179, 214, 0.22)';
+        : livePulse
+          ? livePulse.color
+          : isMatch
+            ? 'rgba(253, 224, 71, 0.7)'
+            : 'rgba(148, 179, 214, 0.22)';
       ctx.lineWidth = isFocused ? 1.3 : 1;
       ctx.stroke();
 

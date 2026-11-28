@@ -24,6 +24,7 @@ import {
   deleteLearningLink,
   getTeamOverview,
   listLearnings,
+  rankLearnings,
   updateLearning,
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
@@ -110,7 +111,16 @@ function pruneChatJobs() {
   }
 }
 
-export async function handleApiRequest(db, config, req, res, url, oidcHandler = null, fetchImpl = fetch) {
+export async function handleApiRequest(
+  db,
+  config,
+  req,
+  res,
+  url,
+  oidcHandler = null,
+  fetchImpl = fetch,
+  liveHub = null,
+) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
 
@@ -223,12 +233,70 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
       );
     }
 
+    // Public TV Pairing initiation & claim (no keyboard/password needed on TV)
+    if (path === '/api/v1/tv/pair' && method === 'POST') {
+      if (!liveHub) return sendJson(res, 503, { error: 'Live hub unavailable' });
+      const pairing = liveHub.createTvPairing();
+      return sendJson(res, 201, {
+        ...pairing,
+        pair_url: `${config.publicUrl}/#pair=${encodeURIComponent(pairing.code)}`,
+      });
+    }
+
+    const tvClaimMatch = path.match(/^\/api\/v1\/tv\/pair\/([^/]+)\/claim$/);
+    if (tvClaimMatch && method === 'POST') {
+      if (!liveHub) return sendJson(res, 503, { error: 'Live hub unavailable' });
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const result = liveHub.claimTvPairing(decodeURIComponent(tvClaimMatch[1]), body.poll_secret);
+      if (result.status === 'pending') {
+        return sendJson(res, 200, { status: 'pending' });
+      }
+      if (result.status === 'approved' && result.user) {
+        const session = createSession(db, result.user.id, Math.max(config.sessionTtlMs, 30 * 86400 * 1000));
+        return sendJson(
+          res,
+          200,
+          { status: 'approved', user: result.user },
+          {
+            'Set-Cookie': makeCookieHeader(SESSION_COOKIE, session.token, {
+              maxAge: Math.max(Math.floor(config.sessionTtlMs / 1000), 30 * 86400),
+              secure: config.cookieSecure,
+            }),
+          },
+        );
+      }
+      return sendJson(res, result.status === 'forbidden' ? 403 : 410, { status: result.status });
+    }
+
     // Authenticated routes below
     const auth = authenticateRequest(db, req, config);
     if (!auth) {
       return sendJson(res, 401, { error: 'Authentication required' });
     }
     const { user } = auth;
+
+    const tvApproveMatch = path.match(/^\/api\/v1\/tv\/pair\/([^/]+)\/approve$/);
+    if (tvApproveMatch && method === 'POST') {
+      if (!liveHub) return sendJson(res, 503, { error: 'Live hub unavailable' });
+      const result = liveHub.approveTvPairing(decodeURIComponent(tvApproveMatch[1]), user);
+      if (!result.ok) return sendJson(res, 400, { error: result.error });
+      return sendJson(res, 200, result);
+    }
+
+    if (path === '/api/v1/auth/token-cookie' && method === 'POST') {
+      const session = createSession(db, user.id, config.sessionTtlMs);
+      return sendJson(
+        res,
+        200,
+        { ok: true, user },
+        {
+          'Set-Cookie': makeCookieHeader(SESSION_COOKIE, session.token, {
+            maxAge: config.sessionTtlMs / 1000,
+            secure: config.cookieSecure,
+          }),
+        },
+      );
+    }
 
     // Tokens (per-device MCP access)
     if (path === '/api/v1/tokens' && method === 'GET') {
@@ -476,6 +544,116 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
       return sendJson(res, 200, graph);
     }
 
+    // Live memory visualization: recent events + SSE stream
+    if (path === '/api/v1/live/events' && method === 'GET') {
+      const wsParam = url.searchParams.get('workspace');
+      const limit = Number(url.searchParams.get('limit') || 40);
+      let workspaces;
+      if (wsParam && wsParam !== 'all') {
+        const one = findAccessibleWorkspace(db, user, wsParam);
+        if (!one) return sendJson(res, 404, { error: 'Workspace not found' });
+        workspaces = [one];
+      } else {
+        workspaces = getAccessibleWorkspaces(db, user);
+      }
+      const events = liveHub ? liveHub.listRecentEvents(workspaces.map((w) => w.id), limit) : [];
+      return sendJson(res, 200, { events });
+    }
+
+    if (path === '/api/v1/live/events' && method === 'POST') {
+      if (!liveHub) return sendJson(res, 503, { error: 'Live stream unavailable' });
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const wsRef = body.workspace || url.searchParams.get('workspace');
+      const wsRow = wsRef
+        ? findAccessibleWorkspace(db, user, wsRef)
+        : getAccessibleWorkspaces(db, user)[0] || null;
+      if (!wsRow) return sendJson(res, 404, { error: 'Workspace not found' });
+      const ws = serializeWorkspace(wsRow);
+      const tool = String(body.tool || 'live_activity').trim().slice(0, 48);
+      const query = String(body.query || '').trim();
+      const repo = String(body.repo || '').trim();
+      const files = Array.isArray(body.files) ? body.files.map(String).slice(0, 20) : [];
+
+      let nodeIds = Array.isArray(body.node_ids) ? body.node_ids.map(String) : [];
+      let hits = Array.isArray(body.hits) ? body.hits : [];
+      let summary = String(body.summary || '').trim();
+
+      if (!nodeIds.length) {
+        const all = listLearnings(db, ws.id, { status: 'active', viewerUserId: user.id });
+        const matches = rankLearnings(all, query || files.join(' '), { repo, files, limit: 10 });
+        const alwaysFollow = all.filter((l) => l.always_follow);
+        const repos = new Set(repo ? [repo] : []);
+        for (const m of [...alwaysFollow, ...matches]) {
+          if (m.repo) repos.add(m.repo);
+        }
+        nodeIds = [
+          `ws:${ws.id}`,
+          ...[...repos].map((r) => `repo:${ws.id}:${r}`),
+          ...alwaysFollow.map((r) => `mem:${r.id}`),
+          ...matches.map((m) => `mem:${m.id}`),
+        ];
+        if (!hits.length) {
+          const seen = new Set();
+          for (const item of [...alwaysFollow.slice(0, 4), ...matches.slice(0, 8)]) {
+            const id = `mem:${item.id}`;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            hits.push({
+              id,
+              title: item.title,
+              type: item.kind === 'skill' ? 'skill' : item.always_follow ? 'rule' : 'learning',
+            });
+          }
+        }
+        if (!summary) {
+          summary = query
+            ? `${tool.replace(/_/g, ' ')} "${query}" -> ${matches.length} memory hits`
+            : `${tool.replace(/_/g, ' ')} (${matches.length} memory hits)`;
+        }
+      } else if (!nodeIds.includes(`ws:${ws.id}`)) {
+        nodeIds = [`ws:${ws.id}`, ...nodeIds];
+      }
+
+      const event = liveHub.recordEvent({
+        workspaceId: ws.id,
+        workspaceSlug: ws.slug,
+        workspaceName: ws.name,
+        user,
+        tool,
+        query,
+        repo,
+        nodeIds,
+        summary: summary || `${tool.replace(/_/g, ' ')} on ${ws.name}`,
+        meta: {
+          ...(body.meta && typeof body.meta === 'object' ? body.meta : {}),
+          files,
+          hits,
+        },
+      });
+      return sendJson(res, 201, { event });
+    }
+
+    if (path === '/api/v1/live/stream' && method === 'GET') {
+      if (!liveHub) return sendJson(res, 503, { error: 'Live stream unavailable' });
+      const wsParam = url.searchParams.get('workspace');
+      let workspaces;
+      if (wsParam && wsParam !== 'all') {
+        const one = findAccessibleWorkspace(db, user, wsParam);
+        if (!one) return sendJson(res, 404, { error: 'Workspace not found' });
+        workspaces = [one];
+      } else {
+        workspaces = getAccessibleWorkspaces(db, user);
+      }
+      const lastEventId =
+        String(req.headers['last-event-id'] || url.searchParams.get('since') || '').trim();
+      liveHub.subscribe(req, res, {
+        userId: user.id,
+        workspaceIds: workspaces.map((w) => w.id),
+        lastEventId,
+      });
+      return;
+    }
+
     // Workspace-scoped routes
     const wsMatch = path.match(/^\/api\/v1\/workspaces\/([^/]+)(\/.*)?$/);
     if (wsMatch) {
@@ -538,6 +716,31 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
           repo: body.repo || '',
           learnings,
         });
+        if (liveHub) {
+          liveHub.recordEvent({
+            workspaceId: ws.id,
+            workspaceSlug: ws.slug,
+            workspaceName: ws.name,
+            user,
+            tool: 'check_diff',
+            query: (result.changed_files || body.files || []).slice(0, 4).join(', ') || 'git diff',
+            repo: body.repo || '',
+            nodeIds: [`ws:${ws.id}`, ...(result.findings || []).map((f) => `mem:${f.learning_id}`)],
+            summary: result.passed
+              ? `Diff check passed (${result.findings.length} notes)`
+              : `Diff check flagged ${result.conflicts.length} conflict(s)`,
+            meta: {
+              files: result.changed_files || body.files || [],
+              passed: result.passed,
+              conflicts: result.conflicts.length,
+              hits: (result.findings || []).slice(0, 8).map((f) => ({
+                id: `mem:${f.learning_id}`,
+                title: f.title,
+                type: f.always_follow ? 'rule' : f.kind || 'learning',
+              })),
+            },
+          });
+        }
         return sendJson(res, 200, result);
       }
 
@@ -558,6 +761,35 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
       if (sub === '/learnings' && method === 'POST') {
         const body = await readJsonBody(req, config.maxBodyBytes);
         const learning = createLearning(db, ws.id, user, body);
+        if (liveHub) {
+          liveHub.recordEvent({
+            workspaceId: ws.id,
+            workspaceSlug: ws.slug,
+            workspaceName: ws.name,
+            user,
+            tool: 'save_learning',
+            query: learning.title,
+            repo: learning.repo || '',
+            nodeIds: [
+              `ws:${ws.id}`,
+              ...(learning.repo ? [`repo:${ws.id}:${learning.repo}`] : []),
+              `mem:${learning.id}`,
+            ],
+            summary: `Saved ${learning.always_follow ? 'rule' : learning.kind}: "${learning.title}"`,
+            meta: {
+              graphChanged: true,
+              kind: learning.kind,
+              always_follow: learning.always_follow,
+              hits: [
+                {
+                  id: `mem:${learning.id}`,
+                  title: learning.title,
+                  type: learning.kind === 'skill' ? 'skill' : learning.always_follow ? 'rule' : 'learning',
+                },
+              ],
+            },
+          });
+        }
         return sendJson(res, 201, { learning });
       }
 
@@ -568,11 +800,51 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
           const body = await readJsonBody(req, config.maxBodyBytes);
           const updated = updateLearning(db, ws.id, lid, user, body);
           if (!updated) return sendJson(res, 404, { error: 'Learning not found' });
+          if (liveHub) {
+            liveHub.recordEvent({
+              workspaceId: ws.id,
+              workspaceSlug: ws.slug,
+              workspaceName: ws.name,
+              user,
+              tool: 'update_learning',
+              query: updated.title,
+              repo: updated.repo || '',
+              nodeIds: [
+                `ws:${ws.id}`,
+                ...(updated.repo ? [`repo:${ws.id}:${updated.repo}`] : []),
+                `mem:${updated.id}`,
+              ],
+              summary: `Updated ${updated.always_follow ? 'rule' : updated.kind}: "${updated.title}"`,
+              meta: {
+                graphChanged: true,
+                hits: [
+                  {
+                    id: `mem:${updated.id}`,
+                    title: updated.title,
+                    type: updated.kind === 'skill' ? 'skill' : updated.always_follow ? 'rule' : 'learning',
+                  },
+                ],
+              },
+            });
+          }
           return sendJson(res, 200, { learning: updated });
         }
         if (method === 'DELETE') {
           const ok = deleteLearning(db, ws.id, lid, user);
           if (!ok) return sendJson(res, 404, { error: 'Learning not found' });
+          if (liveHub) {
+            liveHub.recordEvent({
+              workspaceId: ws.id,
+              workspaceSlug: ws.slug,
+              workspaceName: ws.name,
+              user,
+              tool: 'delete_learning',
+              query: lid,
+              nodeIds: [`ws:${ws.id}`],
+              summary: `Removed a memory from ${ws.name}`,
+              meta: { graphChanged: true },
+            });
+          }
           return sendJson(res, 200, { ok: true });
         }
       }
@@ -581,6 +853,19 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
       if (sub === '/links' && method === 'POST') {
         const body = await readJsonBody(req, config.maxBodyBytes);
         const link = createLearningLink(db, ws.id, body);
+        if (liveHub) {
+          liveHub.recordEvent({
+            workspaceId: ws.id,
+            workspaceSlug: ws.slug,
+            workspaceName: ws.name,
+            user,
+            tool: 'link_memory',
+            query: link.relation || 'relates_to',
+            nodeIds: [`ws:${ws.id}`, `mem:${link.from_id}`, `mem:${link.to_id}`],
+            summary: `Linked memories (${link.relation || 'relates_to'})`,
+            meta: { graphChanged: true },
+          });
+        }
         return sendJson(res, 201, { link });
       }
 
@@ -601,6 +886,19 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         const body = await readJsonBody(req, config.maxBodyBytes);
         const brand = upsertBrand(db, ws.id, user, body);
         const prepared = ensurePreparedDeck(db, ws, user);
+        if (liveHub) {
+          liveHub.recordEvent({
+            workspaceId: ws.id,
+            workspaceSlug: ws.slug,
+            workspaceName: ws.name,
+            user,
+            tool: 'get_brand',
+            query: brand.website || ws.name,
+            nodeIds: [`ws:${ws.id}`, `brand:${ws.id}`],
+            summary: `Updated brand kit for ${ws.name}`,
+            meta: { graphChanged: true, hits: [{ id: `brand:${ws.id}`, title: `${ws.name} Brand`, type: 'brand' }] },
+          });
+        }
         return sendJson(res, 200, { brand, prepared_deck: prepared });
       }
 

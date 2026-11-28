@@ -230,7 +230,41 @@ const TOOLS = [
   },
 ];
 
-export function createMcpHandler(db, config) {
+export function createMcpHandler(db, config, liveHub = null) {
+  function collectRepoNodes(wsId, items = [], explicitRepo = '') {
+    const repos = new Set();
+    if (explicitRepo) repos.add(String(explicitRepo).trim());
+    for (const item of items || []) {
+      if (item?.repo) repos.add(String(item.repo).trim());
+    }
+    return [...repos].filter(Boolean).map((r) => `repo:${wsId}:${r}`);
+  }
+
+  function dedupeHits(list) {
+    const seen = new Set();
+    const out = [];
+    for (const item of list || []) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }
+
+  function emitLive(ws, user, payload) {
+    if (!liveHub || !ws) return;
+    try {
+      liveHub.recordEvent({
+        workspaceId: ws.id,
+        workspaceSlug: ws.slug,
+        workspaceName: ws.name,
+        user,
+        ...payload,
+      });
+    } catch {
+      /* never fail an MCP call due to live visualization logging */
+    }
+  }
   // In-memory session map for Mcp-Session-Id -> active workspace id
   const sessionState = new Map();
 
@@ -370,6 +404,32 @@ export function createMcpHandler(db, config) {
         db,
         matches.map((m) => m.id),
       );
+      emitLive(ws, user, {
+        tool: 'get_context',
+        query: a.query || '',
+        repo: a.repo || matches.find((m) => m.repo)?.repo || '',
+        nodeIds: [
+          `ws:${ws.id}`,
+          ...collectRepoNodes(ws.id, [...alwaysFollow, ...matches], a.repo || ''),
+          ...alwaysFollow.map((r) => `mem:${r.id}`),
+          ...matches.map((m) => `mem:${m.id}`),
+        ],
+        summary: `Context "${a.query || ''}" -> ${alwaysFollow.length} rules, ${matches.length} hits`,
+        meta: {
+          files: a.files || [],
+          alwaysFollowCount: alwaysFollow.length,
+          matchedCount: matches.length,
+          skillCount: skills.length,
+          hits: dedupeHits([
+            ...alwaysFollow.slice(0, 5).map((r) => ({ id: `mem:${r.id}`, title: r.title, type: 'rule' })),
+            ...matches.slice(0, 10).map((m) => ({
+              id: `mem:${m.id}`,
+              title: m.title,
+              type: m.kind === 'skill' ? 'skill' : m.always_follow ? 'rule' : 'learning',
+            })),
+          ]).slice(0, 10),
+        },
+      });
       return toolResult({
         workspace: { slug: ws.slug, name: ws.name, url: `${config.publicUrl}/#w=${ws.slug}` },
         always_follow_rules: alwaysFollow.map((r) => ({
@@ -411,6 +471,25 @@ export function createMcpHandler(db, config) {
         status: 'active',
         viewerUserId: user.id,
       });
+      emitLive(ws, user, {
+        tool: 'search_learnings',
+        query: a.query || a.tag || '',
+        repo: a.repo || results.find((r) => r.repo)?.repo || '',
+        nodeIds: [
+          `ws:${ws.id}`,
+          ...collectRepoNodes(ws.id, results.slice(0, 15), a.repo || ''),
+          ...results.slice(0, 15).map((r) => `mem:${r.id}`),
+        ],
+        summary: `Search "${a.query || a.tag || 'all'}" -> ${results.length} hits`,
+        meta: {
+          matchedCount: results.length,
+          hits: results.slice(0, 8).map((r) => ({
+            id: `mem:${r.id}`,
+            title: r.title,
+            type: r.kind === 'skill' ? 'skill' : r.always_follow ? 'rule' : 'learning',
+          })),
+        },
+      });
       return toolResult({
         workspace: ws.slug,
         count: results.length,
@@ -426,6 +505,35 @@ export function createMcpHandler(db, config) {
         repo: a.repo || '',
         learnings: all,
       });
+      const findingItems = (result.findings || [])
+        .map((f) => all.find((l) => l.id === f.learning_id))
+        .filter(Boolean);
+      emitLive(ws, user, {
+        tool: 'check_diff',
+        query: (result.changed_files || a.files || []).slice(0, 4).join(', ') || 'git diff',
+        repo: a.repo || findingItems.find((m) => m.repo)?.repo || '',
+        nodeIds: [
+          `ws:${ws.id}`,
+          ...collectRepoNodes(ws.id, findingItems, a.repo || ''),
+          ...(result.findings || []).map((f) => `mem:${f.learning_id}`),
+        ],
+        summary: result.passed
+          ? `Diff check passed (${result.findings.length} notes)`
+          : `Diff check flagged ${result.conflicts.length} conflict(s)`,
+        meta: {
+          files: result.changed_files || a.files || [],
+          passed: result.passed,
+          conflicts: result.conflicts.length,
+          leads: result.leads.length,
+          follows: result.follows.length,
+          hits: (result.findings || []).slice(0, 8).map((f) => ({
+            id: `mem:${f.learning_id}`,
+            title: f.title,
+            type: f.always_follow ? 'rule' : f.kind || 'learning',
+            severity: f.severity,
+          })),
+        },
+      });
       return toolResult({
         workspace: ws.slug,
         ...result,
@@ -433,15 +541,47 @@ export function createMcpHandler(db, config) {
     }
 
     if (name === 'team_overview') {
+      const overview = getTeamOverview(db, ws.id, user.id);
+      emitLive(ws, user, {
+        tool: 'team_overview',
+        query: ws.name,
+        nodeIds: [`ws:${ws.id}`],
+        summary: `Inspected team overview (${overview.active_count || 0} active memories)`,
+        meta: {},
+      });
       return toolResult({
         workspace: ws.slug,
-        ...getTeamOverview(db, ws.id, user.id),
+        ...overview,
       });
     }
 
     if (name === 'save_learning') {
       try {
         const saved = createLearning(db, ws.id, user, a);
+        emitLive(ws, user, {
+          tool: 'save_learning',
+          query: saved.title,
+          repo: saved.repo || '',
+          nodeIds: [
+            `ws:${ws.id}`,
+            ...(saved.repo ? [`repo:${ws.id}:${saved.repo}`] : []),
+            ...(saved.replaces_id ? [`mem:${saved.replaces_id}`] : []),
+            `mem:${saved.id}`,
+          ],
+          summary: `Saved ${saved.always_follow ? 'rule' : saved.kind}: "${saved.title}"`,
+          meta: {
+            graphChanged: true,
+            kind: saved.kind,
+            always_follow: saved.always_follow,
+            hits: [
+              {
+                id: `mem:${saved.id}`,
+                title: saved.title,
+                type: saved.kind === 'skill' ? 'skill' : saved.always_follow ? 'rule' : 'learning',
+              },
+            ],
+          },
+        });
         return toolResult({
           saved,
           url: `${config.publicUrl}/#w=${ws.slug}&tab=memories&id=${saved.id}`,
@@ -463,6 +603,16 @@ export function createMcpHandler(db, config) {
         );
       }
       incrementReuse(db, [match.id]);
+      emitLive(ws, user, {
+        tool: 'use_skill',
+        query: match.title,
+        repo: match.repo || '',
+        nodeIds: [`ws:${ws.id}`, `mem:${match.id}`],
+        summary: `Activated skill "${match.title}"`,
+        meta: {
+          hits: [{ id: `mem:${match.id}`, title: match.title, type: 'skill' }],
+        },
+      });
       return toolResult({
         skill: match,
         url: `${config.publicUrl}/#w=${ws.slug}&tab=memories&id=${match.id}`,
@@ -472,6 +622,17 @@ export function createMcpHandler(db, config) {
     if (name === 'edit_skill') {
       const updated = updateLearning(db, ws.id, a.id, user, { ...a, kind: 'skill' });
       if (!updated) return toolError(`Skill "${a.id}" not found in workspace "${ws.slug}".`);
+      emitLive(ws, user, {
+        tool: 'edit_skill',
+        query: updated.title,
+        repo: updated.repo || '',
+        nodeIds: [`ws:${ws.id}`, `mem:${updated.id}`],
+        summary: `Updated skill "${updated.title}"`,
+        meta: {
+          graphChanged: true,
+          hits: [{ id: `mem:${updated.id}`, title: updated.title, type: 'skill' }],
+        },
+      });
       return toolResult({ skill: updated });
     }
 
@@ -491,11 +652,29 @@ export function createMcpHandler(db, config) {
         targetId: match?.id || '',
         summary: `Completed skill "${match?.title || a.name}"${a.notes ? `: ${a.notes}` : ''}`,
       });
+      emitLive(ws, user, {
+        tool: 'finish_skill',
+        query: match?.title || a.name || '',
+        nodeIds: [`ws:${ws.id}`, ...(match ? [`mem:${match.id}`] : [])],
+        summary: `Completed skill "${match?.title || a.name}"`,
+        meta: {
+          hits: match ? [{ id: `mem:${match.id}`, title: match.title, type: 'skill' }] : [],
+        },
+      });
       return toolResult({ ok: true, skill: match?.title || a.name });
     }
 
     if (name === 'get_brand') {
       const brand = getBrand(db, ws.id);
+      emitLive(ws, user, {
+        tool: 'get_brand',
+        query: brand.website || ws.name,
+        nodeIds: [`ws:${ws.id}`, `brand:${ws.id}`],
+        summary: `Fetched brand kit for ${ws.name}`,
+        meta: {
+          hits: [{ id: `brand:${ws.id}`, title: `${ws.name} Brand`, type: 'brand' }],
+        },
+      });
       return toolResult({
         workspace: { slug: ws.slug, name: ws.name },
         brand: {
@@ -525,6 +704,18 @@ export function createMcpHandler(db, config) {
           resolved: f.resolved,
         })),
       );
+      emitLive(ws, user, {
+        tool: 'make_collateral',
+        query: a.task || a.kind || 'collateral',
+        nodeIds: [`ws:${ws.id}`, `brand:${ws.id}`, ...brandRules.map((r) => `mem:${r.id}`)],
+        summary: `Prepared ${a.kind || 'collateral'} context (${brandRules.length} brand rules)`,
+        meta: {
+          hits: [
+            { id: `brand:${ws.id}`, title: `${ws.name} Brand`, type: 'brand' },
+            ...brandRules.slice(0, 6).map((r) => ({ id: `mem:${r.id}`, title: r.title, type: 'rule' })),
+          ],
+        },
+      });
       return toolResult({
         workspace: { slug: ws.slug, name: ws.name },
         requested_kind: a.kind,
@@ -553,6 +744,16 @@ export function createMcpHandler(db, config) {
       } else {
         deck = createDeck(db, ws.id, user, a);
       }
+      emitLive(ws, user, {
+        tool: 'save_deck',
+        query: deck.title,
+        nodeIds: [`ws:${ws.id}`, `brand:${ws.id}`, `deck:${deck.id}`],
+        summary: `Saved deck "${deck.title}" (${deck.slides.length} slides)`,
+        meta: {
+          graphChanged: true,
+          hits: [{ id: `deck:${deck.id}`, title: deck.title, type: 'deck' }],
+        },
+      });
       return toolResult({
         deck,
         studio_url: `${config.publicUrl}/#w=${ws.slug}&tab=slides&deck=${deck.slug}`,

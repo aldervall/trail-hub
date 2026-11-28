@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Trail Live — TV Memory Map</title>
+  <link rel="stylesheet" href="/css/tv.css" />
+</head>
+<body>
+  <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
+  <div id="tvAuthScreen" class="tv-auth-screen" hidden>
+    <div class="tv-auth-card">
+      <div class="tv-auth-brand">
+        <span class="tv-brand-dot"></span>
+        <span>Trail Live TV</span>
+      </div>
+      <h1>Pair this TV to Trail Hub</h1>
+      <p class="tv-muted">No remote typing needed. Open <strong id="tvPairHost">https://trail.aldervall.se</strong> on your computer or phone, click <strong>Pair TV</strong>, and enter this code:</p>
+
+      <div class="tv-pair-code-box">
+        <div id="tvPairCode" class="tv-pair-code">···-···</div>
+        <div id="tvPairStatus" class="tv-pair-status">Waiting for approval…</div>
+      </div>
+
+      <div class="tv-auth-actions">
+        <button id="tvNewCodeBtn" class="tv-btn" type="button">New Code</button>
+        <button id="tvToggleDirectBtn" class="tv-btn ghost" type="button">Sign in with Token / Password</button>
+        <a id="tvOidcBtn" href="/api/v1/auth/oidc/login" class="tv-btn ghost" hidden>Sign in with SSO</a>
+      </div>
+
+      <form id="tvDirectForm" class="tv-direct-form" hidden>
+        <div id="tvAuthErr" class="tv-auth-err" hidden></div>
+        <input id="tvTokenInput" type="password" placeholder="Device token (trl_…)" autocomplete="off" />
+        <div class="tv-or">or username &amp; password</div>
+        <div class="tv-direct-row">
+          <input id="tvUserInput" type="text" placeholder="Username" autocomplete="username" />
+          <input id="tvPassInput" type="password" placeholder="Password" autocomplete="current-password" />
+        </div>
+        <button type="submit" class="tv-btn primary">Connect TV</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Fullscreen Live Memory Map -->
+  <div id="tvMapScreen" class="tv-map-screen" hidden>
+    <canvas id="tvGraphCanvas"></canvas>
+
+    <header class="tv-topbar">
+      <div class="tv-topbar-left">
+        <div class="tv-brand">
+          <span class="tv-brand-dot"></span>
+          <span class="tv-brand-name">Trail Live</span>
+        </div>
+
+        <label class="tv-project-picker" for="tvProjectSelect">
+          <span class="tv-picker-label">Project</span>
+          <select id="tvProjectSelect" class="tv-select" aria-label="Select project live memory stream">
+            <option value="all">All Projects (Live)</option>
+          </select>
+        </label>
+
+        <span id="tvLivePill" class="tv-live-pill offline">
+          <span class="tv-live-dot"></span>
+          <span id="tvLiveText">CONNECTING</span>
+        </span>
+      </div>
+
+      <div class="tv-topbar-right">
+        <span id="tvStats" class="tv-stats">0 nodes</span>
+        <span id="tvClock" class="tv-clock">--:--</span>
+        <button id="tvAutoFollowBtn" class="tv-btn active" type="button">Auto-Follow: ON</button>
+        <button id="tvLayoutBtn" class="tv-btn" type="button">Orbit</button>
+        <button id="tvFitBtn" class="tv-btn" type="button">Fit</button>
+        <button id="tvPulseBtn" class="tv-btn" type="button" title="Trigger a live pulse on the active project">Test Pulse</button>
+      </div>
+    </header>
+
+    <section class="tv-bottom-hud">
+      <div id="tvSpotlight" class="tv-spotlight">
+        <div class="tv-spotlight-head">
+          <span class="tv-badge idle">LISTENING LIVE</span>
+          <span class="tv-spotlight-meta">Start coding on your computer to watch memories illuminate</span>
+        </div>
+      </div>
+
+      <aside class="tv-feed-panel">
+        <div class="tv-feed-header">
+          <span>LIVE MEMORY TRAIL</span>
+          <span id="tvEventCounter" class="tv-feed-count">0 events</span>
+        </div>
+        <div id="tvFeedList" class="tv-feed-list"></div>
+      </aside>
+    </section>
+  </div>
+
+  <script type="module" src="/js/tv.js"></script>
+</body>
+</html>
