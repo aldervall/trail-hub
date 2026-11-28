@@ -109,6 +109,21 @@ The first Zitadel user who signs in automatically becomes an `admin` with a star
 
 ---
 
+## Import Existing `.trail/learnings/` Repositories
+
+Pull all existing `.trail/learnings/*.md` files from `/opt` (or any project directory) into Trail Hub — safe to re-run anytime (deduplicated by title):
+
+```bash
+# From any dev machine (uses a Device API Token):
+node scripts/import-trail.js --scan /opt --url https://trail.aldervall.se --token trl_your_token
+
+# Or directly on the Docker host (mounting /opt read-only into a one-off container):
+docker run --rm -v /opt:/scan:ro -v /opt/trail/data:/data trail-trail-hub \
+  node scripts/import-trail.js --scan /scan --db /data/trail.db
+```
+
+---
+
 ## Moving to Another Server Later
 
 All state lives in `./data`:

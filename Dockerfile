@@ -7,6 +7,7 @@ RUN mkdir -p /data/uploads && chown -R node:node /app /data
 
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src ./src
+COPY --chown=node:node scripts ./scripts
 COPY --chown=node:node public ./public
 
 ENV NODE_ENV=production
