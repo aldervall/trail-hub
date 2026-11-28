@@ -243,12 +243,21 @@ function extractJsonObject(text) {
   }
 }
 
-export async function callAiModel(providerRow, apiKey, { systemPrompt, userPrompt }, fetchImpl = fetch) {
+export async function callAiModel(
+  providerRow,
+  apiKey,
+  { systemPrompt, userPrompt, messages = null },
+  fetchImpl = fetch,
+) {
   const type = providerRow.provider_type;
   const baseUrl = providerRow.base_url.replace(/\/+$/, '');
   const model = providerRow.model;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90_000);
+  const turns =
+    Array.isArray(messages) && messages.length
+      ? messages
+      : [{ role: 'user', content: userPrompt }];
 
   try {
     if (type === 'anthropic') {
@@ -265,7 +274,10 @@ export async function callAiModel(providerRow, apiKey, { systemPrompt, userPromp
           model,
           max_tokens: 4096,
           system: systemPrompt,
-          messages: [{ role: 'user', content: userPrompt }],
+          messages: turns.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: String(m.content || ''),
+          })),
         }),
       });
       const data = await r.json().catch(() => ({}));
@@ -285,7 +297,10 @@ export async function callAiModel(providerRow, apiKey, { systemPrompt, userPromp
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          contents: turns.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: String(m.content || '') }],
+          })),
           generationConfig: { responseMimeType: 'application/json' },
         }),
       });
@@ -312,7 +327,10 @@ export async function callAiModel(providerRow, apiKey, { systemPrompt, userPromp
         temperature: 0.5,
         messages: [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
+          ...turns.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: String(m.content || ''),
+          })),
         ],
       }),
     });
@@ -451,5 +469,148 @@ Strictly obey the project's brand voice, off-brand rules, and always-follow guar
     deck: updated,
     summary: String(parsed.summary || 'Slides updated with AI'),
     provider: { id: provider.id, name: provider.name, model: provider.model },
+  };
+}
+
+export function listDeckChat(db, deckId) {
+  return db
+    .prepare(
+      'SELECT id, deck_id, role, content, slides_updated, provider_label, created_at FROM deck_chats WHERE deck_id = ? ORDER BY created_at ASC',
+    )
+    .all(deckId)
+    .map((r) => ({
+      ...r,
+      slides_updated: Number(r.slides_updated || 0),
+    }));
+}
+
+export function clearDeckChat(db, deckId) {
+  db.prepare('DELETE FROM deck_chats WHERE deck_id = ?').run(deckId);
+}
+
+/**
+ * Multi-turn conversational AI slide assistant.
+ * Can both answer questions/brainstorm AND directly edit the deck's slides.
+ */
+export async function chatWithDeckAi(
+  db,
+  config,
+  workspace,
+  deckIdOrSlug,
+  user,
+  { providerId = null, message, scope = 'deck', slideIndex = 0 },
+  fetchImpl = fetch,
+) {
+  const userMessage = String(message || '').trim();
+  if (!userMessage) throw new Error('Message cannot be empty');
+
+  const deck = getDeck(db, workspace.id, deckIdOrSlug);
+  if (!deck) throw new Error('Deck not found');
+
+  const provider = getRawProvider(db, workspace.team_id, workspace.id, providerId);
+  if (!provider) {
+    throw new Error(
+      'No AI provider configured yet. Click "+ AI Key" to add Claude, Gemini, OpenAI, or local GPUStack/Ollama.',
+    );
+  }
+
+  const apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
+  const brand = getBrand(db, workspace.id);
+  const learnings = listLearnings(db, workspace.id, { status: 'active', viewerUserId: user?.id || null });
+  const rules = learnings.filter((l) => l.always_follow);
+  const topMemories = learnings.filter((l) => !l.always_follow && l.kind !== 'skill').slice(0, 10);
+
+  const singleMode = scope === 'slide' && deck.slides[slideIndex];
+  const systemPrompt = `You are a collaborative, brand-faithful AI presentation designer chatting live with the user inside Trail Hub Slide Studio.
+Reply in the same language the user writes (e.g. Swedish if they write Swedish, English if English).
+
+Respond with ONLY a valid JSON object matching this exact schema:
+{
+  "reply": "Short, helpful conversational reply explaining your edits or answering their question",
+  "slides": null or [ ...updated slides array... ]
+}
+
+Rules:
+- When the user asks to change, add, rewrite, translate, shorten, reorder, or create slides, set "slides" to the updated array.
+  - ${singleMode ? `The user selected CURRENT SLIDE ONLY (slide #${slideIndex + 1}). Return a 1-element "slides" array for that slide.` : 'Return the full updated "slides" array for the whole deck.'}
+- When the user is only asking a question or brainstorming without wanting slide edits yet, set "slides": null.
+- Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta".
+- Slide fields: layout, eyebrow, title, subtitle, bullets (string[]), rightTitle, rightBullets (string[]), metrics ([{value,label}]), quote, quoteAuthor, cta, speakerNotes.
+- Strictly obey the workspace Brand Kit (voice, off-brand list) and all always-follow rules.
+
+Workspace Context:
+${JSON.stringify({
+    project: { name: workspace.name, description: workspace.description },
+    brand: {
+      website: brand.website,
+      tagline: brand.tagline,
+      voice: brand.voice,
+      off_brand: brand.off_brand,
+      colors: brand.colors,
+      fonts: brand.fonts,
+    },
+    always_follow_rules: rules.map((r) => ({ title: r.title, body: r.body })),
+    project_memories: topMemories.map((m) => ({ title: m.title, body: m.body.slice(0, 260) })),
+    deck: {
+      title: deck.title,
+      audience: deck.audience,
+      unresolved_feedback: (deck.feedback || []).filter((f) => !f.resolved).map((f) => f.text),
+      active_slide_index: slideIndex,
+      slides: singleMode ? [deck.slides[slideIndex]] : deck.slides,
+    },
+  })}`;
+
+  // Include up to last 12 chat turns for conversational memory
+  const history = listDeckChat(db, deck.id).slice(-12);
+  const messages = [
+    ...history.map((h) => ({ role: h.role, content: h.content })),
+    { role: 'user', content: userMessage },
+  ];
+
+  const rawText = await callAiModel(provider, apiKey, { systemPrompt, messages }, fetchImpl);
+  const parsed = extractJsonObject(rawText);
+  const replyText = String(parsed.reply || parsed.summary || 'Done!').trim();
+
+  let updatedDeck = deck;
+  let slidesUpdatedCount = 0;
+
+  if (Array.isArray(parsed.slides) && parsed.slides.length) {
+    let nextSlides;
+    if (singleMode) {
+      nextSlides = [...deck.slides];
+      nextSlides[slideIndex] = { ...parsed.slides[0], id: deck.slides[slideIndex].id };
+      slidesUpdatedCount = 1;
+    } else {
+      nextSlides = parsed.slides;
+      slidesUpdatedCount = nextSlides.length;
+    }
+    updatedDeck = updateDeck(db, workspace.id, deck.id, user, { slides: nextSlides });
+    logActivity(db, {
+      workspaceId: workspace.id,
+      userId: user?.id || null,
+      kind: 'deck_ai_chat_edit',
+      targetId: deck.id,
+      summary: `AI chat (${provider.name}) updated "${deck.title}": ${replyText.slice(0, 120)}`,
+    });
+  }
+
+  const userTs = nowIso();
+  const assistantTs = new Date(Date.now() + 1).toISOString();
+  const providerLabel = `${provider.name} · ${provider.model}`;
+
+  db.prepare(
+    'INSERT INTO deck_chats (id, deck_id, role, content, slides_updated, provider_label, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+  ).run(randomUUID(), deck.id, 'user', userMessage, '', userTs);
+
+  db.prepare(
+    'INSERT INTO deck_chats (id, deck_id, role, content, slides_updated, provider_label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  ).run(randomUUID(), deck.id, 'assistant', replyText, slidesUpdatedCount, providerLabel, assistantTs);
+
+  return {
+    deck: updatedDeck,
+    reply: replyText,
+    slides_updated: slidesUpdatedCount,
+    provider: { id: provider.id, name: provider.name, model: provider.model },
+    messages: listDeckChat(db, deck.id),
   };
 }

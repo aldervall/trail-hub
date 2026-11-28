@@ -23,18 +23,28 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
       lastAiRequest = { url: u, headers: opts.headers || {}, body };
 
       if (u.includes('/v1/messages')) {
+        const lastMsg = (body.messages || []).at(-1)?.content || '';
+        const isQuestionOnly = lastMsg.toLowerCase().includes('tips');
         return new Response(
           JSON.stringify({
             content: [
               {
                 type: 'text',
-                text: JSON.stringify({
-                  summary: 'Sharpened pitch deck with Anthropic Claude',
-                  slides: [
-                    { layout: 'cover', eyebrow: 'LAUNCH', title: 'Small Hours Live', subtitle: 'One TV, every phone.' },
-                    { layout: 'cta', eyebrow: 'PLAY NOW', title: 'Start in 10 seconds', cta: 'smallhours.se' },
-                  ],
-                }),
+                text: JSON.stringify(
+                  isQuestionOnly
+                    ? {
+                        reply: 'Börja med problemet på slide 2 och håll varje rubrik under 7 ord.',
+                        slides: null,
+                      }
+                    : {
+                        reply: 'Jag vässade presentationen och uppdaterade rubrikerna.',
+                        summary: 'Sharpened pitch deck with Anthropic Claude',
+                        slides: [
+                          { layout: 'cover', eyebrow: 'LAUNCH', title: 'Small Hours Live', subtitle: 'One TV, every phone.' },
+                          { layout: 'cta', eyebrow: 'PLAY NOW', title: 'Start in 10 seconds', cta: 'smallhours.se' },
+                        ],
+                      },
+                ),
               },
             ],
           }),
@@ -225,5 +235,58 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
     assert.ok(data.prompt.includes('Add pricing slide'));
     assert.ok(data.claudeCodeCmd.startsWith('claude '));
     assert.ok(data.antigravityCmd.startsWith('agy '));
+  });
+
+  it('supports multi-turn persistent AI chat per deck (questions + direct slide edits + clear)', async () => {
+    const decksRes = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/decks`, {
+      headers: { Cookie: cookie },
+    });
+    const deckId = (await decksRes.json()).decks[0].id;
+
+    const providersRes = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/ai/providers`, {
+      headers: { Cookie: cookie },
+    });
+    const ant = (await providersRes.json()).providers.find((p) => p.provider_type === 'anthropic');
+
+    // Turn 1: conversational question (no slide modification)
+    const t1 = await (
+      await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/decks/${deckId}/chat`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId: ant.id, message: 'Har du tips på strukturen?' }),
+      })
+    ).json();
+    assert.equal(t1.slides_updated, 0);
+    assert.ok(t1.reply.includes('slide 2'));
+    assert.equal(t1.messages.length, 2);
+
+    // Turn 2: direct slide edit — verifies prior history was sent to the model
+    const t2 = await (
+      await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/decks/${deckId}/chat`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId: ant.id, message: 'Gör om slidsen nu!' }),
+      })
+    ).json();
+    assert.equal(t2.slides_updated, 2);
+    assert.equal(t2.deck.slides[0].title, 'Small Hours Live');
+    assert.equal(t2.messages.length, 4);
+    assert.equal(lastAiRequest.body.messages.length, 3); // user1, assistant1, user2
+
+    // GET /chat persists history, DELETE /chat clears it
+    const fetched = await (
+      await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/decks/${deckId}/chat`, {
+        headers: { Cookie: cookie },
+      })
+    ).json();
+    assert.equal(fetched.messages.length, 4);
+
+    const cleared = await (
+      await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/decks/${deckId}/chat`, {
+        method: 'DELETE',
+        headers: { Cookie: cookie },
+      })
+    ).json();
+    assert.equal(cleared.messages.length, 0);
   });
 });

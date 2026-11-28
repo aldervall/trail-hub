@@ -42,10 +42,13 @@ import { downloadLogoToUploads, fetchBrandFromWebsite } from './brand-fetch.js';
 import {
   PROVIDER_PRESETS,
   buildCliHandoffPrompt,
+  chatWithDeckAi,
+  clearDeckChat,
   createAiProvider,
   deleteAiProvider,
   iterateDeckWithAi,
   listAiProviders,
+  listDeckChat,
   updateAiProvider,
 } from './ai.js';
 import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
@@ -681,6 +684,25 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         const body = await readJsonBody(req, config.maxBodyBytes);
         const result = await iterateDeckWithAi(db, config, ws, did, user, body, fetchImpl);
         return sendJson(res, 200, result);
+      }
+
+      const deckChatMatch = sub.match(/^\/decks\/([^/]+)\/chat$/);
+      if (deckChatMatch) {
+        const did = decodeURIComponent(deckChatMatch[1]);
+        const deck = getDeck(db, ws.id, did);
+        if (!deck) return sendJson(res, 404, { error: 'Deck not found' });
+        if (method === 'GET') {
+          return sendJson(res, 200, { messages: listDeckChat(db, deck.id) });
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req, config.maxBodyBytes);
+          const result = await chatWithDeckAi(db, config, ws, deck.id, user, body, fetchImpl);
+          return sendJson(res, 200, result);
+        }
+        if (method === 'DELETE') {
+          clearDeckChat(db, deck.id);
+          return sendJson(res, 200, { ok: true, messages: [] });
+        }
       }
 
       const deckCliMatch = sub.match(/^\/decks\/([^/]+)\/cli-prompt$/);

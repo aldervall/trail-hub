@@ -187,6 +187,18 @@ export function openDatabase(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_ai_providers_team ON ai_providers(team_id, workspace_id);
     CREATE INDEX IF NOT EXISTS idx_activity_workspace ON activity(workspace_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS deck_chats (
+      id TEXT PRIMARY KEY,
+      deck_id TEXT NOT NULL REFERENCES decks(id) ON DELETE CASCADE,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      slides_updated INTEGER NOT NULL DEFAULT 0,
+      provider_label TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_deck_chats_deck ON deck_chats(deck_id, created_at ASC);
   `);
 
   // Safe idempotent column migrations for existing trail.db files

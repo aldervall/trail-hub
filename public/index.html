@@ -309,40 +309,51 @@
           </div>
 
           <aside class="slides-editor">
-            <div class="ai-copilot-box stack sm">
-              <div class="row between">
-                <h4>AI Slide Co-Pilot</h4>
-                <button id="slideAddAiKeyBtn" class="btn ghost xs" type="button">+ AI Key</button>
-              </div>
-              <div class="row gap-xs">
-                <select id="slideAiProviderSelect" class="input sm flex-1" aria-label="AI provider"></select>
-                <select id="slideAiScope" class="input sm" aria-label="AI edit scope">
-                  <option value="deck">Whole deck</option>
-                  <option value="slide">Current slide</option>
-                </select>
-              </div>
-              <textarea id="slideAiPrompt" class="input" rows="2" placeholder="e.g. Make this a punchy 6-slide launch pitch using our brand voice…"></textarea>
-              <div class="ai-quick-chips">
-                <button type="button" class="chip" data-ai-quick="Sharpen every headline, remove filler, and enforce all brand voice and off-brand rules.">Sharpen copy</button>
-                <button type="button" class="chip" data-ai-quick="Apply all unresolved iteration feedback notes to the deck.">Apply feedback</button>
-                <button type="button" class="chip" data-ai-quick="Expand into a 6-slide investor & launch pitch with problem, solution, metrics, and clear CTA.">6-slide pitch</button>
-              </div>
-              <div class="row gap-xs">
-                <button id="slideAiRunBtn" class="btn primary sm flex-1" type="button">Run AI Co-Pilot</button>
-                <button id="slideCliHandoffBtn" class="btn ghost sm" type="button" title="Copy prompt for Claude Code or Antigravity CLI">Claude / AGY CLI</button>
-              </div>
-              <div id="slideAiStatus" class="muted xs" hidden></div>
+            <div class="editor-tabs">
+              <button id="slideTabChatBtn" class="editor-tab active" type="button">AI Chat</button>
+              <button id="slideTabEditBtn" class="editor-tab" type="button">Edit Slide</button>
             </div>
-            <hr class="divider" />
-            <div id="slideEditorForm" class="stack sm"></div>
-            <hr class="divider" />
-            <div class="stack sm">
-              <h4>Iteration Feedback</h4>
-              <p class="muted xs">Notes here are returned by <code>make_collateral</code> so agents apply your fixes in future decks.</p>
-              <div id="deckFeedbackList" class="stack xs"></div>
-              <div class="row gap-xs">
-                <input id="newFeedbackInput" class="input sm flex-1" placeholder="e.g. Keep headline under 7 words" />
-                <button id="addFeedbackBtn" class="btn ghost sm">Add</button>
+
+            <!-- AI CHAT PANEL -->
+            <div id="slideChatPane" class="chat-pane">
+              <div class="chat-controls stack xs">
+                <div class="row gap-xs">
+                  <select id="slideAiProviderSelect" class="input sm flex-1" aria-label="AI provider"></select>
+                  <button id="slideAddAiKeyBtn" class="btn ghost xs" type="button" title="Add AI API key">+ Key</button>
+                </div>
+                <div class="row between gap-xs">
+                  <select id="slideAiScope" class="input sm" aria-label="AI edit scope">
+                    <option value="deck">Whole deck</option>
+                    <option value="slide">Current slide</option>
+                  </select>
+                  <div class="row gap-xs">
+                    <button id="slideChatUndoBtn" class="btn ghost xs" type="button" hidden title="Revert last AI edit">Undo</button>
+                    <button id="slideCliHandoffBtn" class="btn ghost xs" type="button" title="Copy prompt for Claude Code or Antigravity CLI">CLI</button>
+                    <button id="slideChatClearBtn" class="btn ghost xs" type="button" title="Clear chat history">Clear</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="slideChatMessages" class="chat-messages"></div>
+
+              <div class="chat-composer">
+                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Skriv vad du vill ändra… (Enter skickar, Shift+Enter ny rad)"></textarea>
+                <button id="slideAiRunBtn" class="btn primary sm" type="button">Send</button>
+              </div>
+            </div>
+
+            <!-- MANUAL SLIDE EDITOR PANEL -->
+            <div id="slideEditPane" class="edit-pane stack sm" hidden>
+              <div id="slideEditorForm" class="stack sm"></div>
+              <hr class="divider" />
+              <div class="stack sm">
+                <h4>Iteration Feedback</h4>
+                <p class="muted xs">Notes here are returned by <code>make_collateral</code> so agents apply your fixes in future decks.</p>
+                <div id="deckFeedbackList" class="stack xs"></div>
+                <div class="row gap-xs">
+                  <input id="newFeedbackInput" class="input sm flex-1" placeholder="e.g. Keep headline under 7 words" />
+                  <button id="addFeedbackBtn" class="btn ghost sm">Add</button>
+                </div>
               </div>
             </div>
           </aside>

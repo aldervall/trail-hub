@@ -16,6 +16,9 @@ const state = {
   decks: [],
   activeDeck: null,
   activeSlideIndex: 0,
+  deckChatMessages: [],
+  deckUndoSlides: null,
+  slideRightTab: 'chat',
   aiProviders: [],
   aiPresets: {},
   tokens: [],
@@ -1117,8 +1120,89 @@ async function loadSlidesTab() {
   if (!state.activeDeck || !state.decks.some((d) => d.id === state.activeDeck.id)) {
     state.activeDeck = state.decks[0] ? structuredClone(state.decks[0]) : null;
     state.activeSlideIndex = 0;
+    state.deckUndoSlides = null;
   }
+  await loadDeckChat();
   renderSlideStudio();
+}
+
+async function loadDeckChat() {
+  if (!state.activeWorkspace || !state.activeDeck) {
+    state.deckChatMessages = [];
+    renderDeckChat();
+    return;
+  }
+  try {
+    const { messages } = await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
+    );
+    state.deckChatMessages = messages || [];
+  } catch {
+    state.deckChatMessages = [];
+  }
+  renderDeckChat();
+}
+
+function setSlideRightTab(tab) {
+  state.slideRightTab = tab === 'edit' ? 'edit' : 'chat';
+  $('slideTabChatBtn').classList.toggle('active', state.slideRightTab === 'chat');
+  $('slideTabEditBtn').classList.toggle('active', state.slideRightTab === 'edit');
+  $('slideChatPane').hidden = state.slideRightTab !== 'chat';
+  $('slideEditPane').hidden = state.slideRightTab !== 'edit';
+}
+
+function renderDeckChat(pendingMsg = null) {
+  const el = $('slideChatMessages');
+  if (!el) return;
+  $('slideChatUndoBtn').hidden = !state.deckUndoSlides;
+
+  const msgs = state.deckChatMessages || [];
+  if (!msgs.length && !pendingMsg) {
+    el.innerHTML = `<div class="chat-empty">
+      <div class="bold sm">Chatta direkt med AI om denna presentation</div>
+      <p class="muted xs">Be AI:n ändra rubriker, skriva om på svenska/engelska, lägga till slides eller bolla upplägg — ditt Brand Kit och projektets regler följer alltid med.</p>
+      <div class="chat-suggestions">
+        <button type="button" class="chip" data-chat-suggest="Gör om detta till en vass 6-slide sälj- och lanseringspitch i vår brand voice.">6-slide pitch</button>
+        <button type="button" class="chip" data-chat-suggest="Skriv om hela presentationen på skarp, naturlig svenska utan floskler.">Skriv på svenska</button>
+        <button type="button" class="chip" data-chat-suggest="Förbättra bara den aktuella sliden med starkare rubrik och tydligare punkter.">Vässa denna slide</button>
+        <button type="button" class="chip" data-chat-suggest="Lägg till en ny slide som visar varför vi är bättre än alternativ.">Lägg till jämförelse</button>
+      </div>
+    </div>`;
+    el.querySelectorAll('[data-chat-suggest]').forEach((b) => {
+      b.addEventListener('click', () => {
+        $('slideAiPrompt').value = b.dataset.chatSuggest;
+        $('slideAiPrompt').focus();
+      });
+    });
+    return;
+  }
+
+  const all = pendingMsg
+    ? [
+        ...msgs,
+        { role: 'user', content: pendingMsg, created_at: new Date().toISOString() },
+        { role: 'assistant', content: 'Tänker och uppdaterar slides…', pending: true },
+      ]
+    : msgs;
+
+  el.innerHTML = all
+    .map((m) => {
+      const badge =
+        m.slides_updated > 0
+          ? `<span class="pill skill">Uppdaterade ${m.slides_updated} slide${m.slides_updated > 1 ? 's' : ''}</span>`
+          : '';
+      const meta =
+        m.role === 'assistant' && !m.pending
+          ? `<div class="chat-meta"><span>${esc(m.provider_label || 'AI')}</span>${badge}</div>`
+          : '';
+      return `<div class="chat-msg ${esc(m.role)}${m.pending ? ' muted' : ''}">
+        <div>${esc(m.content)}</div>
+        ${meta}
+      </div>`;
+    })
+    .join('');
+
+  el.scrollTop = el.scrollHeight;
 }
 
 function renderSlideStudio() {
@@ -1135,11 +1219,13 @@ function renderSlideStudio() {
     : '<p class="muted xs">No decks yet. Click + Deck to create one.</p>';
 
   dl.querySelectorAll('[data-deck-id]').forEach((b) => {
-    b.addEventListener('click', () => {
+    b.addEventListener('click', async () => {
       const found = state.decks.find((x) => x.id === b.dataset.deckId);
       if (found) {
         state.activeDeck = structuredClone(found);
         state.activeSlideIndex = 0;
+        state.deckUndoSlides = null;
+        await loadDeckChat();
         renderSlideStudio();
       }
     });
@@ -1420,59 +1506,102 @@ $('slideDelBtn').addEventListener('click', () => {
 
 $('slideAddAiKeyBtn').addEventListener('click', openAiProviderModal);
 $('connectAddAiKeyBtn').addEventListener('click', openAiProviderModal);
+$('slideTabChatBtn').addEventListener('click', () => setSlideRightTab('chat'));
+$('slideTabEditBtn').addEventListener('click', () => setSlideRightTab('edit'));
 
-document.querySelectorAll('[data-ai-quick]').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    $('slideAiPrompt').value = chip.dataset.aiQuick;
-    $('slideAiPrompt').focus();
-  });
-});
-
-$('slideAiRunBtn').addEventListener('click', async () => {
+async function sendSlideChat() {
   if (!state.activeWorkspace || !state.activeDeck) return;
-  const instruction = $('slideAiPrompt').value.trim();
-  if (!instruction) {
-    toast('Enter an instruction for the AI Co-Pilot');
-    return;
-  }
+  const message = $('slideAiPrompt').value.trim();
+  if (!message) return;
+
   const providerId = $('slideAiProviderSelect').value || null;
   if (!providerId && !state.aiProviders.length) {
     openAiProviderModal();
     return;
   }
+
   const btn = $('slideAiRunBtn');
-  const statusEl = $('slideAiStatus');
+  const prevSlides = structuredClone(state.activeDeck.slides);
+  $('slideAiPrompt').value = '';
   btn.disabled = true;
-  btn.textContent = 'Generating…';
-  statusEl.hidden = false;
-  statusEl.textContent = 'Sending Brand Kit, workspace rules, and slides to AI…';
+  btn.textContent = '…';
+  renderDeckChat(message);
+
   try {
     const res = await api(
-      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/ai-iterate`,
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
       {
         method: 'POST',
         body: {
           providerId,
-          instruction,
+          message,
           scope: $('slideAiScope').value,
           slideIndex: state.activeSlideIndex,
         },
       },
     );
-    state.activeDeck = structuredClone(res.deck);
-    if (res.deck.slug === 'prepared-overview') state.preparedDeck = res.deck;
-    const idx = state.decks.findIndex((d) => d.id === res.deck.id);
-    if (idx !== -1) state.decks[idx] = res.deck;
-    renderSlideStudio();
-    statusEl.textContent = `${res.provider.name}: ${res.summary}`;
-    toast('Slides updated by AI');
+    state.deckChatMessages = res.messages || [];
+    if (res.slides_updated > 0) {
+      state.deckUndoSlides = prevSlides;
+      state.activeDeck = structuredClone(res.deck);
+      if (res.deck.slug === 'prepared-overview') state.preparedDeck = res.deck;
+      const idx = state.decks.findIndex((d) => d.id === res.deck.id);
+      if (idx !== -1) state.decks[idx] = res.deck;
+      renderSlideStudio();
+      toast(`AI uppdaterade ${res.slides_updated} slide${res.slides_updated > 1 ? 's' : ''}`);
+    }
+    renderDeckChat();
   } catch (err) {
-    statusEl.textContent = `Error: ${err.message}`;
+    state.deckChatMessages.push({
+      role: 'error',
+      content: `Fel: ${err.message}`,
+      created_at: new Date().toISOString(),
+    });
+    renderDeckChat();
     toast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Run AI Co-Pilot';
+    btn.textContent = 'Send';
+    $('slideAiPrompt').focus();
   }
+}
+
+$('slideAiRunBtn').addEventListener('click', sendSlideChat);
+$('slideAiPrompt').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendSlideChat();
+  }
+});
+
+$('slideChatUndoBtn').addEventListener('click', async () => {
+  if (!state.deckUndoSlides || !state.activeDeck || !state.activeWorkspace) return;
+  const restored = state.deckUndoSlides;
+  state.deckUndoSlides = null;
+  state.activeDeck.slides = restored;
+  const { deck } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}`,
+    { method: 'PUT', body: state.activeDeck },
+  );
+  state.activeDeck = structuredClone(deck);
+  const idx = state.decks.findIndex((d) => d.id === deck.id);
+  if (idx !== -1) state.decks[idx] = deck;
+  renderSlideStudio();
+  renderDeckChat();
+  toast('Ångrade senaste AI-ändringen');
+});
+
+$('slideChatClearBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace || !state.activeDeck) return;
+  if (!state.deckChatMessages.length) return;
+  if (!confirm('Rensa chatthistoriken för denna presentation?')) return;
+  await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
+    { method: 'DELETE' },
+  );
+  state.deckChatMessages = [];
+  renderDeckChat();
+  toast('Chatten rensad');
 });
 
 $('slideCliHandoffBtn').addEventListener('click', async () => {
