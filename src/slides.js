@@ -158,8 +158,34 @@ export function starterSlides(title, subtitle = '') {
   ];
 }
 
+/**
+ * Safely sanitizes inline SVG markup for diagrams/flowcharts on slides.
+ * Strips scripts, event handlers, foreignObject, iframes, and javascript: URIs.
+ */
+export function sanitizeSvg(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const match = s.match(/<svg\b[\s\S]*?<\/svg>/i);
+  if (!match) return '';
+  let svg = match[0];
+  svg = svg.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+  svg = svg.replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '');
+  svg = svg.replace(/<(?:iframe|object|embed|link|meta)\b[^>]*>[\s\S]*?<\/(?:iframe|object|embed|link|meta)>/gi, '');
+  svg = svg.replace(/<(?:iframe|object|embed|link|meta)\b[^>]*\/?>/gi, '');
+  svg = svg.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  svg = svg.replace(/(?:href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
+  return svg.slice(0, 60_000);
+}
+
+function sanitizeImageUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('/uploads/') || /^https?:\/\//i.test(s)) return s;
+  return '';
+}
+
 function sanitizeSlide(s) {
-  const validLayouts = ['cover', 'bullets', 'two-col', 'metrics', 'quote', 'cta'];
+  const validLayouts = ['cover', 'bullets', 'two-col', 'metrics', 'quote', 'cta', 'image-split', 'image-full'];
   return {
     id: String(s?.id || randomUUID()),
     layout: validLayouts.includes(s?.layout) ? s.layout : 'bullets',
@@ -184,8 +210,33 @@ function sanitizeSlide(s) {
     quote: String(s?.quote || '').trim(),
     quoteAuthor: String(s?.quoteAuthor || '').trim(),
     cta: String(s?.cta || '').trim(),
+    imageUrl: sanitizeImageUrl(s?.imageUrl),
+    imageCaption: String(s?.imageCaption || '').trim(),
+    imageFit: s?.imageFit === 'cover' ? 'cover' : 'contain',
+    diagramSvg: sanitizeSvg(s?.diagramSvg),
     speakerNotes: String(s?.speakerNotes || '').trim(),
   };
+}
+
+export function listMediaAssets(db, workspaceId) {
+  return db
+    .prepare('SELECT id, workspace_id, label, url, created_at FROM media_assets WHERE workspace_id = ? ORDER BY created_at DESC')
+    .all(workspaceId);
+}
+
+export function createMediaAsset(db, workspaceId, user, { label, url }) {
+  const id = randomUUID();
+  const ts = nowIso();
+  const cleanLabel = String(label || 'Screenshot').trim().slice(0, 120);
+  db.prepare(
+    'INSERT INTO media_assets (id, workspace_id, label, url, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(id, workspaceId, cleanLabel, url, user?.id || null, ts);
+  return db.prepare('SELECT id, workspace_id, label, url, created_at FROM media_assets WHERE id = ?').get(id);
+}
+
+export function deleteMediaAsset(db, workspaceId, id) {
+  const info = db.prepare('DELETE FROM media_assets WHERE id = ? AND workspace_id = ?').run(id, workspaceId);
+  return info.changes > 0;
 }
 
 export function listDecks(db, workspaceId) {
@@ -540,6 +591,36 @@ export function renderDeckHtml(deck, brand, workspaceName = '') {
             <div class="col-card"><ul>${left}</ul></div>
             <div class="col-card">${s.rightTitle ? `<h3>${esc(s.rightTitle)}</h3>` : ''}<ul>${right}</ul></div>
           </div>`;
+      } else if (s.layout === 'image-split') {
+        const list = (s.bullets || []).map((b) => `<li>${esc(b)}</li>`).join('');
+        const visual = s.diagramSvg
+          ? `<div class="visual-box svg-box">${sanitizeSvg(s.diagramSvg)}</div>`
+          : s.imageUrl
+            ? `<div class="visual-box"><img src="${esc(s.imageUrl)}" alt="${esc(s.imageCaption || s.title)}" style="object-fit:${s.imageFit === 'cover' ? 'cover' : 'contain'}"/></div>`
+            : `<div class="visual-box empty-visual">${esc(s.imageCaption || 'Lägg till bild eller SVG-diagram')}</div>`;
+        bodyHtml = `
+          ${s.eyebrow ? `<div class="eyebrow">${esc(s.eyebrow)}</div>` : ''}
+          <h2>${esc(s.title)}</h2>
+          ${s.subtitle ? `<p class="subtitle">${esc(s.subtitle)}</p>` : ''}
+          <div class="split-visual">
+            <div>${list ? `<ul class="bullets">${list}</ul>` : ''}</div>
+            <div class="visual-col">
+              ${visual}
+              ${s.imageCaption ? `<div class="img-caption">${esc(s.imageCaption)}</div>` : ''}
+            </div>
+          </div>`;
+      } else if (s.layout === 'image-full') {
+        const visual = s.diagramSvg
+          ? `<div class="visual-box full-visual svg-box">${sanitizeSvg(s.diagramSvg)}</div>`
+          : s.imageUrl
+            ? `<div class="visual-box full-visual"><img src="${esc(s.imageUrl)}" alt="${esc(s.imageCaption || s.title)}" style="object-fit:${s.imageFit === 'cover' ? 'cover' : 'contain'}"/></div>`
+            : `<div class="visual-box full-visual empty-visual">${esc(s.imageCaption || 'Lägg till bild eller SVG-diagram')}</div>`;
+        bodyHtml = `
+          ${s.eyebrow ? `<div class="eyebrow">${esc(s.eyebrow)}</div>` : ''}
+          <h2>${esc(s.title)}</h2>
+          ${s.subtitle ? `<p class="subtitle">${esc(s.subtitle)}</p>` : ''}
+          ${visual}
+          ${s.imageCaption ? `<div class="img-caption">${esc(s.imageCaption)}</div>` : ''}`;
       } else if (s.layout === 'cta') {
         bodyHtml = `
           <div class="cta-inner">
@@ -641,6 +722,17 @@ export function renderDeckHtml(deck, brand, workspaceName = '') {
     display: inline-block; margin-top: 16px; padding: 16px 32px; border-radius: 999px;
     background: var(--accent); color: #fff; font-weight: 700; font-size: 20px; width: fit-content;
   }
+  .split-visual { display: grid; grid-template-columns: 1fr 1.15fr; gap: 28px; align-items: center; }
+  .visual-col { display: flex; flex-direction: column; gap: 10px; }
+  .visual-box {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; display: grid; place-items: center; min-height: 260px; max-height: 410px; padding: 12px;
+  }
+  .visual-box.full-visual { width: 100%; min-height: 320px; max-height: 450px; }
+  .visual-box img { max-width: 100%; max-height: 100%; width: 100%; height: 100%; border-radius: 8px; }
+  .visual-box.svg-box svg { width: 100%; height: auto; max-height: 390px; display: block; }
+  .empty-visual { color: var(--muted); font-size: 16px; border-style: dashed; text-align: center; padding: 28px; }
+  .img-caption { font-size: 14px; color: var(--muted); text-align: center; }
   .controls {
     position: fixed; bottom: 18px; right: 24px; display: flex; gap: 8px; z-index: 10;
   }

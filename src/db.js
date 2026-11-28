@@ -199,6 +199,17 @@ export function openDatabase(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_deck_chats_deck ON deck_chats(deck_id, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS media_assets (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      url TEXT NOT NULL,
+      uploaded_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_assets_ws ON media_assets(workspace_id, created_at DESC);
   `);
 
   // Safe idempotent column migrations for existing trail.db files

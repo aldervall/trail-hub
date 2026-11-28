@@ -15,7 +15,7 @@ import {
   updateLearning,
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
-import { createDeck, ensurePreparedDeck, getBrand, getDeck, listDecks, updateDeck } from './slides.js';
+import { createDeck, ensurePreparedDeck, getBrand, getDeck, listDecks, listMediaAssets, updateDeck } from './slides.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 const PROTOCOL_VERSION = '2025-06-18';
@@ -218,7 +218,8 @@ const TOOLS = [
         notes: { type: 'string' },
         slides: {
           type: 'array',
-          description: 'Ordered slides using layouts: cover, bullets, two-col, metrics, quote, cta.',
+          description:
+            'Ordered slides using layouts: cover, bullets, two-col, metrics, quote, cta, image-split, image-full. Supports imageUrl, imageCaption, imageFit, and inline diagramSvg.',
           items: { type: 'object' },
         },
         workspace: { type: 'string' },
@@ -511,6 +512,7 @@ export function createMcpHandler(db, config) {
 
     if (name === 'make_collateral') {
       const brand = getBrand(db, ws.id);
+      const media = listMediaAssets(db, ws.id);
       ensurePreparedDeck(db, ws, user);
       const decks = listDecks(db, ws.id);
       const brandRules = listLearnings(db, ws.id, { status: 'active' }).filter(
@@ -528,6 +530,7 @@ export function createMcpHandler(db, config) {
         requested_kind: a.kind,
         task: a.task || '',
         brand,
+        media_assets: media.map((m) => ({ id: m.id, label: m.label, url: m.url })),
         brand_rules: brandRules.map((r) => ({ title: r.title, body: r.body, always_follow: r.always_follow })),
         sample_decks: decks.slice(0, 5).map((d) => ({
           id: d.id,

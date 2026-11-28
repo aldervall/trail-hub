@@ -14,6 +14,7 @@ const state = {
   brandPrepIndex: 0,
   logoCandidates: [],
   decks: [],
+  workspaceMedia: [],
   activeDeck: null,
   activeSlideIndex: 0,
   deckChatMessages: [],
@@ -1114,13 +1115,15 @@ function openAiProviderModal() {
 
 async function loadSlidesTab() {
   if (!state.activeWorkspace) return;
-  const [brandRes, decksRes] = await Promise.all([
+  const [brandRes, decksRes, mediaRes] = await Promise.all([
     api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`),
     api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks`),
+    api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/media`),
     loadAiProviders(),
   ]);
   state.brand = brandRes.brand;
   state.decks = decksRes.decks;
+  state.workspaceMedia = mediaRes.media || [];
   if (!state.activeDeck || !state.decks.some((d) => d.id === state.activeDeck.id)) {
     state.activeDeck = state.decks[0] ? structuredClone(state.decks[0]) : null;
     state.activeSlideIndex = 0;
@@ -1338,11 +1341,28 @@ function renderSlideEditor(slide) {
   }
 
   const metricsText = (slide.metrics || []).map((m) => `${m.value} | ${m.label}`).join('\n');
+  const isVisualLayout = slide.layout === 'image-split' || slide.layout === 'image-full';
+  const mediaStripHtml = state.workspaceMedia.length
+    ? `<div class="stack xs">
+        <span class="muted xs">Projektets bilder (klicka för att välja)</span>
+        <div class="media-strip">
+          ${state.workspaceMedia
+            .map(
+              (m) => `<button type="button" class="media-chip" data-pick-media="${esc(m.url)}" data-pick-label="${esc(m.label)}">
+                <img src="${esc(m.url)}" alt="" />
+                <span>${esc(m.label)}</span>
+              </button>`,
+            )
+            .join('')}
+        </div>
+      </div>`
+    : '';
+
   form.innerHTML = `
     <h4>Edit Slide</h4>
     <label><span>Layout</span>
       <select id="seLayout">
-        ${['cover', 'bullets', 'two-col', 'metrics', 'quote', 'cta']
+        ${['cover', 'bullets', 'two-col', 'metrics', 'quote', 'cta', 'image-split', 'image-full']
           .map((l) => `<option value="${l}" ${slide.layout === l ? 'selected' : ''}>${l}</option>`)
           .join('')}
       </select>
@@ -1351,8 +1371,28 @@ function renderSlideEditor(slide) {
     <label><span>Title</span><input id="seTitle" value="${esc(slide.title || '')}" /></label>
     <label><span>Subtitle</span><textarea id="seSubtitle" rows="2">${esc(slide.subtitle || '')}</textarea></label>
     ${
-      slide.layout === 'bullets' || slide.layout === 'two-col'
+      slide.layout === 'bullets' || slide.layout === 'two-col' || slide.layout === 'image-split'
         ? `<label><span>Bullets (one per line)</span><textarea id="seBullets" rows="4">${esc((slide.bullets || []).join('\n'))}</textarea></label>`
+        : ''
+    }
+    ${
+      isVisualLayout
+        ? `<div class="stack xs">
+             <div class="row between">
+               <span class="muted xs bold">Bild / Skärmdump</span>
+               <label class="btn ghost xs file-btn">Ladda upp bild<input id="seImageFile" type="file" accept="image/*" hidden /></label>
+             </div>
+             <input id="seImageUrl" class="input sm" value="${esc(slide.imageUrl || '')}" placeholder="/uploads/... eller https://..." />
+             <div class="row gap-xs">
+               <input id="seImageCaption" class="input sm flex-1" value="${esc(slide.imageCaption || '')}" placeholder="Bildtext (valfri)" />
+               <select id="seImageFit" class="input sm">
+                 <option value="contain" ${slide.imageFit !== 'cover' ? 'selected' : ''}>Contain</option>
+                 <option value="cover" ${slide.imageFit === 'cover' ? 'selected' : ''}>Cover</option>
+               </select>
+             </div>
+             ${mediaStripHtml}
+             <label><span>Inline SVG Diagram (valfri — eller låt AI rita)</span><textarea id="seDiagramSvg" rows="3" placeholder="<svg viewBox=&quot;0 0 640 360&quot;>...</svg>">${esc(slide.diagramSvg || '')}</textarea></label>
+           </div>`
         : ''
     }
     ${
@@ -1420,6 +1460,47 @@ function renderSlideEditor(slide) {
   $('seQuote')?.addEventListener('input', (e) => { slide.quote = e.target.value; sync(); });
   $('seQuoteAuthor')?.addEventListener('input', (e) => { slide.quoteAuthor = e.target.value; sync(); });
   $('seCta')?.addEventListener('input', (e) => { slide.cta = e.target.value; sync(); });
+  $('seImageUrl')?.addEventListener('input', (e) => { slide.imageUrl = e.target.value.trim(); sync(); });
+  $('seImageCaption')?.addEventListener('input', (e) => { slide.imageCaption = e.target.value; sync(); });
+  $('seImageFit')?.addEventListener('change', (e) => { slide.imageFit = e.target.value; sync(); });
+  $('seDiagramSvg')?.addEventListener('input', (e) => { slide.diagramSvg = e.target.value; sync(); });
+  $('seImageFile')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const asset = await uploadWorkspaceMediaFile(file);
+    if (asset) {
+      slide.imageUrl = asset.url;
+      slide.diagramSvg = '';
+      if (!slide.imageCaption) slide.imageCaption = asset.label;
+      renderSlideStudio();
+    }
+  });
+  form.querySelectorAll('[data-pick-media]').forEach((b) => {
+    b.addEventListener('click', () => {
+      slide.imageUrl = b.dataset.pickMedia;
+      slide.diagramSvg = '';
+      if (!slide.imageCaption) slide.imageCaption = b.dataset.pickLabel;
+      renderSlideStudio();
+    });
+  });
+}
+
+async function uploadWorkspaceMediaFile(file, customLabel = '') {
+  if (!state.activeWorkspace || !file) return null;
+  const label = customLabel || file.name?.replace(/\.[^.]+$/, '') || 'Skärmdump';
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Kunde inte läsa filen'));
+    reader.readAsDataURL(file);
+  });
+  const { asset } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/media`,
+    { method: 'POST', body: { label, data_url: dataUrl } },
+  );
+  state.workspaceMedia.unshift(asset);
+  toast(`Bild uppladdad: ${asset.label}`);
+  return asset;
 }
 
 function renderFeedbackList(deck) {
@@ -1638,6 +1719,44 @@ async function sendSlideChat() {
 }
 
 $('slideAiRunBtn').addEventListener('click', sendSlideChat);
+$('chatMediaFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const asset = await uploadWorkspaceMediaFile(file);
+    if (asset) {
+      const box = $('slideAiPrompt');
+      const note = `Använd uppladdad bild "${asset.label}" (${asset.url}) `;
+      box.value = box.value ? `${box.value}\n${note}` : note;
+      box.focus();
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    e.target.value = '';
+  }
+});
+$('slideAiPrompt').addEventListener('paste', async (e) => {
+  const items = [...(e.clipboardData?.items || [])];
+  const imgItem = items.find((it) => it.type.startsWith('image/'));
+  if (!imgItem) return;
+  e.preventDefault();
+  const file = imgItem.getAsFile();
+  if (!file) return;
+  const label = prompt('Namn på inklistrad skärmdump (t.ex. "Sidopanel bredvid SD+"):', 'Skärmdump');
+  if (label === null) return;
+  try {
+    const asset = await uploadWorkspaceMediaFile(file, label.trim() || 'Skärmdump');
+    if (asset) {
+      const box = $('slideAiPrompt');
+      const note = `Lägg in skärmdumpen "${asset.label}" (${asset.url}) `;
+      box.value = box.value ? `${box.value}\n${note}` : note;
+      box.focus();
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+});
 $('slideAiPrompt').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();

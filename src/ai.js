@@ -8,7 +8,7 @@ import {
 import { nowIso } from './db.js';
 import { logActivity } from './auth.js';
 import { listLearnings } from './memory.js';
-import { getBrand, getDeck, updateDeck } from './slides.js';
+import { getBrand, getDeck, listMediaAssets, updateDeck } from './slides.js';
 
 export const PROVIDER_PRESETS = {
   'antigravity-cli': {
@@ -526,6 +526,10 @@ function slideSignature(s) {
     quote: s.quote || '',
     quoteAuthor: s.quoteAuthor || '',
     cta: s.cta || '',
+    imageUrl: s.imageUrl || '',
+    imageCaption: s.imageCaption || '',
+    imageFit: s.imageFit || 'contain',
+    diagramSvg: s.diagramSvg || '',
   });
 }
 
@@ -612,6 +616,7 @@ export async function chatWithDeckAi(
 
   const apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
   const brand = getBrand(db, workspace.id);
+  const mediaAssets = listMediaAssets(db, workspace.id);
   const learnings = listLearnings(db, workspace.id, { status: 'active', viewerUserId: user?.id || null });
   const rules = learnings.filter((l) => l.always_follow);
   const topMemories = learnings.filter((l) => !l.always_follow && l.kind !== 'skill').slice(0, 10);
@@ -632,8 +637,13 @@ Rules:
 - When the user asks to change, add, rewrite, translate, shorten, reorder, or create slides, set "slides" to the updated array. Preserve existing slide "id" fields on unchanged or edited slides so diffs stay accurate.
   - ${singleMode ? `The user selected CURRENT SLIDE ONLY (slide #${slideIndex + 1}). Return a 1-element "slides" array for that slide.` : 'Return the full updated "slides" array for the whole deck.'}
 - When the user is only asking a question or brainstorming without wanting slide edits yet, set "slides": null and "changes": [].
-- Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta".
-- Slide fields: id, layout, eyebrow, title, subtitle, bullets (string[]), rightTitle, rightBullets (string[]), metrics ([{value,label}]), quote, quoteAuthor, cta, speakerNotes.
+- Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta", "image-split", "image-full".
+  - Use "image-split" for text/bullets on the left + a screenshot or custom SVG diagram on the right.
+  - Use "image-full" for a large centered diagram or product screenshot with title and caption.
+- Images & Diagrams ARE FULLY SUPPORTED:
+  - Set "imageUrl" to any uploaded workspace media URL (from workspace_media below) or an image URL, with optional "imageCaption" and "imageFit" ("contain" or "cover").
+  - For flowcharts, architecture diagrams, security flows, or concept sketches, generate clean, crisp, brand-colored inline SVG directly in "diagramSvg" (e.g. <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">...</svg> with readable text >=14px, clean rounded boxes, arrows, and the workspace Brand Kit colors — no scripts).
+- Slide fields: id, layout, eyebrow, title, subtitle, bullets (string[]), rightTitle, rightBullets (string[]), metrics ([{value,label}]), quote, quoteAuthor, cta, imageUrl, imageCaption, imageFit, diagramSvg, speakerNotes.
 - Strictly obey the workspace Brand Kit (voice, off-brand list) and all always-follow rules.
 
 Workspace Context:
@@ -647,6 +657,7 @@ ${JSON.stringify({
       colors: brand.colors,
       fonts: brand.fonts,
     },
+    workspace_media: mediaAssets.map((m) => ({ label: m.label, url: m.url })),
     always_follow_rules: rules.map((r) => ({ title: r.title, body: r.body })),
     project_memories: topMemories.map((m) => ({ title: m.title, body: m.body.slice(0, 260) })),
     deck: {

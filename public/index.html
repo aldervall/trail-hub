@@ -337,7 +337,11 @@
               <div id="slideChatMessages" class="chat-messages"></div>
 
               <div class="chat-composer">
-                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Skriv vad du vill ändra… (Enter skickar, Shift+Enter ny rad)"></textarea>
+                <label class="btn ghost sm file-btn" title="Ladda upp skärmdump/bild till projektets bildbank (eller klistra in med Ctrl+V)">
+                  📷
+                  <input id="chatMediaFile" type="file" accept="image/*" hidden />
+                </label>
+                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Skriv vad du vill ändra… (Enter skickar, Ctrl+V klistrar in skärmdump)"></textarea>
                 <button id="slideAiRunBtn" class="btn primary sm" type="button">Send</button>
               </div>
             </div>

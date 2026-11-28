@@ -29,11 +29,14 @@ import {
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import {
   createDeck,
+  createMediaAsset,
   deleteDeck,
+  deleteMediaAsset,
   ensurePreparedDeck,
   getBrand,
   getDeck,
   listDecks,
+  listMediaAssets,
   renderDeckHtml,
   updateDeck,
   upsertBrand,
@@ -659,6 +662,28 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
           if (!ok) return sendJson(res, 404, { error: 'AI provider not found' });
           return sendJson(res, 200, { ok: true });
         }
+      }
+
+      // Workspace Media Assets (screenshots & images for slides)
+      if (sub === '/media' && method === 'GET') {
+        return sendJson(res, 200, { media: listMediaAssets(db, ws.id) });
+      }
+
+      if (sub === '/media' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const url = saveBase64Image(config.uploadsDir, body.data_url);
+        const asset = createMediaAsset(db, ws.id, user, {
+          label: body.label || 'Screenshot',
+          url,
+        });
+        return sendJson(res, 201, { asset });
+      }
+
+      const mediaIdMatch = sub.match(/^\/media\/([^/]+)$/);
+      if (mediaIdMatch && method === 'DELETE') {
+        const ok = deleteMediaAsset(db, ws.id, decodeURIComponent(mediaIdMatch[1]));
+        if (!ok) return sendJson(res, 404, { error: 'Media asset not found' });
+        return sendJson(res, 200, { ok: true });
       }
 
       // Slide Decks

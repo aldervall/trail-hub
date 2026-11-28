@@ -15,6 +15,31 @@ function brandFont(brand, role, fallback) {
   return f ? `'${f.name}', ${f.fallback || fallback}` : fallback;
 }
 
+function safeClientSvg(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = s.match(/<svg\b[\s\S]*?<\/svg>/i);
+  if (!m) return '';
+  return m[0]
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(?:href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
+}
+
+function renderVisualBlock(slide, surface, text, full = false) {
+  const svg = safeClientSvg(slide.diagramSvg);
+  const cls = full ? 'sp-visual sp-visual-full' : 'sp-visual';
+  if (svg) {
+    return `<div class="${cls} sp-svg" style="background:${surface};border:1px solid ${text}22">${svg}</div>`;
+  }
+  if (slide.imageUrl) {
+    const fit = slide.imageFit === 'cover' ? 'cover' : 'contain';
+    return `<div class="${cls}" style="background:${surface};border:1px solid ${text}22"><img src="${esc(slide.imageUrl)}" alt="${esc(slide.imageCaption || slide.title)}" style="object-fit:${fit}" /></div>`;
+  }
+  return `<div class="${cls} sp-visual-empty" style="background:${surface};border:1px dashed ${text}33">${esc(slide.imageCaption || 'Ladda upp skärmdump (📷 / Ctrl+V) eller be AI rita ett SVG-diagram')}</div>`;
+}
+
 export function renderSlideCanvas(container, slide, brand, { workspaceName = '', index = 0, total = 1 } = {}) {
   if (!slide) {
     container.innerHTML = '<div class="muted" style="margin:auto">No slide selected</div>';
@@ -76,6 +101,30 @@ export function renderSlideCanvas(container, slide, brand, { workspaceName = '',
           <ul>${right}</ul>
         </div>
       </div>
+    `;
+  } else if (slide.layout === 'image-split') {
+    const list = (slide.bullets || [])
+      .map((b) => `<li style="background:${surface};border:1px solid ${text}22;border-left:3px solid ${accent}">${esc(b)}</li>`)
+      .join('');
+    body = `
+      ${slide.eyebrow ? `<div class="sp-eyebrow" style="color:${accent}">${esc(slide.eyebrow)}</div>` : ''}
+      <h2 class="sp-h2" style="font-family:${hFont}">${esc(slide.title)}</h2>
+      ${slide.subtitle ? `<p class="sp-sub">${esc(slide.subtitle)}</p>` : ''}
+      <div class="sp-split-img">
+        <div>${list ? `<ul class="sp-bullets">${list}</ul>` : ''}</div>
+        <div class="sp-visual-col">
+          ${renderVisualBlock(slide, surface, text, false)}
+          ${slide.imageCaption ? `<div class="sp-caption">${esc(slide.imageCaption)}</div>` : ''}
+        </div>
+      </div>
+    `;
+  } else if (slide.layout === 'image-full') {
+    body = `
+      ${slide.eyebrow ? `<div class="sp-eyebrow" style="color:${accent}">${esc(slide.eyebrow)}</div>` : ''}
+      <h2 class="sp-h2" style="font-family:${hFont}">${esc(slide.title)}</h2>
+      ${slide.subtitle ? `<p class="sp-sub">${esc(slide.subtitle)}</p>` : ''}
+      ${renderVisualBlock(slide, surface, text, true)}
+      ${slide.imageCaption ? `<div class="sp-caption">${esc(slide.imageCaption)}</div>` : ''}
     `;
   } else if (slide.layout === 'cta') {
     body = `

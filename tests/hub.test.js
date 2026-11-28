@@ -215,6 +215,56 @@ describe('Trail Hub end-to-end', () => {
     assert.ok(htmlRes.text.includes('Small Hours Pitch'));
     assert.ok(htmlRes.text.includes('#E5534B'));
     assert.ok(htmlRes.text.includes('@media print'));
+
+    // Media upload + image-split & image-full slides with sanitized inline SVG
+    const mediaUpload = await reqJson(`/api/v1/workspaces/${workspaceSlug}/media`, {
+      method: 'POST',
+      headers: auth,
+      body: { label: 'Sidepanel SD+', data_url: png1x1 },
+    });
+    assert.equal(mediaUpload.res.status, 201);
+    assert.ok(mediaUpload.json.asset.url.startsWith('/uploads/'));
+
+    const mediaList = await reqJson(`/api/v1/workspaces/${workspaceSlug}/media`, { headers: auth });
+    assert.equal(mediaList.res.status, 200);
+    assert.equal(mediaList.json.media.length, 1);
+
+    const visualDeck = await reqJson(`/api/v1/workspaces/${workspaceSlug}/decks`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        title: 'Visual Architecture Deck',
+        slides: [
+          {
+            layout: 'image-split',
+            title: 'Filosofi',
+            bullets: ['Tekniker ↔ Kommunanställd'],
+            diagramSvg:
+              '<svg viewBox="0 0 200 100" onclick="alert(1)"><script>evil()</script><rect width="100" height="40"/></svg>',
+            imageCaption: 'Flödesskiss',
+          },
+          {
+            layout: 'image-full',
+            title: 'Sidopanel i drift',
+            imageUrl: mediaUpload.json.asset.url,
+            imageCaption: 'Skärmdump på sidopanelen',
+          },
+        ],
+      },
+    });
+    assert.equal(visualDeck.res.status, 201);
+    const savedSvg = visualDeck.json.deck.slides[0].diagramSvg;
+    assert.ok(savedSvg.includes('<svg'));
+    assert.ok(!savedSvg.includes('<script'));
+    assert.ok(!savedSvg.includes('onclick'));
+
+    const visualHtml = await reqJson(
+      `/api/v1/workspaces/${workspaceSlug}/decks/${visualDeck.json.deck.slug}/export.html`,
+      { headers: auth },
+    );
+    assert.equal(visualHtml.res.status, 200);
+    assert.ok(visualHtml.text.includes(mediaUpload.json.asset.url));
+    assert.ok(visualHtml.text.includes('<rect width="100" height="40"/>'));
   });
 
   it('serves Streamable HTTP MCP over /mcp and /v1/mcp with workspace switching and slide creation', async () => {
