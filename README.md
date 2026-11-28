@@ -1,0 +1,100 @@
+# Trail Hub
+
+Self-hosted, single-container **Team Memory Hub, Interactive Memory Knowledge Graph, Brand Kit Manager, Marketing Slide Studio, and Remote MCP Server**.
+
+Built on **Node.js 24+ ESM** with **zero external npm dependencies** (`node:http`, `node:sqlite`, `node:crypto`). Everything persists in one portable `./data` folder (`trail.db` + `uploads/`), so moving hosts later is just copying `./data` and running `docker compose up -d`.
+
+---
+
+## Features
+
+- **Remote MCP Server (`/mcp` & `/v1/mcp`):** Streamable HTTP JSON-RPC 2.0 with per-device Bearer tokens (`trl_...`) for Antigravity, Claude Code, Cursor, Codex, etc. across all your dev machines.
+  - Tools: `list_workspaces`, `switch_workspace`, `get_context`, `search_learnings`, `save_learning`, `use_skill`, `edit_skill`, `finish_skill`, `get_brand`, `make_collateral`, `save_deck`.
+- **Team-Scoped Workspaces:** Group projects under teams; admins manage users and team membership.
+- **Interactive Memory Graph:** Zoomable force-directed visualization connecting workspaces, repos, learnings, always-follow rules, skills, shared tags, shared files, superseding history, brand kits, and slide decks.
+- **Project Brand Kit:** Website, tagline, logo upload, color palette with share proportions, typography, voice traits, and off-brand rules — automatically returned by `get_brand` and applied live in the Slide Studio.
+- **Marketing Slide Studio:** Create and iterate on multi-slide decks per project (`cover`, `bullets`, `two-col`, `metrics`, `quote`, `cta`), record iteration feedback (fed back to agents via `make_collateral`), present fullscreen, and export standalone HTML / print-to-PDF decks.
+
+---
+
+## Deploy with Docker (e.g. `10.10.0.21:/opt/trail`)
+
+```bash
+cp .env.example .env
+# Edit .env (set PUBLIC_URL=https://trail.aldervall.se)
+
+docker compose up -d --build
+curl -fsS http://127.0.0.1:3400/health
+```
+
+Open `https://trail.aldervall.se` in your browser to complete the one-step Admin + First Workspace setup (or pre-seed via `ADMIN_USERNAME` / `ADMIN_PASSWORD` in `.env`).
+
+### Reverse Proxy Example
+
+**Caddy**
+```caddyfile
+trail.aldervall.se {
+    reverse_proxy 127.0.0.1:3400
+}
+```
+
+**Nginx**
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name trail.aldervall.se;
+
+    location / {
+        proxy_pass http://127.0.0.1:3400;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 12m;
+    }
+}
+```
+
+---
+
+## Connect Your Dev Machines & Projects
+
+1. Go to **Connect & Access** in the web UI and create a named **Device API Token** for each computer (e.g. `MacBook Pro`, `Linux Desktop`, `Travel Laptop`).
+2. Add the remote MCP server once per machine (or per project via `.mcp.json` with `?workspace=<slug>`):
+
+```json
+{
+  "mcpServers": {
+    "trail": {
+      "url": "https://trail.aldervall.se/mcp?workspace=your-project-slug",
+      "headers": {
+        "Authorization": "Bearer trl_your_device_token"
+      }
+    }
+  }
+}
+```
+
+3. Copy the project instruction snippet from **Connect & Access** into your repo's `AGENTS.md` / `CLAUDE.md`.
+
+---
+
+## Moving to Another Server Later
+
+All state lives in `./data`:
+- `./data/trail.db` (SQLite WAL database)
+- `./data/uploads/` (uploaded brand logos)
+
+Stop the container (`docker compose down`), copy `/opt/trail/data` to the new server, and run `docker compose up -d`.
+
+---
+
+## Local Development & Tests
+
+Requires Node.js >= 22.13 (Node 24+ recommended):
+
+```bash
+node --test tests/*.test.js
+node src/server.js
+```

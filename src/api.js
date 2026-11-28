@@ -1,0 +1,582 @@
+import { randomUUID } from 'node:crypto';
+import {
+  SESSION_COOKIE,
+  authenticateRequest,
+  createSession,
+  createUserWithStarterWorkspace,
+  deleteSession,
+  findAccessibleWorkspace,
+  generateApiToken,
+  getAccessibleWorkspaces,
+  hasAnyUsers,
+  hashPassword,
+  logActivity,
+  parseCookies,
+  uniqueSlug,
+  verifyPassword,
+} from './auth.js';
+import { defaultBrand, nowIso, serializeWorkspace, slugify } from './db.js';
+import {
+  buildMemoryGraph,
+  createLearning,
+  createLearningLink,
+  deleteLearning,
+  deleteLearningLink,
+  listLearnings,
+  updateLearning,
+} from './memory.js';
+import {
+  createDeck,
+  deleteDeck,
+  getBrand,
+  getDeck,
+  listDecks,
+  renderDeckHtml,
+  updateDeck,
+  upsertBrand,
+} from './slides.js';
+import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
+
+export function buildProjectSnippets(publicUrl, workspace) {
+  const mcpUrl = `${publicUrl}/mcp?workspace=${encodeURIComponent(workspace.slug)}`;
+  const mcpJson = JSON.stringify(
+    {
+      mcpServers: {
+        trail: {
+          url: mcpUrl,
+          headers: {
+            Authorization: 'Bearer <YOUR_DEVICE_TOKEN>',
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const agentsSnippet = `## Project Memory & Brand (Trail Hub)
+
+This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
+
+- Before exploring or deciding anything non-trivial, call \`get_context\` with your task.
+- Always follow rules returned with \`always_follow: true\`.
+- When you discover an important architectural decision, root cause, or rule worth remembering across machines, offer to save it with \`save_learning\`.
+- Before creating marketing copy, docs, or slide decks, call \`get_brand\` and \`make_collateral\`. You can save or update decks directly via \`save_deck\`.`;
+
+  const trailConfig = JSON.stringify(
+    {
+      server: publicUrl,
+      workspace: workspace.slug,
+      mcpUrl,
+    },
+    null,
+    2,
+  );
+
+  return { mcpUrl, mcpJson, agentsSnippet, trailConfig };
+}
+
+export async function handleApiRequest(db, config, req, res, url) {
+  const path = url.pathname;
+  const method = req.method.toUpperCase();
+
+  try {
+    // Public auth / setup routes
+    if (path === '/api/v1/auth/status' && method === 'GET') {
+      const auth = authenticateRequest(db, req, config);
+      return sendJson(res, 200, {
+        initialized: hasAnyUsers(db),
+        authenticated: Boolean(auth),
+        user: auth?.user || null,
+        publicUrl: config.publicUrl,
+      });
+    }
+
+    if (path === '/api/v1/auth/setup' && method === 'POST') {
+      if (hasAnyUsers(db)) {
+        return sendJson(res, 409, { error: 'Already initialized' });
+      }
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const username = String(body.username || '').trim();
+      const password = String(body.password || '');
+      if (username.length < 2 || password.length < 6) {
+        return sendJson(res, 400, {
+          error: 'Username (min 2 chars) and password (min 6 chars) are required',
+        });
+      }
+      const created = createUserWithStarterWorkspace(db, {
+        username,
+        password,
+        displayName: body.display_name || username,
+        role: 'admin',
+        teamName: body.team_name || config.defaultTeamName,
+        workspaceName: body.workspace_name || 'Main Project',
+      });
+      const session = createSession(db, created.user.id, config.sessionTtlMs);
+      return sendJson(
+        res,
+        201,
+        created,
+        {
+          'Set-Cookie': makeCookieHeader(SESSION_COOKIE, session.token, {
+            maxAge: config.sessionTtlMs / 1000,
+            secure: config.cookieSecure,
+          }),
+        },
+      );
+    }
+
+    if (path === '/api/v1/auth/login' && method === 'POST') {
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const username = String(body.username || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      const row = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+      if (!row || !verifyPassword(password, row.password_hash)) {
+        return sendJson(res, 401, { error: 'Invalid username or password' });
+      }
+      const session = createSession(db, row.id, config.sessionTtlMs);
+      return sendJson(
+        res,
+        200,
+        {
+          user: {
+            id: row.id,
+            username: row.username,
+            display_name: row.display_name,
+            role: row.role,
+          },
+        },
+        {
+          'Set-Cookie': makeCookieHeader(SESSION_COOKIE, session.token, {
+            maxAge: config.sessionTtlMs / 1000,
+            secure: config.cookieSecure,
+          }),
+        },
+      );
+    }
+
+    if (path === '/api/v1/auth/logout' && method === 'POST') {
+      const cookies = parseCookies(req.headers.cookie);
+      deleteSession(db, cookies[SESSION_COOKIE]);
+      return sendJson(
+        res,
+        200,
+        { ok: true },
+        {
+          'Set-Cookie': makeCookieHeader(SESSION_COOKIE, '', {
+            maxAge: 0,
+            secure: config.cookieSecure,
+          }),
+        },
+      );
+    }
+
+    // Authenticated routes below
+    const auth = authenticateRequest(db, req, config);
+    if (!auth) {
+      return sendJson(res, 401, { error: 'Authentication required' });
+    }
+    const { user } = auth;
+
+    // Tokens (per-device MCP access)
+    if (path === '/api/v1/tokens' && method === 'GET') {
+      const rows = db
+        .prepare(
+          `SELECT t.id, t.name, t.prefix, t.default_workspace_id, w.slug AS default_workspace_slug,
+                  t.last_used_at, t.created_at
+           FROM api_tokens t
+           LEFT JOIN workspaces w ON w.id = t.default_workspace_id
+           WHERE t.user_id = ?
+           ORDER BY t.created_at DESC`,
+        )
+        .all(user.id);
+      return sendJson(res, 200, { tokens: rows });
+    }
+
+    if (path === '/api/v1/tokens' && method === 'POST') {
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const name = String(body.name || 'Dev Machine').trim();
+      let defaultWsId = null;
+      if (body.workspace) {
+        const ws = findAccessibleWorkspace(db, user, body.workspace);
+        if (ws) defaultWsId = ws.id;
+      }
+      const tok = generateApiToken();
+      const id = randomUUID();
+      const ts = nowIso();
+      db.prepare(
+        'INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, default_workspace_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, user.id, name, tok.prefix, tok.hash, defaultWsId, ts);
+      return sendJson(res, 201, {
+        id,
+        name,
+        prefix: tok.prefix,
+        token: tok.raw,
+        default_workspace_id: defaultWsId,
+        created_at: ts,
+      });
+    }
+
+    const tokenMatch = path.match(/^\/api\/v1\/tokens\/([^/]+)$/);
+    if (tokenMatch && method === 'DELETE') {
+      const info = db
+        .prepare('DELETE FROM api_tokens WHERE id = ? AND user_id = ?')
+        .run(decodeURIComponent(tokenMatch[1]), user.id);
+      if (!info.changes) return sendJson(res, 404, { error: 'Token not found' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Teams & Users
+    if (path === '/api/v1/teams' && method === 'GET') {
+      const teams =
+        user.role === 'admin'
+          ? db.prepare('SELECT * FROM teams ORDER BY created_at ASC').all()
+          : db
+              .prepare(
+                `SELECT t.* FROM teams t
+                 JOIN team_members tm ON tm.team_id = t.id
+                 WHERE tm.user_id = ?
+                 ORDER BY t.created_at ASC`,
+              )
+              .all(user.id);
+      const membersStmt = db.prepare(
+        `SELECT u.id, u.username, u.display_name, u.role AS global_role, tm.role AS team_role
+         FROM team_members tm JOIN users u ON u.id = tm.user_id WHERE tm.team_id = ?`,
+      );
+      const enriched = teams.map((t) => ({ ...t, members: membersStmt.all(t.id) }));
+      return sendJson(res, 200, { teams: enriched });
+    }
+
+    if (path === '/api/v1/teams' && method === 'POST') {
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const name = String(body.name || '').trim();
+      if (!name) return sendJson(res, 400, { error: 'Team name is required' });
+      const id = randomUUID();
+      const slug = uniqueSlug(db, 'teams', slugify(body.slug || name));
+      const ts = nowIso();
+      db.prepare('INSERT INTO teams (id, slug, name, created_at) VALUES (?, ?, ?, ?)').run(
+        id,
+        slug,
+        name,
+        ts,
+      );
+      db.prepare(
+        'INSERT INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, ?, ?)',
+      ).run(id, user.id, 'owner', ts);
+      return sendJson(res, 201, { team: { id, slug, name, created_at: ts } });
+    }
+
+    if (path === '/api/v1/users' && method === 'GET') {
+      if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin required' });
+      const users = db
+        .prepare('SELECT id, username, display_name, role, created_at FROM users ORDER BY created_at ASC')
+        .all();
+      return sendJson(res, 200, { users });
+    }
+
+    if (path === '/api/v1/users' && method === 'POST') {
+      if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin required' });
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const username = String(body.username || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (username.length < 2 || password.length < 6) {
+        return sendJson(res, 400, { error: 'Username (min 2 chars) and password (min 6 chars) required' });
+      }
+      const existing = db.prepare('SELECT 1 FROM users WHERE username = ?').get(username);
+      if (existing) return sendJson(res, 409, { error: 'Username already exists' });
+      const id = randomUUID();
+      const ts = nowIso();
+      const role = body.role === 'admin' ? 'admin' : 'member';
+      const displayName = String(body.display_name || username).trim();
+      db.prepare(
+        'INSERT INTO users (id, username, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(id, username, displayName, hashPassword(password), role, ts);
+
+      if (body.team_id) {
+        db.prepare(
+          'INSERT OR IGNORE INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, ?, ?)',
+        ).run(body.team_id, id, 'member', ts);
+      }
+      return sendJson(res, 201, {
+        user: { id, username, display_name: displayName, role, created_at: ts },
+      });
+    }
+
+    const teamMemberMatch = path.match(/^\/api\/v1\/teams\/([^/]+)\/members$/);
+    if (teamMemberMatch && method === 'POST') {
+      if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin required' });
+      const teamId = decodeURIComponent(teamMemberMatch[1]);
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const targetUser = db
+        .prepare('SELECT id FROM users WHERE id = ? OR username = ?')
+        .get(body.user_id || '', String(body.username || '').trim().toLowerCase());
+      if (!targetUser) return sendJson(res, 404, { error: 'User not found' });
+      db.prepare(
+        'INSERT OR REPLACE INTO team_members (team_id, user_id, role, created_at) VALUES (?, ?, ?, ?)',
+      ).run(teamId, targetUser.id, body.role === 'owner' ? 'owner' : 'member', nowIso());
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Workspaces
+    if (path === '/api/v1/workspaces' && method === 'GET') {
+      const workspaces = getAccessibleWorkspaces(db, user).map(serializeWorkspace);
+      const countsStmt = db.prepare(
+        "SELECT COUNT(*) AS c FROM learnings WHERE workspace_id = ? AND status = 'active'",
+      );
+      const deckCountsStmt = db.prepare('SELECT COUNT(*) AS c FROM decks WHERE workspace_id = ?');
+      const withCounts = workspaces.map((w) => ({
+        ...w,
+        learning_count: Number(countsStmt.get(w.id).c),
+        deck_count: Number(deckCountsStmt.get(w.id).c),
+      }));
+      return sendJson(res, 200, { workspaces: withCounts });
+    }
+
+    if (path === '/api/v1/workspaces' && method === 'POST') {
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const name = String(body.name || '').trim();
+      if (!name) return sendJson(res, 400, { error: 'Workspace name is required' });
+
+      let teamId = body.team_id;
+      if (!teamId) {
+        const firstTeam =
+          user.role === 'admin'
+            ? db.prepare('SELECT id FROM teams ORDER BY created_at ASC LIMIT 1').get()
+            : db
+                .prepare('SELECT team_id AS id FROM team_members WHERE user_id = ? LIMIT 1')
+                .get(user.id);
+        teamId = firstTeam?.id;
+      } else if (user.role !== 'admin') {
+        const member = db
+          .prepare('SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ?')
+          .get(teamId, user.id);
+        if (!member) {
+          return sendJson(res, 403, { error: 'Not a member of that team' });
+        }
+      }
+      if (!teamId) return sendJson(res, 400, { error: 'No team available for workspace' });
+
+      const id = randomUUID();
+      const slug = uniqueSlug(db, 'workspaces', slugify(body.slug || name));
+      const ts = nowIso();
+      const repos = Array.isArray(body.repos)
+        ? body.repos.map((r) => String(r).trim()).filter(Boolean)
+        : [];
+      db.prepare(
+        'INSERT INTO workspaces (id, team_id, slug, name, description, repos_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        teamId,
+        slug,
+        name,
+        String(body.description || '').trim(),
+        JSON.stringify(repos),
+        ts,
+        ts,
+      );
+
+      const brand = defaultBrand(id);
+      db.prepare(
+        'INSERT INTO brands (workspace_id, website, tagline, logo_url, colors_json, fonts_json, voice_json, off_brand_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        String(body.website || '').trim(),
+        brand.tagline,
+        brand.logo_url,
+        JSON.stringify(brand.colors),
+        JSON.stringify(brand.fonts),
+        JSON.stringify(brand.voice),
+        JSON.stringify(brand.off_brand),
+        ts,
+      );
+
+      logActivity(db, {
+        workspaceId: id,
+        userId: user.id,
+        kind: 'workspace_created',
+        targetId: id,
+        summary: `Created workspace: ${name}`,
+      });
+      const ws = findAccessibleWorkspace(db, user, id);
+      return sendJson(res, 201, { workspace: serializeWorkspace(ws) });
+    }
+
+    // Global memory graph across all accessible workspaces
+    if (path === '/api/v1/graph' && method === 'GET') {
+      const wsParam = url.searchParams.get('workspace');
+      const includeArchived = url.searchParams.get('archived') === '1';
+      const includeTags = url.searchParams.get('tags') !== '0';
+      let workspaces;
+      if (wsParam && wsParam !== 'all') {
+        const one = findAccessibleWorkspace(db, user, wsParam);
+        if (!one) return sendJson(res, 404, { error: 'Workspace not found' });
+        workspaces = [one];
+      } else {
+        workspaces = getAccessibleWorkspaces(db, user);
+      }
+      const graph = buildMemoryGraph(db, workspaces, { includeArchived, includeTags });
+      return sendJson(res, 200, graph);
+    }
+
+    // Workspace-scoped routes
+    const wsMatch = path.match(/^\/api\/v1\/workspaces\/([^/]+)(\/.*)?$/);
+    if (wsMatch) {
+      const wsRef = decodeURIComponent(wsMatch[1]);
+      const sub = wsMatch[2] || '';
+      const wsRow = findAccessibleWorkspace(db, user, wsRef);
+      if (!wsRow) return sendJson(res, 404, { error: 'Workspace not found' });
+      const ws = serializeWorkspace(wsRow);
+
+      if (sub === '' && method === 'GET') {
+        return sendJson(res, 200, { workspace: ws });
+      }
+
+      if (sub === '' && method === 'PATCH') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const name = body.name !== undefined ? String(body.name).trim() : ws.name;
+        const description =
+          body.description !== undefined ? String(body.description).trim() : ws.description;
+        const repos = Array.isArray(body.repos)
+          ? body.repos.map((r) => String(r).trim()).filter(Boolean)
+          : ws.repos;
+        if (!name) return sendJson(res, 400, { error: 'name cannot be empty' });
+        db.prepare(
+          'UPDATE workspaces SET name = ?, description = ?, repos_json = ?, updated_at = ? WHERE id = ?',
+        ).run(name, description, JSON.stringify(repos), nowIso(), ws.id);
+        return sendJson(res, 200, {
+          workspace: serializeWorkspace(findAccessibleWorkspace(db, user, ws.id)),
+        });
+      }
+
+      if (sub === '' && method === 'DELETE') {
+        db.prepare('DELETE FROM workspaces WHERE id = ?').run(ws.id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (sub === '/snippets' && method === 'GET') {
+        return sendJson(res, 200, buildProjectSnippets(config.publicUrl, ws));
+      }
+
+      if (sub === '/activity' && method === 'GET') {
+        const rows = db
+          .prepare('SELECT * FROM activity WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 40')
+          .all(ws.id);
+        return sendJson(res, 200, { activity: rows });
+      }
+
+      // Learnings
+      if (sub === '/learnings' && method === 'GET') {
+        const learnings = listLearnings(db, ws.id, {
+          kind: url.searchParams.get('kind') || undefined,
+          repo: url.searchParams.get('repo') || undefined,
+          tag: url.searchParams.get('tag') || undefined,
+          status: url.searchParams.get('status') || 'active',
+          q: url.searchParams.get('q') || undefined,
+        });
+        return sendJson(res, 200, { learnings });
+      }
+
+      if (sub === '/learnings' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const learning = createLearning(db, ws.id, user, body);
+        return sendJson(res, 201, { learning });
+      }
+
+      const learnIdMatch = sub.match(/^\/learnings\/([^/]+)$/);
+      if (learnIdMatch) {
+        const lid = decodeURIComponent(learnIdMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req, config.maxBodyBytes);
+          const updated = updateLearning(db, ws.id, lid, user, body);
+          if (!updated) return sendJson(res, 404, { error: 'Learning not found' });
+          return sendJson(res, 200, { learning: updated });
+        }
+        if (method === 'DELETE') {
+          const ok = deleteLearning(db, ws.id, lid, user);
+          if (!ok) return sendJson(res, 404, { error: 'Learning not found' });
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      // Explicit links between learnings
+      if (sub === '/links' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const link = createLearningLink(db, ws.id, body);
+        return sendJson(res, 201, { link });
+      }
+
+      const linkIdMatch = sub.match(/^\/links\/([^/]+)$/);
+      if (linkIdMatch && method === 'DELETE') {
+        const ok = deleteLearningLink(db, ws.id, decodeURIComponent(linkIdMatch[1]));
+        if (!ok) return sendJson(res, 404, { error: 'Link not found' });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Brand Kit
+      if (sub === '/brand' && method === 'GET') {
+        return sendJson(res, 200, { brand: getBrand(db, ws.id) });
+      }
+
+      if (sub === '/brand' && (method === 'PUT' || method === 'PATCH')) {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const brand = upsertBrand(db, ws.id, user, body);
+        return sendJson(res, 200, { brand });
+      }
+
+      if (sub === '/brand/logo' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const logoUrl = saveBase64Image(config.uploadsDir, body.data_url);
+        const brand = upsertBrand(db, ws.id, user, { logo_url: logoUrl });
+        return sendJson(res, 200, { logo_url: logoUrl, brand });
+      }
+
+      // Slide Decks
+      if (sub === '/decks' && method === 'GET') {
+        return sendJson(res, 200, { decks: listDecks(db, ws.id) });
+      }
+
+      if (sub === '/decks' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const deck = createDeck(db, ws.id, user, body);
+        return sendJson(res, 201, { deck });
+      }
+
+      const deckExportMatch = sub.match(/^\/decks\/([^/]+)\/export\.html$/);
+      if (deckExportMatch && method === 'GET') {
+        const deck = getDeck(db, ws.id, decodeURIComponent(deckExportMatch[1]));
+        if (!deck) return sendJson(res, 404, { error: 'Deck not found' });
+        const brand = getBrand(db, ws.id);
+        const html = renderDeckHtml(deck, brand, ws.name);
+        return sendText(res, 200, html, 'text/html; charset=utf-8', {
+          'Content-Disposition': `inline; filename="${deck.slug}.html"`,
+        });
+      }
+
+      const deckIdMatch = sub.match(/^\/decks\/([^/]+)$/);
+      if (deckIdMatch) {
+        const did = decodeURIComponent(deckIdMatch[1]);
+        if (method === 'GET') {
+          const deck = getDeck(db, ws.id, did);
+          if (!deck) return sendJson(res, 404, { error: 'Deck not found' });
+          return sendJson(res, 200, { deck });
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const body = await readJsonBody(req, config.maxBodyBytes);
+          const deck = updateDeck(db, ws.id, did, user, body);
+          if (!deck) return sendJson(res, 404, { error: 'Deck not found' });
+          return sendJson(res, 200, { deck });
+        }
+        if (method === 'DELETE') {
+          const ok = deleteDeck(db, ws.id, did, user);
+          if (!ok) return sendJson(res, 404, { error: 'Deck not found' });
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+    }
+
+    return sendJson(res, 404, { error: 'API route not found' });
+  } catch (err) {
+    const status = err.status || 400;
+    return sendJson(res, status, { error: err.message || 'Request failed' });
+  }
+}

@@ -1,0 +1,368 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../src/server.js';
+
+describe('Trail Hub end-to-end', () => {
+  let app;
+  let baseUrl;
+  let tempDir;
+  let adminCookie = '';
+  let deviceToken = '';
+  let workspaceSlug = '';
+  let secondWorkspaceSlug = '';
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'trail-hub-test-'));
+    app = createApp({
+      dataDir: tempDir,
+      uploadsDir: join(tempDir, 'uploads'),
+      dbPath: join(tempDir, 'trail.db'),
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'https://trail.aldervall.se',
+      cookieSecure: false,
+    });
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const addr = app.server.address();
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await app.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  async function reqJson(path, { method = 'GET', body, headers = {} } = {}) {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...headers,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* non-json */
+    }
+    return { res, json, text };
+  }
+
+  it('reports healthy uninitialized status, then completes first-run setup', async () => {
+    const h = await reqJson('/health');
+    assert.equal(h.res.status, 200);
+    assert.equal(h.json.status, 'ok');
+    assert.equal(h.json.initialized, false);
+
+    const setup = await reqJson('/api/v1/auth/setup', {
+      method: 'POST',
+      body: {
+        username: 'niklas',
+        display_name: 'Niklas Aldervall',
+        password: 'supersecretpassword',
+        team_name: 'Aldervall Team',
+        workspace_name: 'Small Hours',
+      },
+    });
+    assert.equal(setup.res.status, 201);
+    assert.equal(setup.json.user.username, 'niklas');
+    workspaceSlug = setup.json.workspace.slug;
+    const setCookie = setup.res.headers.get('set-cookie');
+    assert.ok(setCookie && setCookie.includes('trail_session='));
+    adminCookie = setCookie.split(';')[0];
+
+    // Second setup attempt must fail with 409
+    const dup = await reqJson('/api/v1/auth/setup', {
+      method: 'POST',
+      body: { username: 'other', password: 'password123' },
+    });
+    assert.equal(dup.res.status, 409);
+  });
+
+  it('creates device tokens and enforces auth on protected endpoints', async () => {
+    const unauth = await reqJson('/api/v1/workspaces');
+    assert.equal(unauth.res.status, 401);
+
+    const tok = await reqJson('/api/v1/tokens', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: { name: 'MacBook Pro', workspace: workspaceSlug },
+    });
+    assert.equal(tok.res.status, 201);
+    assert.ok(tok.json.token.startsWith('trl_'));
+    deviceToken = tok.json.token;
+
+    const authed = await reqJson('/api/v1/workspaces', {
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    assert.equal(authed.res.status, 200);
+    assert.equal(authed.json.workspaces.length, 1);
+  });
+
+  it('creates memories, links, superseding rules, and builds the memory visualization graph', async () => {
+    const auth = { Cookie: adminCookie };
+
+    const m1 = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        title: 'Use immutable state updates in engine',
+        body: 'Action handlers must return new state objects to keep snapshots safe.',
+        kind: 'rule',
+        repo: 'small-hours',
+        files: ['src/engine/engine.js'],
+        tags: ['architecture', 'engine'],
+        always_follow: true,
+      },
+    });
+    assert.equal(m1.res.status, 201);
+    assert.equal(m1.json.learning.always_follow, true);
+
+    const m2 = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        title: 'Engine tests use game-harness',
+        body: 'Prefer act() and viewFor() from game-harness.js instead of manual WS mocks.',
+        kind: 'learning',
+        repo: 'small-hours',
+        files: ['src/engine/engine.js', 'tests/engine/game-harness.js'],
+        tags: ['testing', 'engine'],
+      },
+    });
+    assert.equal(m2.res.status, 201);
+
+    const link = await reqJson(`/api/v1/workspaces/${workspaceSlug}/links`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        from_id: m2.json.learning.id,
+        to_id: m1.json.learning.id,
+        relation: 'depends_on',
+      },
+    });
+    assert.equal(link.res.status, 201);
+
+    const graph = await reqJson(`/api/v1/graph?workspace=${workspaceSlug}`, { headers: auth });
+    assert.equal(graph.res.status, 200);
+    assert.ok(graph.json.nodes.some((n) => n.type === 'workspace'));
+    assert.ok(graph.json.nodes.some((n) => n.type === 'repo' && n.label === 'small-hours'));
+    assert.ok(graph.json.nodes.some((n) => n.type === 'rule'));
+    assert.ok(graph.json.nodes.some((n) => n.type === 'learning'));
+    assert.ok(graph.json.nodes.some((n) => n.type === 'tag' && n.label === '#engine'));
+    assert.ok(graph.json.edges.some((e) => e.type === 'shared_file'));
+    assert.ok(graph.json.edges.some((e) => e.type === 'depends_on' && e.explicit === true));
+  });
+
+  it('manages brand kit, uploads logo, creates slide deck, and exports standalone HTML', async () => {
+    const auth = { Cookie: adminCookie };
+
+    // Minimal valid 1x1 PNG base64
+    const png1x1 =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const upload = await reqJson(`/api/v1/workspaces/${workspaceSlug}/brand/logo`, {
+      method: 'POST',
+      headers: auth,
+      body: { data_url: png1x1 },
+    });
+    assert.equal(upload.res.status, 200);
+    assert.ok(upload.json.logo_url.startsWith('/uploads/'));
+
+    const logoRes = await fetch(`${baseUrl}${upload.json.logo_url}`);
+    assert.equal(logoRes.status, 200);
+    assert.equal(logoRes.headers.get('content-type'), 'image/png');
+
+    const brand = await reqJson(`/api/v1/workspaces/${workspaceSlug}/brand`, {
+      method: 'PUT',
+      headers: auth,
+      body: {
+        website: 'https://smallhours.se',
+        tagline: 'Party games for one TV and every phone.',
+        colors: [
+          { name: 'Night Navy', hex: '#08121E', role: 'background', share: 60 },
+          { name: 'Warm Coral', hex: '#E5534B', role: 'accent', share: 20 },
+          { name: 'Ice White', hex: '#F3F6F9', role: 'text', share: 20 },
+        ],
+        off_brand: ['Passing controllers', 'Complex onboarding'],
+      },
+    });
+    assert.equal(brand.res.status, 200);
+    assert.equal(brand.json.brand.website, 'https://smallhours.se');
+
+    const deck = await reqJson(`/api/v1/workspaces/${workspaceSlug}/decks`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        title: 'Small Hours Pitch',
+        subtitle: 'Zero-friction living room party games',
+        audience: 'Partners',
+      },
+    });
+    assert.equal(deck.res.status, 201);
+    assert.equal(deck.json.deck.slides.length, 4);
+
+    const htmlRes = await reqJson(
+      `/api/v1/workspaces/${workspaceSlug}/decks/${deck.json.deck.slug}/export.html`,
+      { headers: auth },
+    );
+    assert.equal(htmlRes.res.status, 200);
+    assert.ok(htmlRes.text.includes('Small Hours Pitch'));
+    assert.ok(htmlRes.text.includes('#E5534B'));
+    assert.ok(htmlRes.text.includes('@media print'));
+  });
+
+  it('serves Streamable HTTP MCP over /mcp and /v1/mcp with workspace switching and slide creation', async () => {
+    // Create a second workspace to test switching
+    const ws2 = await reqJson('/api/v1/workspaces', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+      body: { name: 'Incident Hub', website: 'https://incident-hub.aldervall.se' },
+    });
+    assert.equal(ws2.res.status, 201);
+    secondWorkspaceSlug = ws2.json.workspace.slug;
+
+    const mcpHeaders = { Authorization: `Bearer ${deviceToken}` };
+
+    const init = await reqJson(`/v1/mcp?workspace=${workspaceSlug}`, {
+      method: 'POST',
+      headers: mcpHeaders,
+      body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+    });
+    assert.equal(init.res.status, 200);
+    assert.equal(init.json.result.serverInfo.name, 'trail-hub');
+    assert.ok(init.json.result.instructions.includes('Use immutable state updates in engine'));
+    const sessionId = init.res.headers.get('mcp-session-id');
+    assert.ok(sessionId);
+
+    const list = await reqJson('/mcp', {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': sessionId },
+      body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    });
+    const toolNames = list.json.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('get_context'));
+    assert.ok(toolNames.includes('save_learning'));
+    assert.ok(toolNames.includes('get_brand'));
+    assert.ok(toolNames.includes('make_collateral'));
+    assert.ok(toolNames.includes('save_deck'));
+
+    const ctx = await reqJson('/mcp', {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': sessionId },
+      body: {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'get_context', arguments: { query: 'engine state' } },
+      },
+    });
+    const ctxPayload = JSON.parse(ctx.json.result.content[0].text);
+    assert.equal(ctxPayload.workspace.slug, workspaceSlug);
+    assert.ok(ctxPayload.always_follow_rules.length >= 1);
+
+    const col = await reqJson('/mcp', {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': sessionId },
+      body: {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'make_collateral', arguments: { kind: 'deck', task: 'Investor intro' } },
+      },
+    });
+    const colPayload = JSON.parse(col.json.result.content[0].text);
+    assert.equal(colPayload.brand.website, 'https://smallhours.se');
+    assert.equal(colPayload.sample_decks.length, 1);
+
+    // Switch workspace and save a brand-new slide deck directly from MCP
+    const sw = await reqJson('/mcp', {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': sessionId },
+      body: {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'switch_workspace', arguments: { workspace: secondWorkspaceSlug } },
+      },
+    });
+    assert.equal(JSON.parse(sw.json.result.content[0].text).switched_to.slug, secondWorkspaceSlug);
+
+    const savedDeck = await reqJson('/mcp', {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': sessionId },
+      body: {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'save_deck',
+          arguments: {
+            title: 'Incident Hub Launch',
+            audience: 'Ops Teams',
+            slides: [
+              { layout: 'cover', title: 'Incident Hub', subtitle: 'Calm response under pressure' },
+              { layout: 'cta', title: 'Try it today', cta: 'Open Dashboard' },
+            ],
+          },
+        },
+      },
+    });
+    const deckPayload = JSON.parse(savedDeck.json.result.content[0].text);
+    assert.equal(deckPayload.deck.title, 'Incident Hub Launch');
+    assert.equal(deckPayload.deck.slides.length, 2);
+  });
+
+  it('enforces team isolation between different team members', async () => {
+    const auth = { Cookie: adminCookie };
+    const t2 = await reqJson('/api/v1/teams', {
+      method: 'POST',
+      headers: auth,
+      body: { name: 'External Team' },
+    });
+    assert.equal(t2.res.status, 201);
+
+    const u2 = await reqJson('/api/v1/users', {
+      method: 'POST',
+      headers: auth,
+      body: {
+        username: 'guest',
+        display_name: 'Guest Dev',
+        password: 'guestpassword123',
+        team_id: t2.json.team.id,
+      },
+    });
+    assert.equal(u2.res.status, 201);
+
+    const login = await reqJson('/api/v1/auth/login', {
+      method: 'POST',
+      body: { username: 'guest', password: 'guestpassword123' },
+    });
+    assert.equal(login.res.status, 200);
+    const guestCookie = login.res.headers.get('set-cookie').split(';')[0];
+
+    // Guest should NOT see Aldervall Team workspaces
+    const wsList = await reqJson('/api/v1/workspaces', { headers: { Cookie: guestCookie } });
+    assert.equal(wsList.json.workspaces.length, 0);
+
+    const forbidden = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
+      headers: { Cookie: guestCookie },
+    });
+    assert.equal(forbidden.res.status, 404);
+
+    // Guest should NOT be able to create a workspace inside another team
+    const adminTeams = await reqJson('/api/v1/teams', { headers: auth });
+    const aldervallTeam = adminTeams.json.teams.find((t) => t.name === 'Aldervall Team');
+    const crossTeamCreate = await reqJson('/api/v1/workspaces', {
+      method: 'POST',
+      headers: { Cookie: guestCookie },
+      body: { name: 'Sneaky Project', team_id: aldervallTeam.id },
+    });
+    assert.equal(crossTeamCreate.res.status, 403);
+  });
+});

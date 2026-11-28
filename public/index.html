@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Trail Hub — Team Memory, Graph, Brand & Slides</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Auth / First-Run Gate -->
+  <div id="authGate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-logo">
+        <span class="dot"></span>
+        <span>Trail Hub</span>
+      </div>
+      <h1 id="authTitle">Sign in to Trail Hub</h1>
+      <p id="authSub" class="muted">Self-hosted agent memory, knowledge graph, brand kits & marketing slides.</p>
+      <form id="authForm" class="stack">
+        <label>
+          <span>Username</span>
+          <input id="authUser" type="text" required autocomplete="username" placeholder="niklas" />
+        </label>
+        <label id="authDisplayWrap" hidden>
+          <span>Display Name</span>
+          <input id="authDisplay" type="text" placeholder="Niklas Aldervall" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="authPass" type="password" required autocomplete="current-password" placeholder="••••••••" />
+        </label>
+        <label id="authTeamWrap" hidden>
+          <span>Team Name</span>
+          <input id="authTeam" type="text" placeholder="Aldervall Team" />
+        </label>
+        <label id="authWsWrap" hidden>
+          <span>First Project / Workspace</span>
+          <input id="authWs" type="text" placeholder="Small Hours" />
+        </label>
+        <div id="authError" class="error-banner" hidden></div>
+        <button type="submit" id="authSubmit" class="btn primary full">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Application Shell -->
+  <div id="appShell" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-title">
+          <span class="dot"></span>
+          <span>Trail Hub</span>
+        </div>
+        <div class="ws-picker">
+          <select id="workspaceSelect" aria-label="Active workspace"></select>
+          <button id="newWorkspaceBtn" class="btn ghost sm" title="Create workspace">+ Project</button>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="graph">Memory Graph</button>
+        <button class="nav-tab" data-tab="memories">Memories & Skills</button>
+        <button class="nav-tab" data-tab="brand">Brand Kit</button>
+        <button class="nav-tab" data-tab="slides">Slide Studio</button>
+        <button class="nav-tab" data-tab="connect">Connect & Access</button>
+      </nav>
+
+      <div class="topbar-right">
+        <span id="userBadge" class="user-badge"></span>
+        <button id="logoutBtn" class="btn ghost sm">Sign out</button>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- TAB 1: MEMORY GRAPH -->
+      <section id="tab-graph" class="tab-panel active">
+        <div class="graph-toolbar">
+          <div class="toolbar-group">
+            <input id="graphSearch" type="search" class="input sm" placeholder="Search memories, repos, tags…" />
+            <label class="toggle-chip">
+              <input id="graphAllWs" type="checkbox" />
+              <span>All projects</span>
+            </label>
+            <label class="toggle-chip">
+              <input id="graphShowTags" type="checkbox" checked />
+              <span>Tags</span>
+            </label>
+          </div>
+          <div class="toolbar-group filter-chips" id="graphTypeFilters">
+            <button class="chip active" data-type="workspace"><i class="sw sw-workspace"></i>Project</button>
+            <button class="chip active" data-type="repo"><i class="sw sw-repo"></i>Repo</button>
+            <button class="chip active" data-type="rule"><i class="sw sw-rule"></i>Rule</button>
+            <button class="chip active" data-type="learning"><i class="sw sw-learning"></i>Memory</button>
+            <button class="chip active" data-type="skill"><i class="sw sw-skill"></i>Skill</button>
+            <button class="chip active" data-type="brand"><i class="sw sw-brand"></i>Brand</button>
+            <button class="chip active" data-type="deck"><i class="sw sw-deck"></i>Deck</button>
+          </div>
+          <div class="toolbar-group">
+            <span id="graphStats" class="muted sm">0 nodes</span>
+            <button id="graphFreezeBtn" class="btn ghost sm">Freeze</button>
+            <button id="graphResetBtn" class="btn ghost sm">Reset</button>
+            <button id="graphAddMemBtn" class="btn primary sm">+ Memory</button>
+          </div>
+        </div>
+
+        <div class="graph-stage">
+          <div class="graph-canvas-wrap" id="graphCanvasWrap">
+            <canvas id="graphCanvas"></canvas>
+            <div class="graph-legend">
+              <span><b>Drag</b> node or pan</span>
+              <span><b>Scroll</b> zoom</span>
+              <span><b>Click</b> inspect</span>
+            </div>
+          </div>
+          <aside class="inspector" id="graphInspector">
+            <div class="inspector-empty">
+              <h3>Memory Knowledge Graph</h3>
+              <p class="muted">Select any node to inspect its memory, rules, connected files, or link it to other learnings.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 2: MEMORIES & SKILLS -->
+      <section id="tab-memories" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Memories, Rules & Skills</h2>
+            <p class="muted">Shared team knowledge retrieved by your coding agents via <code>get_context</code>.</p>
+          </div>
+          <div class="row gap-sm">
+            <input id="memSearch" type="search" class="input sm" placeholder="Filter memories…" />
+            <select id="memKindFilter" class="input sm">
+              <option value="all">All kinds</option>
+              <option value="learning">Learnings</option>
+              <option value="rule">Always-Follow Rules</option>
+              <option value="skill">Skills</option>
+            </select>
+            <button id="newMemBtn" class="btn primary">+ New Memory</button>
+          </div>
+        </div>
+        <div id="memoriesList" class="card-grid"></div>
+      </section>
+
+      <!-- TAB 3: BRAND KIT -->
+      <section id="tab-brand" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Project Brand Kit</h2>
+            <p class="muted">Exposed to agents via <code>get_brand</code> and applied live to Slide Studio decks.</p>
+          </div>
+          <button id="saveBrandBtn" class="btn primary">Save Brand Kit</button>
+        </div>
+
+        <div class="brand-grid">
+          <div class="card stack">
+            <h3>Identity & Logo</h3>
+            <label>
+              <span>Website</span>
+              <input id="brandWebsite" type="url" class="input" placeholder="https://example.com" />
+            </label>
+            <label>
+              <span>Tagline</span>
+              <input id="brandTagline" type="text" class="input" placeholder="One clear sentence describing the product." />
+            </label>
+            <div class="logo-row">
+              <div class="logo-preview" id="brandLogoPreview">No logo</div>
+              <div class="stack sm">
+                <input id="brandLogoUrl" type="text" class="input sm" placeholder="/uploads/... or https://..." />
+                <label class="btn ghost sm file-btn">
+                  Upload Logo (PNG/SVG/WEBP)
+                  <input id="brandLogoFile" type="file" accept="image/*" hidden />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <div class="row between">
+              <h3>Color Palette</h3>
+              <button id="addColorBtn" class="btn ghost sm">+ Add Color</button>
+            </div>
+            <div id="brandPaletteBar" class="palette-bar"></div>
+            <div id="brandColorsList" class="stack sm"></div>
+          </div>
+
+          <div class="card stack">
+            <div class="row between">
+              <h3>Typography</h3>
+              <button id="addFontBtn" class="btn ghost sm">+ Add Font</button>
+            </div>
+            <div id="brandFontsList" class="stack sm"></div>
+          </div>
+
+          <div class="card stack">
+            <div class="row between">
+              <h3>Voice Traits</h3>
+              <button id="addVoiceBtn" class="btn ghost sm">+ Add Trait</button>
+            </div>
+            <div id="brandVoiceList" class="stack sm"></div>
+          </div>
+
+          <div class="card stack span-2">
+            <h3>Off-Brand Rules (Things & Words to Avoid)</h3>
+            <p class="muted sm">One item per line. Returned in <code>get_brand</code> and <code>make_collateral</code>.</p>
+            <textarea id="brandOffBrand" class="input" rows="4" placeholder="Generic AI buzzwords&#10;Pure #000000 black backgrounds"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: MARKETING SLIDE STUDIO -->
+      <section id="tab-slides" class="tab-panel">
+        <div class="slides-layout">
+          <aside class="slides-sidebar">
+            <div class="sidebar-section">
+              <div class="row between">
+                <h3>Decks</h3>
+                <button id="newDeckBtn" class="btn primary xs">+ Deck</button>
+              </div>
+              <div id="decksList" class="stack xs"></div>
+            </div>
+            <div class="sidebar-section flex-1">
+              <div class="row between">
+                <h3>Slides</h3>
+                <button id="addSlideBtn" class="btn ghost xs">+ Slide</button>
+              </div>
+              <div id="slideThumbs" class="stack xs"></div>
+            </div>
+          </aside>
+
+          <div class="slides-center">
+            <div class="slides-topbar">
+              <div class="row gap-sm">
+                <input id="deckTitleInput" class="input sm deck-title-input" placeholder="Deck Title" />
+                <input id="deckAudienceInput" class="input sm" placeholder="Audience (e.g. Investors, Launch)" />
+              </div>
+              <div class="row gap-sm">
+                <button id="presentDeckBtn" class="btn ghost sm">Present</button>
+                <a id="exportDeckLink" class="btn ghost sm" target="_blank" rel="noopener">Export HTML / PDF</a>
+                <button id="saveDeckBtn" class="btn primary sm">Save Deck</button>
+                <button id="deleteDeckBtn" class="btn danger sm">Delete</button>
+              </div>
+            </div>
+
+            <div class="stage-wrap">
+              <div id="slidePreview" class="slide-canvas"></div>
+            </div>
+
+            <div class="slide-nav-bar">
+              <button id="slidePrevBtn" class="btn ghost sm">← Prev</button>
+              <span id="slideCounter" class="muted sm">0 / 0</span>
+              <button id="slideNextBtn" class="btn ghost sm">Next →</button>
+              <div class="spacer"></div>
+              <button id="slideMoveUpBtn" class="btn ghost xs">Move ↑</button>
+              <button id="slideMoveDownBtn" class="btn ghost xs">Move ↓</button>
+              <button id="slideDupBtn" class="btn ghost xs">Duplicate</button>
+              <button id="slideDelBtn" class="btn danger xs">Remove Slide</button>
+            </div>
+          </div>
+
+          <aside class="slides-editor">
+            <div id="slideEditorForm" class="stack sm"></div>
+            <hr class="divider" />
+            <div class="stack sm">
+              <h4>Iteration Feedback</h4>
+              <p class="muted xs">Notes here are returned by <code>make_collateral</code> so agents apply your fixes in future decks.</p>
+              <div id="deckFeedbackList" class="stack xs"></div>
+              <div class="row gap-xs">
+                <input id="newFeedbackInput" class="input sm flex-1" placeholder="e.g. Keep headline under 7 words" />
+                <button id="addFeedbackBtn" class="btn ghost sm">Add</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 5: CONNECT & ACCESS -->
+      <section id="tab-connect" class="tab-panel">
+        <div class="connect-grid">
+          <div class="card stack">
+            <div class="row between">
+              <div>
+                <h3>Device API Tokens</h3>
+                <p class="muted sm">Create one token per developer machine so you can revoke any device individually.</p>
+              </div>
+            </div>
+            <div class="row gap-sm">
+              <input id="newTokenName" class="input sm flex-1" placeholder="e.g. MacBook Pro, Linux Desktop" />
+              <button id="createTokenBtn" class="btn primary sm">Create Token</button>
+            </div>
+            <div id="createdTokenBox" class="token-reveal" hidden></div>
+            <div id="tokensList" class="stack xs"></div>
+          </div>
+
+          <div class="card stack">
+            <h3>Inject into Any Project</h3>
+            <p class="muted sm">Configure once per machine (global MCP) or drop <code>.mcp.json</code> + instructions into a repo.</p>
+
+            <div class="snippet-block">
+              <div class="row between">
+                <label class="sm bold">Remote MCP Server Config (Antigravity / Claude Code / Cursor)</label>
+                <button class="btn ghost xs copy-btn" data-copy="snippetMcp">Copy</button>
+              </div>
+              <pre id="snippetMcp" class="code-box"></pre>
+            </div>
+
+            <div class="snippet-block">
+              <div class="row between">
+                <label class="sm bold">Project Instructions (AGENTS.md / CLAUDE.md)</label>
+                <button class="btn ghost xs copy-btn" data-copy="snippetAgents">Copy</button>
+              </div>
+              <pre id="snippetAgents" class="code-box"></pre>
+            </div>
+          </div>
+
+          <div class="card stack span-2" id="teamAdminCard">
+            <div class="row between">
+              <div>
+                <h3>Teams & Members</h3>
+                <p class="muted sm">Workspaces belong to teams. Only team members (or admins) can access their memories and decks.</p>
+              </div>
+            </div>
+            <div class="team-grid">
+              <div class="stack sm">
+                <h4>Teams</h4>
+                <div id="teamsList" class="stack xs"></div>
+                <div class="row gap-sm">
+                  <input id="newTeamName" class="input sm flex-1" placeholder="New team name" />
+                  <button id="createTeamBtn" class="btn ghost sm">+ Team</button>
+                </div>
+              </div>
+              <div class="stack sm" id="usersAdminBox" hidden>
+                <h4>Add Team Member (Admin)</h4>
+                <div class="stack xs">
+                  <input id="newUserUsername" class="input sm" placeholder="username" />
+                  <input id="newUserDisplay" class="input sm" placeholder="Display Name" />
+                  <input id="newUserPass" class="input sm" type="password" placeholder="Temporary password (min 6 chars)" />
+                  <select id="newUserTeam" class="input sm"></select>
+                  <button id="createUserBtn" class="btn primary sm">Create User</button>
+                </div>
+                <div id="usersList" class="stack xs"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Reusable Modal -->
+  <div id="modalBackdrop" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="row between">
+        <h3 id="modalTitle">Modal</h3>
+        <button id="modalCloseBtn" class="btn ghost xs">✕</button>
+      </div>
+      <div id="modalBody" class="stack sm"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Slide Presentation Overlay -->
+  <div id="presentOverlay" class="present-overlay" hidden>
+    <div id="presentSlide" class="present-slide"></div>
+    <div class="present-hud">
+      <button id="presentPrev" class="btn ghost sm">←</button>
+      <span id="presentCounter">1 / 1</span>
+      <button id="presentNext" class="btn ghost sm">→</button>
+      <button id="presentExit" class="btn danger sm">Exit (Esc)</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

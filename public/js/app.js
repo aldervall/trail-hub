@@ -1,0 +1,1240 @@
+import { MemoryGraphView } from './graph.js';
+import { renderSlideCanvas } from './slides-ui.js';
+
+const state = {
+  user: null,
+  publicUrl: '',
+  workspaces: [],
+  activeWorkspace: null,
+  activeTab: 'graph',
+  graphData: { nodes: [], edges: [] },
+  learnings: [],
+  brand: null,
+  decks: [],
+  activeDeck: null,
+  activeSlideIndex: 0,
+  tokens: [],
+  teams: [],
+  users: [],
+  graphView: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function esc(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => {
+    el.hidden = true;
+  }, 2600);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || 'GET',
+    headers: {
+      ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(opts.headers || {}),
+    },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+// ---------------- AUTH & BOOTSTRAP ----------------
+
+async function boot() {
+  const status = await api('/api/v1/auth/status');
+  state.publicUrl = status.publicUrl || window.location.origin;
+
+  if (!status.authenticated) {
+    showAuthGate(!status.initialized);
+    return;
+  }
+
+  state.user = status.user;
+  $('authGate').hidden = true;
+  $('appShell').hidden = false;
+  $('userBadge').textContent = `${state.user.display_name} (${state.user.role})`;
+
+  await loadWorkspaces();
+  initGraphView();
+  applyHashNavigation();
+  await refreshActiveTab();
+}
+
+function showAuthGate(isSetup) {
+  $('appShell').hidden = true;
+  $('authGate').hidden = false;
+  $('authTitle').textContent = isSetup ? 'Set up Trail Hub' : 'Sign in to Trail Hub';
+  $('authSub').textContent = isSetup
+    ? 'Create your admin account, team, and first project workspace.'
+    : 'Sign in to manage team memories, knowledge graph, brands, and slide decks.';
+  $('authSubmit').textContent = isSetup ? 'Create Admin & Start' : 'Sign In';
+  $('authDisplayWrap').hidden = !isSetup;
+  $('authTeamWrap').hidden = !isSetup;
+  $('authWsWrap').hidden = !isSetup;
+  $('authForm').dataset.mode = isSetup ? 'setup' : 'login';
+}
+
+$('authForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const mode = e.currentTarget.dataset.mode;
+  const errEl = $('authError');
+  errEl.hidden = true;
+  try {
+    if (mode === 'setup') {
+      await api('/api/v1/auth/setup', {
+        method: 'POST',
+        body: {
+          username: $('authUser').value,
+          display_name: $('authDisplay').value,
+          password: $('authPass').value,
+          team_name: $('authTeam').value || 'My Team',
+          workspace_name: $('authWs').value || 'Main Project',
+        },
+      });
+    } else {
+      await api('/api/v1/auth/login', {
+        method: 'POST',
+        body: { username: $('authUser').value, password: $('authPass').value },
+      });
+    }
+    await boot();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+  }
+});
+
+$('logoutBtn').addEventListener('click', async () => {
+  await api('/api/v1/auth/logout', { method: 'POST' });
+  window.location.reload();
+});
+
+// ---------------- WORKSPACES & TABS ----------------
+
+async function loadWorkspaces(selectSlug = null) {
+  const { workspaces } = await api('/api/v1/workspaces');
+  state.workspaces = workspaces;
+
+  const sel = $('workspaceSelect');
+  sel.innerHTML = workspaces
+    .map(
+      (w) =>
+        `<option value="${esc(w.slug)}">${esc(w.name)} (${w.learning_count}m · ${w.deck_count}d)</option>`,
+    )
+    .join('');
+
+  const target =
+    workspaces.find((w) => w.slug === selectSlug) ||
+    workspaces.find((w) => w.slug === state.activeWorkspace?.slug) ||
+    workspaces[0] ||
+    null;
+
+  state.activeWorkspace = target;
+  if (target) sel.value = target.slug;
+}
+
+$('workspaceSelect').addEventListener('change', async (e) => {
+  state.activeWorkspace = state.workspaces.find((w) => w.slug === e.target.value) || null;
+  state.activeDeck = null;
+  state.activeSlideIndex = 0;
+  await refreshActiveTab();
+});
+
+document.querySelectorAll('.nav-tab').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+  if (tab === 'graph' && state.graphView) {
+    requestAnimationFrame(() => state.graphView.resize());
+  }
+  refreshActiveTab();
+}
+
+function applyHashNavigation() {
+  const hash = window.location.hash.replace(/^#/, '');
+  if (!hash) return;
+  const params = new URLSearchParams(hash);
+  const w = params.get('w');
+  const tab = params.get('tab');
+  if (w && state.workspaces.some((x) => x.slug === w)) {
+    state.activeWorkspace = state.workspaces.find((x) => x.slug === w);
+    $('workspaceSelect').value = w;
+  }
+  if (tab && ['graph', 'memories', 'brand', 'slides', 'connect'].includes(tab)) {
+    state.activeTab = tab;
+    document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+  }
+}
+
+async function refreshActiveTab() {
+  if (!state.activeWorkspace && state.activeTab !== 'connect') return;
+  if (state.activeTab === 'graph') await loadGraph();
+  if (state.activeTab === 'memories') await loadMemories();
+  if (state.activeTab === 'brand') await loadBrand();
+  if (state.activeTab === 'slides') await loadSlidesTab();
+  if (state.activeTab === 'connect') await loadConnectTab();
+}
+
+// ---------------- MODAL HELPER ----------------
+
+function openModal(title, html, onMount) {
+  $('modalTitle').textContent = title;
+  $('modalBody').innerHTML = html;
+  $('modalBackdrop').hidden = false;
+  onMount?.($('modalBody'));
+}
+function closeModal() {
+  $('modalBackdrop').hidden = true;
+}
+$('modalCloseBtn').addEventListener('click', closeModal);
+$('modalBackdrop').addEventListener('click', (e) => {
+  if (e.target === $('modalBackdrop')) closeModal();
+});
+
+$('newWorkspaceBtn').addEventListener('click', async () => {
+  const { teams } = await api('/api/v1/teams');
+  openModal(
+    'New Project Workspace',
+    `<form id="wsForm" class="stack sm">
+      <label><span>Project Name</span><input name="name" required placeholder="e.g. Small Hours Games" /></label>
+      <label><span>Description</span><input name="description" placeholder="Shared memory, brand & marketing slides" /></label>
+      <label><span>Team</span><select name="team_id">${teams.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select></label>
+      <label><span>Website (optional)</span><input name="website" placeholder="https://smallhours.se" /></label>
+      <label><span>Repos (comma-separated)</span><input name="repos" placeholder="small-hours, android-tv" /></label>
+      <button type="submit" class="btn primary">Create Workspace</button>
+    </form>`,
+    (body) => {
+      body.querySelector('#wsForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        const repos = String(fd.get('repos') || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const { workspace } = await api('/api/v1/workspaces', {
+          method: 'POST',
+          body: {
+            name: fd.get('name'),
+            description: fd.get('description'),
+            team_id: fd.get('team_id'),
+            website: fd.get('website'),
+            repos,
+          },
+        });
+        closeModal();
+        await loadWorkspaces(workspace.slug);
+        await refreshActiveTab();
+        toast(`Created workspace "${workspace.name}"`);
+      });
+    },
+  );
+});
+
+// ---------------- TAB 1: MEMORY GRAPH ----------------
+
+function initGraphView() {
+  if (state.graphView) return;
+  state.graphView = new MemoryGraphView($('graphCanvas'), {
+    onSelect: (node, neighbors) => renderInspector(node, neighbors),
+  });
+
+  $('graphSearch').addEventListener('input', (e) => state.graphView.setSearch(e.target.value));
+  $('graphAllWs').addEventListener('change', loadGraph);
+  $('graphShowTags').addEventListener('change', loadGraph);
+  $('graphFreezeBtn').addEventListener('click', () => {
+    const next = !state.graphView.frozen;
+    state.graphView.setFrozen(next);
+    $('graphFreezeBtn').textContent = next ? 'Resume' : 'Freeze';
+  });
+  $('graphResetBtn').addEventListener('click', () => state.graphView.resetView());
+  $('graphAddMemBtn').addEventListener('click', () => openMemoryModal());
+
+  $('graphTypeFilters').querySelectorAll('.chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const active = chip.classList.toggle('active');
+      state.graphView.setTypeVisible(chip.dataset.type, active);
+    });
+  });
+}
+
+async function loadGraph() {
+  const allWs = $('graphAllWs').checked;
+  const tags = $('graphShowTags').checked ? '1' : '0';
+  const ws = allWs ? 'all' : state.activeWorkspace?.slug || 'all';
+  const data = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws)}&tags=${tags}`);
+  state.graphData = data;
+  $('graphStats').textContent = `${data.stats.nodeCount} nodes · ${data.stats.edgeCount} links`;
+  state.graphView.setData(data);
+  state.graphView.resize();
+}
+
+function renderInspector(node, neighbors) {
+  const el = $('graphInspector');
+  if (!node) {
+    el.innerHTML = `<div class="inspector-empty">
+      <h3>Memory Knowledge Graph</h3>
+      <p class="muted">Select any node to inspect its memory, rules, connected files, or link it to other learnings.</p>
+    </div>`;
+    return;
+  }
+
+  const meta = node.meta || {};
+  let details = '';
+  let actions = '';
+
+  if (node.type === 'learning' || node.type === 'rule' || node.type === 'skill') {
+    const tagsHtml = (meta.tags || []).map((t) => `<span class="tag">#${esc(t)}</span>`).join('');
+    const filesHtml = (meta.files || []).map((f) => `<span class="tag">${esc(f)}</span>`).join('');
+    details = `
+      <div class="body-box">${esc(meta.body)}</div>
+      ${meta.description ? `<p class="muted sm"><b>When to use:</b> ${esc(meta.description)}</p>` : ''}
+      ${tagsHtml ? `<div class="tag-row">${tagsHtml}</div>` : ''}
+      ${filesHtml ? `<div class="stack xs"><span class="muted xs">Touched files</span><div class="tag-row">${filesHtml}</div></div>` : ''}
+      <p class="muted xs">Author: ${esc(meta.author_name)} · Used ${meta.reuse_count || 0}×</p>
+    `;
+    actions = `
+      <div class="row gap-xs">
+        <button id="inspEditBtn" class="btn ghost sm flex-1">Edit</button>
+        <button id="inspLinkBtn" class="btn ghost sm flex-1">Link Memory</button>
+        <button id="inspDelBtn" class="btn danger sm">Delete</button>
+      </div>
+    `;
+  } else if (node.type === 'brand') {
+    const swatches = (meta.colors || [])
+      .map((c) => `<span class="pill" style="border-left:10px solid ${esc(c.hex)}">${esc(c.name)} ${esc(c.hex)}</span>`)
+      .join('');
+    details = `
+      ${meta.website ? `<p class="sm"><b>Website:</b> ${esc(meta.website)}</p>` : ''}
+      ${meta.tagline ? `<p class="muted sm">${esc(meta.tagline)}</p>` : ''}
+      <div class="tag-row">${swatches}</div>
+    `;
+    actions = `<button id="inspOpenBrand" class="btn primary sm">Open Brand Kit →</button>`;
+  } else if (node.type === 'deck') {
+    details = `
+      <p class="sm">${meta.slideCount || 0} slides · ${meta.feedbackCount || 0} feedback notes</p>
+      ${meta.subtitle ? `<p class="muted sm">${esc(meta.subtitle)}</p>` : ''}
+    `;
+    actions = `<button id="inspOpenDeck" class="btn primary sm">Open in Slide Studio →</button>`;
+  } else if (node.type === 'workspace') {
+    details = `<p class="muted sm">${esc(meta.description || 'Project workspace')}</p>`;
+    actions = `<button id="inspConnectBtn" class="btn ghost sm">Connect Project / MCP →</button>`;
+  }
+
+  const neighborHtml = neighbors.length
+    ? `<div class="stack xs">
+        <span class="muted xs bold">Connected (${neighbors.length})</span>
+        ${neighbors
+          .slice(0, 14)
+          .map(
+            (nb) => `<button class="neighbor-btn" data-jump="${esc(nb.node.id)}">
+              <span>${esc(nb.node.label)}</span>
+              <span class="pill ${esc(nb.node.type)}">${esc(nb.relation)}</span>
+            </button>`,
+          )
+          .join('')}
+      </div>`
+    : '';
+
+  el.innerHTML = `
+    <div class="stack sm">
+      <div class="row between">
+        <span class="pill ${esc(node.type)}">${esc(node.type)}</span>
+        <span class="muted xs">${node.degree || 0} links</span>
+      </div>
+      <h3>${esc(node.label)}</h3>
+      ${node.subtitle ? `<p class="muted sm">${esc(node.subtitle)}</p>` : ''}
+    </div>
+    ${details}
+    ${actions}
+    ${neighborHtml}
+  `;
+
+  el.querySelectorAll('[data-jump]').forEach((b) => {
+    b.addEventListener('click', () => state.graphView.focusNode(b.dataset.jump));
+  });
+
+  el.querySelector('#inspOpenBrand')?.addEventListener('click', () => switchTab('brand'));
+  el.querySelector('#inspOpenDeck')?.addEventListener('click', () => {
+    state.activeDeck = null;
+    switchTab('slides');
+  });
+  el.querySelector('#inspConnectBtn')?.addEventListener('click', () => switchTab('connect'));
+
+  el.querySelector('#inspEditBtn')?.addEventListener('click', () => {
+    openMemoryModal({ id: node.entityId, ...meta, title: node.label, workspaceSlug: node.workspaceSlug });
+  });
+  el.querySelector('#inspDelBtn')?.addEventListener('click', async () => {
+    if (!confirm(`Delete memory "${node.label}"?`)) return;
+    await api(`/api/v1/workspaces/${encodeURIComponent(node.workspaceSlug)}/learnings/${encodeURIComponent(node.entityId)}`, {
+      method: 'DELETE',
+    });
+    toast('Memory deleted');
+    await loadWorkspaces();
+    await loadGraph();
+  });
+  el.querySelector('#inspLinkBtn')?.addEventListener('click', () => openLinkModal(node));
+}
+
+async function openLinkModal(fromNode) {
+  const { learnings } = await api(`/api/v1/workspaces/${encodeURIComponent(fromNode.workspaceSlug)}/learnings`);
+  const others = learnings.filter((l) => l.id !== fromNode.entityId);
+  if (!others.length) {
+    toast('Add at least one more memory to link them');
+    return;
+  }
+  openModal(
+    `Link "${fromNode.label}"`,
+    `<form id="linkForm" class="stack sm">
+      <label><span>Relation</span>
+        <select name="relation">
+          <option value="relates_to">Relates to</option>
+          <option value="depends_on">Depends on</option>
+          <option value="derived_from">Derived from</option>
+          <option value="replaces">Replaces</option>
+        </select>
+      </label>
+      <label><span>Target Memory</span>
+        <select name="to_id">${others.map((o) => `<option value="${esc(o.id)}">${esc(o.title)}</option>`).join('')}</select>
+      </label>
+      <button type="submit" class="btn primary">Create Link</button>
+    </form>`,
+    (body) => {
+      body.querySelector('#linkForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        await api(`/api/v1/workspaces/${encodeURIComponent(fromNode.workspaceSlug)}/links`, {
+          method: 'POST',
+          body: {
+            from_id: fromNode.entityId,
+            to_id: fd.get('to_id'),
+            relation: fd.get('relation'),
+          },
+        });
+        closeModal();
+        toast('Memory link created');
+        await loadGraph();
+      });
+    },
+  );
+}
+
+// ---------------- TAB 2: MEMORIES & SKILLS ----------------
+
+async function loadMemories() {
+  if (!state.activeWorkspace) return;
+  const q = $('memSearch').value.trim();
+  const kind = $('memKindFilter').value;
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (kind && kind !== 'all') params.set('kind', kind);
+  const { learnings } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/learnings?${params}`,
+  );
+  state.learnings = learnings;
+
+  const list = $('memoriesList');
+  if (!learnings.length) {
+    list.innerHTML = `<div class="card muted">No memories in this workspace yet. Add one manually or let your coding agent save learnings via <code>save_learning</code>.</div>`;
+    return;
+  }
+
+  list.innerHTML = learnings
+    .map((l) => {
+      const badge = l.kind === 'skill' ? 'skill' : l.always_follow ? 'rule' : 'learning';
+      const label = l.kind === 'skill' ? 'Skill' : l.always_follow ? 'Always Follow' : 'Learning';
+      return `<article class="card mem-card">
+        <div class="row between">
+          <span class="pill ${badge}">${label}</span>
+          <span class="muted xs">${l.repo ? `${esc(l.repo)} · ` : ''}${l.reuse_count}× used</span>
+        </div>
+        <h4>${esc(l.title)}</h4>
+        <div class="mem-body">${esc(l.body)}</div>
+        <div class="tag-row">
+          ${l.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join('')}
+          ${l.files.map((f) => `<span class="tag">${esc(f)}</span>`).join('')}
+        </div>
+        <div class="row between">
+          <span class="muted xs">${esc(l.author_name)}</span>
+          <div class="row gap-xs">
+            <button class="btn ghost xs" data-edit-mem="${esc(l.id)}">Edit</button>
+            <button class="btn danger xs" data-del-mem="${esc(l.id)}">Delete</button>
+          </div>
+        </div>
+      </article>`;
+    })
+    .join('');
+
+  list.querySelectorAll('[data-edit-mem]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const item = state.learnings.find((x) => x.id === b.dataset.editMem);
+      if (item) openMemoryModal(item);
+    });
+  });
+  list.querySelectorAll('[data-del-mem]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const item = state.learnings.find((x) => x.id === b.dataset.delMem);
+      if (!item || !confirm(`Delete "${item.title}"?`)) return;
+      await api(
+        `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/learnings/${encodeURIComponent(item.id)}`,
+        { method: 'DELETE' },
+      );
+      toast('Deleted');
+      await loadWorkspaces();
+      await loadMemories();
+    });
+  });
+}
+
+$('memSearch').addEventListener('input', loadMemories);
+$('memKindFilter').addEventListener('change', loadMemories);
+$('newMemBtn').addEventListener('click', () => openMemoryModal());
+
+function openMemoryModal(existing = null) {
+  const wsSlug = existing?.workspaceSlug || state.activeWorkspace?.slug;
+  if (!wsSlug) return;
+  openModal(
+    existing ? 'Edit Memory' : 'New Memory / Rule / Skill',
+    `<form id="memForm" class="stack sm">
+      <label><span>Title</span><input name="title" required value="${esc(existing?.title || '')}" placeholder="e.g. Always run migrations before seed" /></label>
+      <div class="row gap-sm">
+        <label class="flex-1"><span>Kind</span>
+          <select name="kind">
+            <option value="learning" ${existing?.kind === 'learning' ? 'selected' : ''}>Learning</option>
+            <option value="rule" ${existing?.kind === 'rule' ? 'selected' : ''}>Always-Follow Rule</option>
+            <option value="skill" ${existing?.kind === 'skill' ? 'selected' : ''}>Reusable Skill</option>
+          </select>
+        </label>
+        <label class="flex-1"><span>Repo (optional)</span><input name="repo" value="${esc(existing?.repo || '')}" placeholder="small-hours" /></label>
+      </div>
+      <label><span>Description (optional — when to use a skill)</span><input name="description" value="${esc(existing?.description || '')}" /></label>
+      <label><span>Body (Markdown)</span><textarea name="body" rows="6" required placeholder="Explain what was decided, why, and what was ruled out.">${esc(existing?.body || '')}</textarea></label>
+      <label><span>Tags (comma-separated)</span><input name="tags" value="${esc((existing?.tags || []).join(', '))}" placeholder="auth, docker, brand" /></label>
+      <label><span>Touched Files (comma-separated)</span><input name="files" value="${esc((existing?.files || []).join(', '))}" placeholder="src/server.js, docker-compose.yml" /></label>
+      <label class="toggle-chip" style="width:fit-content">
+        <input type="checkbox" name="always_follow" ${existing?.always_follow ? 'checked' : ''} />
+        <span>Always follow (agents enforce this even if asked otherwise)</span>
+      </label>
+      <button type="submit" class="btn primary">${existing ? 'Save Changes' : 'Save Memory'}</button>
+    </form>`,
+    (body) => {
+      body.querySelector('#memForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        const payload = {
+          title: fd.get('title'),
+          kind: fd.get('kind'),
+          repo: fd.get('repo'),
+          description: fd.get('description'),
+          body: fd.get('body'),
+          tags: String(fd.get('tags') || '').split(',').map((s) => s.trim()).filter(Boolean),
+          files: String(fd.get('files') || '').split(',').map((s) => s.trim()).filter(Boolean),
+          always_follow: fd.get('always_follow') === 'on',
+        };
+        if (existing) {
+          await api(`/api/v1/workspaces/${encodeURIComponent(wsSlug)}/learnings/${encodeURIComponent(existing.id)}`, {
+            method: 'PATCH',
+            body: payload,
+          });
+        } else {
+          await api(`/api/v1/workspaces/${encodeURIComponent(wsSlug)}/learnings`, {
+            method: 'POST',
+            body: payload,
+          });
+        }
+        closeModal();
+        toast(existing ? 'Memory updated' : 'Memory saved');
+        await loadWorkspaces();
+        await refreshActiveTab();
+      });
+    },
+  );
+}
+
+// ---------------- TAB 3: BRAND KIT ----------------
+
+async function loadBrand() {
+  if (!state.activeWorkspace) return;
+  const { brand } = await api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`);
+  state.brand = brand;
+  renderBrandForm();
+}
+
+function renderBrandForm() {
+  const b = state.brand;
+  if (!b) return;
+  $('brandWebsite').value = b.website || '';
+  $('brandTagline').value = b.tagline || '';
+  $('brandLogoUrl').value = b.logo_url || '';
+  $('brandLogoPreview').innerHTML = b.logo_url
+    ? `<img src="${esc(b.logo_url)}" alt="Logo" />`
+    : 'No logo';
+  $('brandOffBrand').value = (b.off_brand || []).join('\n');
+
+  const totalShare = Math.max(1, (b.colors || []).reduce((acc, c) => acc + (Number(c.share) || 0), 0));
+  $('brandPaletteBar').innerHTML = (b.colors || [])
+    .map(
+      (c) =>
+        `<div style="background:${esc(c.hex)};width:${((Number(c.share) || 10) / totalShare) * 100}%" title="${esc(c.name)} ${esc(c.hex)}"></div>`,
+    )
+    .join('');
+
+  $('brandColorsList').innerHTML = (b.colors || [])
+    .map(
+      (c, i) => `<div class="color-row" data-ci="${i}">
+        <input type="color" value="${esc(c.hex)}" data-cf="hex" />
+        <input class="input sm" value="${esc(c.name)}" data-cf="name" placeholder="Name" />
+        <input class="input sm" value="${esc(c.hex)}" data-cf="hexText" />
+        <select class="input sm" data-cf="role">
+          ${['background', 'surface', 'accent', 'text', 'muted'].map((r) => `<option value="${r}" ${c.role === r ? 'selected' : ''}>${r}</option>`).join('')}
+        </select>
+        <input class="input sm" type="number" min="0" max="100" value="${Number(c.share) || 0}" data-cf="share" title="Share %" />
+        <button class="btn danger xs" data-rm-color="${i}">✕</button>
+      </div>`,
+    )
+    .join('');
+
+  $('brandColorsList').querySelectorAll('[data-ci]').forEach((row) => {
+    const idx = Number(row.dataset.ci);
+    row.querySelector('[data-cf="hex"]').addEventListener('input', (e) => {
+      b.colors[idx].hex = e.target.value.toUpperCase();
+      row.querySelector('[data-cf="hexText"]').value = b.colors[idx].hex;
+      renderBrandForm();
+    });
+    row.querySelector('[data-cf="hexText"]').addEventListener('change', (e) => {
+      b.colors[idx].hex = e.target.value.trim().toUpperCase();
+      renderBrandForm();
+    });
+    row.querySelector('[data-cf="name"]').addEventListener('input', (e) => (b.colors[idx].name = e.target.value));
+    row.querySelector('[data-cf="role"]').addEventListener('change', (e) => (b.colors[idx].role = e.target.value));
+    row.querySelector('[data-cf="share"]').addEventListener('change', (e) => {
+      b.colors[idx].share = Number(e.target.value) || 0;
+      renderBrandForm();
+    });
+    row.querySelector('[data-rm-color]').addEventListener('click', () => {
+      b.colors.splice(idx, 1);
+      renderBrandForm();
+    });
+  });
+
+  $('brandFontsList').innerHTML = (b.fonts || [])
+    .map(
+      (f, i) => `<div class="font-row" data-fi="${i}">
+        <input class="input sm" value="${esc(f.name)}" data-ff="name" placeholder="Font name" />
+        <select class="input sm" data-ff="role">
+          ${['heading', 'body', 'code', 'display'].map((r) => `<option value="${r}" ${f.role === r ? 'selected' : ''}>${r}</option>`).join('')}
+        </select>
+        <input class="input sm" value="${esc(f.fallback || '')}" data-ff="fallback" placeholder="Fallback stack" />
+        <button class="btn danger xs" data-rm-font="${i}">✕</button>
+      </div>`,
+    )
+    .join('');
+
+  $('brandFontsList').querySelectorAll('[data-fi]').forEach((row) => {
+    const idx = Number(row.dataset.fi);
+    row.querySelector('[data-ff="name"]').addEventListener('input', (e) => (b.fonts[idx].name = e.target.value));
+    row.querySelector('[data-ff="role"]').addEventListener('change', (e) => (b.fonts[idx].role = e.target.value));
+    row.querySelector('[data-ff="fallback"]').addEventListener('input', (e) => (b.fonts[idx].fallback = e.target.value));
+    row.querySelector('[data-rm-font]').addEventListener('click', () => {
+      b.fonts.splice(idx, 1);
+      renderBrandForm();
+    });
+  });
+
+  $('brandVoiceList').innerHTML = (b.voice || [])
+    .map(
+      (v, i) => `<div class="voice-row" data-vi="${i}">
+        <input class="input sm" value="${esc(v.trait)}" data-vf="trait" placeholder="Trait (e.g. Sharp)" />
+        <input class="input sm" value="${esc(v.not_opposite || '')}" data-vf="not_opposite" placeholder="Not (e.g. Snarky)" />
+        <input class="input sm" value="${esc(v.quote || '')}" data-vf="quote" placeholder="Example quote" />
+        <button class="btn danger xs" data-rm-voice="${i}">✕</button>
+      </div>`,
+    )
+    .join('');
+
+  $('brandVoiceList').querySelectorAll('[data-vi]').forEach((row) => {
+    const idx = Number(row.dataset.vi);
+    row.querySelector('[data-vf="trait"]').addEventListener('input', (e) => (b.voice[idx].trait = e.target.value));
+    row.querySelector('[data-vf="not_opposite"]').addEventListener('input', (e) => (b.voice[idx].not_opposite = e.target.value));
+    row.querySelector('[data-vf="quote"]').addEventListener('input', (e) => (b.voice[idx].quote = e.target.value));
+    row.querySelector('[data-rm-voice]').addEventListener('click', () => {
+      b.voice.splice(idx, 1);
+      renderBrandForm();
+    });
+  });
+}
+
+$('addColorBtn').addEventListener('click', () => {
+  state.brand.colors.push({ name: 'New Color', hex: '#38BDF8', role: 'accent', share: 10 });
+  renderBrandForm();
+});
+$('addFontBtn').addEventListener('click', () => {
+  state.brand.fonts.push({ name: 'Inter', role: 'body', fallback: 'system-ui, sans-serif' });
+  renderBrandForm();
+});
+$('addVoiceBtn').addEventListener('click', () => {
+  state.brand.voice.push({ trait: '', not_opposite: '', quote: '' });
+  renderBrandForm();
+});
+
+$('brandLogoFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file || !state.activeWorkspace) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const { brand } = await api(
+        `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand/logo`,
+        { method: 'POST', body: { data_url: reader.result } },
+      );
+      state.brand = brand;
+      renderBrandForm();
+      toast('Logo uploaded');
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  reader.readAsDataURL(file);
+});
+
+$('saveBrandBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace || !state.brand) return;
+  const payload = {
+    website: $('brandWebsite').value,
+    tagline: $('brandTagline').value,
+    logo_url: $('brandLogoUrl').value,
+    colors: state.brand.colors,
+    fonts: state.brand.fonts,
+    voice: state.brand.voice,
+    off_brand: $('brandOffBrand')
+      .value.split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  };
+  const { brand } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`,
+    { method: 'PUT', body: payload },
+  );
+  state.brand = brand;
+  renderBrandForm();
+  toast('Brand kit saved');
+});
+
+// ---------------- TAB 4: MARKETING SLIDE STUDIO ----------------
+
+async function loadSlidesTab() {
+  if (!state.activeWorkspace) return;
+  const [brandRes, decksRes] = await Promise.all([
+    api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`),
+    api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks`),
+  ]);
+  state.brand = brandRes.brand;
+  state.decks = decksRes.decks;
+  if (!state.activeDeck || !state.decks.some((d) => d.id === state.activeDeck.id)) {
+    state.activeDeck = state.decks[0] ? structuredClone(state.decks[0]) : null;
+    state.activeSlideIndex = 0;
+  }
+  renderSlideStudio();
+}
+
+function renderSlideStudio() {
+  const dl = $('decksList');
+  dl.innerHTML = state.decks.length
+    ? state.decks
+        .map(
+          (d) => `<button class="deck-item ${state.activeDeck?.id === d.id ? 'active' : ''}" data-deck-id="${esc(d.id)}">
+            <b>${esc(d.title)}</b>
+            <span class="muted xs">${d.slides.length} slides${d.audience ? ` · ${esc(d.audience)}` : ''}</span>
+          </button>`,
+        )
+        .join('')
+    : '<p class="muted xs">No decks yet. Click + Deck to create one.</p>';
+
+  dl.querySelectorAll('[data-deck-id]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const found = state.decks.find((x) => x.id === b.dataset.deckId);
+      if (found) {
+        state.activeDeck = structuredClone(found);
+        state.activeSlideIndex = 0;
+        renderSlideStudio();
+      }
+    });
+  });
+
+  const deck = state.activeDeck;
+  if (!deck) {
+    $('deckTitleInput').value = '';
+    $('deckAudienceInput').value = '';
+    $('slideThumbs').innerHTML = '';
+    $('slidePreview').innerHTML = '<div class="muted" style="margin:auto">Create a marketing slide deck to begin.</div>';
+    $('slideEditorForm').innerHTML = '';
+    $('deckFeedbackList').innerHTML = '';
+    $('slideCounter').textContent = '0 / 0';
+    $('exportDeckLink').removeAttribute('href');
+    return;
+  }
+
+  $('deckTitleInput').value = deck.title;
+  $('deckAudienceInput').value = deck.audience || '';
+  $('exportDeckLink').href = `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(deck.slug)}/export.html`;
+
+  state.activeSlideIndex = Math.max(0, Math.min(deck.slides.length - 1, state.activeSlideIndex));
+  const slide = deck.slides[state.activeSlideIndex];
+
+  $('slideThumbs').innerHTML = deck.slides
+    .map(
+      (s, i) => `<button class="thumb-item ${i === state.activeSlideIndex ? 'active' : ''}" data-si="${i}">
+        <span class="muted xs">${String(i + 1).padStart(2, '0')} · ${esc(s.layout)}</span>
+        <span>${esc(s.title)}</span>
+      </button>`,
+    )
+    .join('');
+
+  $('slideThumbs').querySelectorAll('[data-si]').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.activeSlideIndex = Number(b.dataset.si);
+      renderSlideStudio();
+    });
+  });
+
+  $('slideCounter').textContent = `${state.activeSlideIndex + 1} / ${deck.slides.length}`;
+  renderSlideCanvas($('slidePreview'), slide, state.brand, {
+    workspaceName: state.activeWorkspace.name,
+    index: state.activeSlideIndex,
+    total: deck.slides.length,
+  });
+
+  renderSlideEditor(slide);
+  renderFeedbackList(deck);
+}
+
+function renderSlideEditor(slide) {
+  const form = $('slideEditorForm');
+  if (!slide) {
+    form.innerHTML = '';
+    return;
+  }
+
+  const metricsText = (slide.metrics || []).map((m) => `${m.value} | ${m.label}`).join('\n');
+  form.innerHTML = `
+    <h4>Edit Slide</h4>
+    <label><span>Layout</span>
+      <select id="seLayout">
+        ${['cover', 'bullets', 'two-col', 'metrics', 'quote', 'cta']
+          .map((l) => `<option value="${l}" ${slide.layout === l ? 'selected' : ''}>${l}</option>`)
+          .join('')}
+      </select>
+    </label>
+    <label><span>Eyebrow</span><input id="seEyebrow" value="${esc(slide.eyebrow || '')}" /></label>
+    <label><span>Title</span><input id="seTitle" value="${esc(slide.title || '')}" /></label>
+    <label><span>Subtitle</span><textarea id="seSubtitle" rows="2">${esc(slide.subtitle || '')}</textarea></label>
+    ${
+      slide.layout === 'bullets' || slide.layout === 'two-col'
+        ? `<label><span>Bullets (one per line)</span><textarea id="seBullets" rows="4">${esc((slide.bullets || []).join('\n'))}</textarea></label>`
+        : ''
+    }
+    ${
+      slide.layout === 'two-col'
+        ? `<label><span>Right Column Title</span><input id="seRightTitle" value="${esc(slide.rightTitle || '')}" /></label>
+           <label><span>Right Bullets (one per line)</span><textarea id="seRightBullets" rows="3">${esc((slide.rightBullets || []).join('\n'))}</textarea></label>`
+        : ''
+    }
+    ${
+      slide.layout === 'metrics'
+        ? `<label><span>Metrics (Value | Label per line)</span><textarea id="seMetrics" rows="4">${esc(metricsText)}</textarea></label>`
+        : ''
+    }
+    ${
+      slide.layout === 'quote'
+        ? `<label><span>Quote</span><textarea id="seQuote" rows="3">${esc(slide.quote || '')}</textarea></label>
+           <label><span>Attribution</span><input id="seQuoteAuthor" value="${esc(slide.quoteAuthor || '')}" /></label>`
+        : ''
+    }
+    ${
+      slide.layout === 'cta'
+        ? `<label><span>CTA Button Text</span><input id="seCta" value="${esc(slide.cta || '')}" /></label>`
+        : ''
+    }
+    <label><span>Speaker Notes</span><textarea id="seNotes" rows="2">${esc(slide.speakerNotes || '')}</textarea></label>
+  `;
+
+  const sync = () => {
+    renderSlideCanvas($('slidePreview'), slide, state.brand, {
+      workspaceName: state.activeWorkspace.name,
+      index: state.activeSlideIndex,
+      total: state.activeDeck.slides.length,
+    });
+    const thumb = $('slideThumbs').querySelector(`[data-si="${state.activeSlideIndex}"] span:last-child`);
+    if (thumb) thumb.textContent = slide.title;
+  };
+
+  $('seLayout').addEventListener('change', (e) => {
+    slide.layout = e.target.value;
+    renderSlideStudio();
+  });
+  $('seEyebrow').addEventListener('input', (e) => { slide.eyebrow = e.target.value; sync(); });
+  $('seTitle').addEventListener('input', (e) => { slide.title = e.target.value; sync(); });
+  $('seSubtitle').addEventListener('input', (e) => { slide.subtitle = e.target.value; sync(); });
+  $('seNotes').addEventListener('input', (e) => { slide.speakerNotes = e.target.value; });
+  $('seBullets')?.addEventListener('input', (e) => {
+    slide.bullets = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean);
+    sync();
+  });
+  $('seRightTitle')?.addEventListener('input', (e) => { slide.rightTitle = e.target.value; sync(); });
+  $('seRightBullets')?.addEventListener('input', (e) => {
+    slide.rightBullets = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean);
+    sync();
+  });
+  $('seMetrics')?.addEventListener('input', (e) => {
+    slide.metrics = e.target.value
+      .split('\n')
+      .map((line) => {
+        const [v, ...rest] = line.split('|');
+        return { value: (v || '').trim(), label: rest.join('|').trim() };
+      })
+      .filter((m) => m.value || m.label);
+    sync();
+  });
+  $('seQuote')?.addEventListener('input', (e) => { slide.quote = e.target.value; sync(); });
+  $('seQuoteAuthor')?.addEventListener('input', (e) => { slide.quoteAuthor = e.target.value; sync(); });
+  $('seCta')?.addEventListener('input', (e) => { slide.cta = e.target.value; sync(); });
+}
+
+function renderFeedbackList(deck) {
+  const el = $('deckFeedbackList');
+  el.innerHTML = (deck.feedback || [])
+    .map(
+      (f, i) => `<div class="feedback-item ${f.resolved ? 'resolved' : ''}">
+        <span data-toggle-fb="${i}" style="cursor:pointer">${esc(f.text)}</span>
+        <button class="btn ghost xs" data-rm-fb="${i}">✕</button>
+      </div>`,
+    )
+    .join('');
+
+  el.querySelectorAll('[data-toggle-fb]').forEach((s) => {
+    s.addEventListener('click', () => {
+      const i = Number(s.dataset.toggleFb);
+      deck.feedback[i].resolved = !deck.feedback[i].resolved;
+      renderFeedbackList(deck);
+    });
+  });
+  el.querySelectorAll('[data-rm-fb]').forEach((b) => {
+    b.addEventListener('click', () => {
+      deck.feedback.splice(Number(b.dataset.rmFb), 1);
+      renderFeedbackList(deck);
+    });
+  });
+}
+
+$('deckTitleInput').addEventListener('input', (e) => {
+  if (state.activeDeck) state.activeDeck.title = e.target.value;
+});
+$('deckAudienceInput').addEventListener('input', (e) => {
+  if (state.activeDeck) state.activeDeck.audience = e.target.value;
+});
+$('addFeedbackBtn').addEventListener('click', () => {
+  const text = $('newFeedbackInput').value.trim();
+  if (!text || !state.activeDeck) return;
+  state.activeDeck.feedback.push({ id: crypto.randomUUID(), text, resolved: false });
+  $('newFeedbackInput').value = '';
+  renderFeedbackList(state.activeDeck);
+});
+
+$('newDeckBtn').addEventListener('click', () => {
+  if (!state.activeWorkspace) return;
+  openModal(
+    'New Marketing Slide Deck',
+    `<form id="deckForm" class="stack sm">
+      <label><span>Deck Title</span><input name="title" required placeholder="e.g. Launch Pitch Deck" /></label>
+      <label><span>Subtitle</span><input name="subtitle" placeholder="One-line hook for the cover slide" /></label>
+      <label><span>Audience</span><input name="audience" placeholder="Customers / Investors / Partners" /></label>
+      <button type="submit" class="btn primary">Create Deck</button>
+    </form>`,
+    (body) => {
+      body.querySelector('#deckForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        const { deck } = await api(
+          `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks`,
+          {
+            method: 'POST',
+            body: { title: fd.get('title'), subtitle: fd.get('subtitle'), audience: fd.get('audience') },
+          },
+        );
+        closeModal();
+        state.activeDeck = structuredClone(deck);
+        state.activeSlideIndex = 0;
+        await loadWorkspaces();
+        await loadSlidesTab();
+        toast(`Created "${deck.title}"`);
+      });
+    },
+  );
+});
+
+$('addSlideBtn').addEventListener('click', () => {
+  if (!state.activeDeck) return;
+  state.activeDeck.slides.push({
+    id: crypto.randomUUID(),
+    layout: 'bullets',
+    eyebrow: 'NEW SECTION',
+    title: 'Key Point',
+    subtitle: '',
+    bullets: ['First point', 'Second point'],
+    metrics: [],
+    quote: '',
+    quoteAuthor: '',
+    cta: '',
+    speakerNotes: '',
+  });
+  state.activeSlideIndex = state.activeDeck.slides.length - 1;
+  renderSlideStudio();
+});
+
+$('slidePrevBtn').addEventListener('click', () => {
+  if (state.activeSlideIndex > 0) {
+    state.activeSlideIndex--;
+    renderSlideStudio();
+  }
+});
+$('slideNextBtn').addEventListener('click', () => {
+  if (state.activeDeck && state.activeSlideIndex < state.activeDeck.slides.length - 1) {
+    state.activeSlideIndex++;
+    renderSlideStudio();
+  }
+});
+$('slideMoveUpBtn').addEventListener('click', () => {
+  const i = state.activeSlideIndex;
+  if (!state.activeDeck || i <= 0) return;
+  const s = state.activeDeck.slides;
+  [s[i - 1], s[i]] = [s[i], s[i - 1]];
+  state.activeSlideIndex = i - 1;
+  renderSlideStudio();
+});
+$('slideMoveDownBtn').addEventListener('click', () => {
+  const i = state.activeSlideIndex;
+  if (!state.activeDeck || i >= state.activeDeck.slides.length - 1) return;
+  const s = state.activeDeck.slides;
+  [s[i + 1], s[i]] = [s[i], s[i + 1]];
+  state.activeSlideIndex = i + 1;
+  renderSlideStudio();
+});
+$('slideDupBtn').addEventListener('click', () => {
+  if (!state.activeDeck) return;
+  const copy = structuredClone(state.activeDeck.slides[state.activeSlideIndex]);
+  copy.id = crypto.randomUUID();
+  state.activeDeck.slides.splice(state.activeSlideIndex + 1, 0, copy);
+  state.activeSlideIndex++;
+  renderSlideStudio();
+});
+$('slideDelBtn').addEventListener('click', () => {
+  if (!state.activeDeck || state.activeDeck.slides.length <= 1) return;
+  state.activeDeck.slides.splice(state.activeSlideIndex, 1);
+  state.activeSlideIndex = Math.max(0, state.activeSlideIndex - 1);
+  renderSlideStudio();
+});
+
+$('saveDeckBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace || !state.activeDeck) return;
+  const { deck } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}`,
+    { method: 'PUT', body: state.activeDeck },
+  );
+  state.activeDeck = structuredClone(deck);
+  await loadSlidesTab();
+  toast('Slide deck saved');
+});
+
+$('deleteDeckBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace || !state.activeDeck) return;
+  if (!confirm(`Delete deck "${state.activeDeck.title}"?`)) return;
+  await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}`,
+    { method: 'DELETE' },
+  );
+  state.activeDeck = null;
+  await loadWorkspaces();
+  await loadSlidesTab();
+  toast('Deck deleted');
+});
+
+// Fullscreen Presenter
+function openPresent() {
+  if (!state.activeDeck?.slides?.length) return;
+  $('presentOverlay').hidden = false;
+  renderPresentSlide();
+}
+function renderPresentSlide() {
+  const deck = state.activeDeck;
+  if (!deck) return;
+  const host = $('presentSlide');
+  host.innerHTML = '<div class="slide-canvas"></div>';
+  renderSlideCanvas(host.firstChild, deck.slides[state.activeSlideIndex], state.brand, {
+    workspaceName: state.activeWorkspace.name,
+    index: state.activeSlideIndex,
+    total: deck.slides.length,
+  });
+  $('presentCounter').textContent = `${state.activeSlideIndex + 1} / ${deck.slides.length}`;
+}
+$('presentDeckBtn').addEventListener('click', openPresent);
+$('presentExit').addEventListener('click', () => ($('presentOverlay').hidden = true));
+$('presentPrev').addEventListener('click', () => {
+  if (state.activeSlideIndex > 0) {
+    state.activeSlideIndex--;
+    renderPresentSlide();
+  }
+});
+$('presentNext').addEventListener('click', () => {
+  if (state.activeDeck && state.activeSlideIndex < state.activeDeck.slides.length - 1) {
+    state.activeSlideIndex++;
+    renderPresentSlide();
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if ($('presentOverlay').hidden) return;
+  if (e.key === 'Escape') $('presentOverlay').hidden = true;
+  if (e.key === 'ArrowRight' || e.key === ' ') $('presentNext').click();
+  if (e.key === 'ArrowLeft') $('presentPrev').click();
+});
+
+// ---------------- TAB 5: CONNECT & ACCESS ----------------
+
+async function loadConnectTab() {
+  const [{ tokens }, { teams }] = await Promise.all([api('/api/v1/tokens'), api('/api/v1/teams')]);
+  state.tokens = tokens;
+  state.teams = teams;
+
+  $('tokensList').innerHTML = tokens.length
+    ? tokens
+        .map(
+          (t) => `<div class="token-row">
+            <div>
+              <b>${esc(t.name)}</b> <code class="muted xs">${esc(t.prefix)}…</code>
+              <div class="muted xs">Last used: ${t.last_used_at ? new Date(t.last_used_at).toLocaleString() : 'never'}</div>
+            </div>
+            <button class="btn danger xs" data-revoke="${esc(t.id)}">Revoke</button>
+          </div>`,
+        )
+        .join('')
+    : '<p class="muted sm">No device tokens yet. Create one for each dev machine.</p>';
+
+  $('tokensList').querySelectorAll('[data-revoke]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (!confirm('Revoke this device token?')) return;
+      await api(`/api/v1/tokens/${encodeURIComponent(b.dataset.revoke)}`, { method: 'DELETE' });
+      toast('Token revoked');
+      await loadConnectTab();
+    });
+  });
+
+  if (state.activeWorkspace) {
+    const snippets = await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/snippets`,
+    );
+    $('snippetMcp').textContent = snippets.mcpJson;
+    $('snippetAgents').textContent = snippets.agentsSnippet;
+  }
+
+  $('teamsList').innerHTML = teams
+    .map(
+      (t) => `<div class="token-row">
+        <div>
+          <b>${esc(t.name)}</b> <span class="muted xs">(${esc(t.slug)})</span>
+          <div class="muted xs">${t.members.map((m) => esc(m.display_name)).join(', ') || 'No members'}</div>
+        </div>
+      </div>`,
+    )
+    .join('');
+
+  if (state.user.role === 'admin') {
+    $('usersAdminBox').hidden = false;
+    $('newUserTeam').innerHTML = teams
+      .map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`)
+      .join('');
+    const { users } = await api('/api/v1/users');
+    state.users = users;
+    $('usersList').innerHTML = users
+      .map(
+        (u) => `<div class="token-row"><span><b>${esc(u.display_name)}</b> <span class="muted xs">@${esc(u.username)}</span></span><span class="pill">${esc(u.role)}</span></div>`,
+      )
+      .join('');
+  }
+}
+
+$('createTokenBtn').addEventListener('click', async () => {
+  const name = $('newTokenName').value.trim() || 'Dev Machine';
+  const created = await api('/api/v1/tokens', {
+    method: 'POST',
+    body: { name, workspace: state.activeWorkspace?.slug },
+  });
+  $('newTokenName').value = '';
+  const box = $('createdTokenBox');
+  box.hidden = false;
+  box.innerHTML = `<b>Copy now (shown once):</b><br/><code>${esc(created.token)}</code>`;
+  await loadConnectTab();
+  toast(`Token created for ${name}`);
+});
+
+$('createTeamBtn').addEventListener('click', async () => {
+  const name = $('newTeamName').value.trim();
+  if (!name) return;
+  await api('/api/v1/teams', { method: 'POST', body: { name } });
+  $('newTeamName').value = '';
+  await loadConnectTab();
+  toast(`Team "${name}" created`);
+});
+
+$('createUserBtn').addEventListener('click', async () => {
+  try {
+    await api('/api/v1/users', {
+      method: 'POST',
+      body: {
+        username: $('newUserUsername').value,
+        display_name: $('newUserDisplay').value,
+        password: $('newUserPass').value,
+        team_id: $('newUserTeam').value,
+      },
+    });
+    $('newUserUsername').value = '';
+    $('newUserDisplay').value = '';
+    $('newUserPass').value = '';
+    await loadConnectTab();
+    toast('Team member added');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.querySelectorAll('.copy-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const text = $(btn.dataset.copy).textContent;
+    await navigator.clipboard.writeText(text);
+    toast('Copied to clipboard');
+  });
+});
+
+boot().catch((err) => {
+  console.error(err);
+  toast(err.message);
+});

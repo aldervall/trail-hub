@@ -1,0 +1,264 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export function slugify(input) {
+  return String(input || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || `item-${randomUUID().slice(0, 6)}`;
+}
+
+export function nowIso() {
+  return new Date().toISOString();
+}
+
+export function parseJson(str, fallback) {
+  if (!str) return fallback;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+export function openDatabase(dbPath) {
+  if (dbPath !== ':memory:') {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'member',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS teams (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS team_members (
+      team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL DEFAULT 'member',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (team_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS workspaces (
+      id TEXT PRIMARY KEY,
+      team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      repos_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS api_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      prefix TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      default_workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+      last_used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS learnings (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'learning',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      repo TEXT NOT NULL DEFAULT '',
+      files_json TEXT NOT NULL DEFAULT '[]',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      always_follow INTEGER NOT NULL DEFAULT 0,
+      replaces_id TEXT REFERENCES learnings(id) ON DELETE SET NULL,
+      author_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      author_name TEXT NOT NULL DEFAULT 'Unknown',
+      reuse_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learnings_workspace ON learnings(workspace_id, status);
+    CREATE INDEX IF NOT EXISTS idx_learnings_kind ON learnings(workspace_id, kind);
+    CREATE INDEX IF NOT EXISTS idx_learnings_repo ON learnings(workspace_id, repo);
+
+    CREATE TABLE IF NOT EXISTS learning_links (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      from_id TEXT NOT NULL REFERENCES learnings(id) ON DELETE CASCADE,
+      to_id TEXT NOT NULL REFERENCES learnings(id) ON DELETE CASCADE,
+      relation TEXT NOT NULL DEFAULT 'relates_to',
+      created_at TEXT NOT NULL,
+      UNIQUE(from_id, to_id, relation)
+    );
+
+    CREATE TABLE IF NOT EXISTS brands (
+      workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+      website TEXT NOT NULL DEFAULT '',
+      tagline TEXT NOT NULL DEFAULT '',
+      logo_url TEXT NOT NULL DEFAULT '',
+      colors_json TEXT NOT NULL DEFAULT '[]',
+      fonts_json TEXT NOT NULL DEFAULT '[]',
+      voice_json TEXT NOT NULL DEFAULT '[]',
+      off_brand_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS decks (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      audience TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      slides_json TEXT NOT NULL DEFAULT '[]',
+      feedback_json TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_id, slug)
+    );
+
+    CREATE TABLE IF NOT EXISTS activity (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL,
+      target_id TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_activity_workspace ON activity(workspace_id, created_at DESC);
+  `);
+
+  return db;
+}
+
+export function defaultBrand(workspaceId) {
+  return {
+    workspace_id: workspaceId,
+    website: '',
+    tagline: '',
+    logo_url: '',
+    colors: [
+      { name: 'Deep Navy', hex: '#091522', role: 'background', share: 55 },
+      { name: 'Slate Surface', hex: '#122234', role: 'surface', share: 20 },
+      { name: 'Signal Coral', hex: '#E5534B', role: 'accent', share: 15 },
+      { name: 'Crisp Off-White', hex: '#F3F6F9', role: 'text', share: 10 },
+    ],
+    fonts: [
+      { name: 'Space Grotesk', role: 'heading', fallback: 'system-ui, sans-serif' },
+      { name: 'Inter', role: 'body', fallback: 'system-ui, sans-serif' },
+      { name: 'JetBrains Mono', role: 'code', fallback: 'ui-monospace, monospace' },
+    ],
+    voice: [
+      { trait: 'Direct and concrete', not_opposite: 'Vague hype', quote: 'Ship working code, explain why.' },
+    ],
+    off_brand: ['Generic stock buzzwords', 'Pure #000000 black backgrounds'],
+    updated_at: nowIso(),
+  };
+}
+
+export function serializeWorkspace(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    team_id: row.team_id,
+    team_name: row.team_name,
+    team_slug: row.team_slug,
+    slug: row.slug,
+    name: row.name,
+    description: row.description,
+    repos: parseJson(row.repos_json, []),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export function serializeLearning(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    workspace_id: row.workspace_id,
+    kind: row.kind,
+    title: row.title,
+    description: row.description,
+    body: row.body,
+    repo: row.repo,
+    files: parseJson(row.files_json, []),
+    tags: parseJson(row.tags_json, []),
+    always_follow: Boolean(row.always_follow),
+    replaces_id: row.replaces_id || null,
+    author_id: row.author_id || null,
+    author_name: row.author_name,
+    reuse_count: Number(row.reuse_count || 0),
+    status: row.status,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export function serializeBrand(row, workspaceId) {
+  if (!row) return defaultBrand(workspaceId);
+  return {
+    workspace_id: row.workspace_id,
+    website: row.website,
+    tagline: row.tagline,
+    logo_url: row.logo_url,
+    colors: parseJson(row.colors_json, []),
+    fonts: parseJson(row.fonts_json, []),
+    voice: parseJson(row.voice_json, []),
+    off_brand: parseJson(row.off_brand_json, []),
+    updated_at: row.updated_at,
+  };
+}
+
+export function serializeDeck(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    workspace_id: row.workspace_id,
+    slug: row.slug,
+    title: row.title,
+    subtitle: row.subtitle,
+    audience: row.audience,
+    notes: row.notes,
+    slides: parseJson(row.slides_json, []),
+    feedback: parseJson(row.feedback_json, []),
+    created_by: row.created_by || null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
