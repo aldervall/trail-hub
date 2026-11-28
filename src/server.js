@@ -6,18 +6,25 @@ import { openDatabase } from './db.js';
 import { bootstrapInitialAdmin, hasAnyUsers } from './auth.js';
 import { handleApiRequest } from './api.js';
 import { createMcpHandler } from './mcp.js';
+import { createOidcHandler } from './oidc.js';
 import { sendJson, sendText, serveStaticFile } from './http-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, '..', 'public');
 
 export function createApp(overrides = {}) {
-  const config = { ...loadConfig(), ...overrides };
+  const base = loadConfig();
+  const config = {
+    ...base,
+    ...overrides,
+    oidc: { ...base.oidc, ...(overrides.oidc || {}) },
+  };
   ensureDataDirs(config);
   const db = openDatabase(config.dbPath);
   bootstrapInitialAdmin(db, config);
 
   const handleMcp = createMcpHandler(db, config);
+  const oidcHandler = createOidcHandler(db, config, overrides.fetchImpl || fetch);
   const startedAt = Date.now();
 
   const server = createServer(async (req, res) => {
@@ -39,6 +46,7 @@ export function createApp(overrides = {}) {
         service: 'trail-hub',
         version: '0.1.0',
         initialized: hasAnyUsers(db),
+        oidc_enabled: config.oidc.enabled,
         workspaces: Number(wsCount),
         memories: Number(memCount),
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -52,7 +60,7 @@ export function createApp(overrides = {}) {
 
     // REST API
     if (path.startsWith('/api/v1/')) {
-      return handleApiRequest(db, config, req, res, url);
+      return handleApiRequest(db, config, req, res, url, oidcHandler);
     }
 
     // Uploaded brand assets

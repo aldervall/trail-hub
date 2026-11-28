@@ -62,7 +62,7 @@ async function boot() {
   state.publicUrl = status.publicUrl || window.location.origin;
 
   if (!status.authenticated) {
-    showAuthGate(!status.initialized);
+    showAuthGate(!status.initialized, status.oidc);
     return;
   }
 
@@ -77,7 +77,7 @@ async function boot() {
   await refreshActiveTab();
 }
 
-function showAuthGate(isSetup) {
+function showAuthGate(isSetup, oidc = null) {
   $('appShell').hidden = true;
   $('authGate').hidden = false;
   $('authTitle').textContent = isSetup ? 'Set up Trail Hub' : 'Sign in to Trail Hub';
@@ -89,6 +89,30 @@ function showAuthGate(isSetup) {
   $('authTeamWrap').hidden = !isSetup;
   $('authWsWrap').hidden = !isSetup;
   $('authForm').dataset.mode = isSetup ? 'setup' : 'login';
+
+  const oidcEnabled = Boolean(oidc?.enabled);
+  $('oidcBox').hidden = !oidcEnabled;
+  if (oidcEnabled) {
+    $('oidcLoginBtn').textContent = `Continue with ${oidc.providerName || 'SSO'}`;
+    $('oidcLoginBtn').href = oidc.loginUrl || '/api/v1/auth/oidc/login';
+    const hideLocal = Boolean(oidc.disableLocalLogin && !isSetup);
+    $('authForm').hidden = hideLocal;
+    $('authDivider').hidden = hideLocal;
+    if (!hideLocal) {
+      $('authSubmit').classList.remove('primary');
+    }
+  } else {
+    $('authForm').hidden = false;
+    $('authSubmit').classList.add('primary');
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const authError = params.get('auth_error');
+  if (authError) {
+    $('authError').textContent = authError;
+    $('authError').hidden = false;
+    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+  }
 }
 
 $('authForm').addEventListener('submit', async (e) => {

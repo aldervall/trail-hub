@@ -58,6 +58,35 @@ server {
 
 ---
 
+## OpenID Connect / Zitadel SSO (`https://auth.aldervall.se`)
+
+Trail Hub supports standard OIDC Authorization Code + PKCE (`S256`) with JWKS signature verification and automatic Zitadel role mapping (`urn:zitadel:iam:org:project:roles`).
+
+1. In **Zitadel** (`https://auth.aldervall.se`), open your Project and create a new **Application**:
+   - **Type:** Web
+   - **Authentication Method:** `PKCE` (no secret needed) or `Basic` / `POST` (with Client Secret)
+   - **Redirect URI:** `https://trail.aldervall.se/api/v1/auth/oidc/callback`
+   - **Post Logout URI:** `https://trail.aldervall.se/`
+   - *(Optional)* Enable **Assert Roles on Authentication** in Project Settings and grant the `admin` role to admins.
+2. Add to `/opt/trail/.env`:
+   ```env
+   OIDC_ISSUER=https://auth.aldervall.se
+   OIDC_CLIENT_ID=<your-zitadel-client-id>
+   # OIDC_CLIENT_SECRET=<only-if-confidential-app>
+   OIDC_PROVIDER_NAME=Zitadel
+   OIDC_AUTO_PROVISION=1
+   OIDC_ADMIN_ROLE=admin
+   OIDC_DISABLE_LOCAL_LOGIN=0
+   ```
+3. Recreate the container:
+   ```bash
+   docker compose up -d
+   ```
+
+The first Zitadel user who signs in automatically becomes an `admin` with a starter team and workspace; subsequent users join the default team (and receive `admin` if they hold the `OIDC_ADMIN_ROLE` role in Zitadel).
+
+---
+
 ## Connect Your Dev Machines & Projects
 
 1. Go to **Connect & Access** in the web UI and create a named **Device API Token** for each computer (e.g. `MacBook Pro`, `Linux Desktop`, `Travel Laptop`).

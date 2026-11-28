@@ -16,6 +16,11 @@
       </div>
       <h1 id="authTitle">Sign in to Trail Hub</h1>
       <p id="authSub" class="muted">Self-hosted agent memory, knowledge graph, brand kits & marketing slides.</p>
+      <div id="oidcBox" class="stack sm" hidden>
+        <a id="oidcLoginBtn" href="/api/v1/auth/oidc/login" class="btn primary full">Continue with Zitadel</a>
+        <div id="authDivider" class="auth-divider"><span>or use local account</span></div>
+      </div>
+      <div id="authError" class="error-banner" hidden></div>
       <form id="authForm" class="stack">
         <label>
           <span>Username</span>
@@ -37,7 +42,6 @@
           <span>First Project / Workspace</span>
           <input id="authWs" type="text" placeholder="Small Hours" />
         </label>
-        <div id="authError" class="error-banner" hidden></div>
         <button type="submit" id="authSubmit" class="btn primary full">Sign In</button>
       </form>
     </div>

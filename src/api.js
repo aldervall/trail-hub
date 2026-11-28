@@ -76,7 +76,7 @@ This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
   return { mcpUrl, mcpJson, agentsSnippet, trailConfig };
 }
 
-export async function handleApiRequest(db, config, req, res, url) {
+export async function handleApiRequest(db, config, req, res, url, oidcHandler = null) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
 
@@ -89,7 +89,22 @@ export async function handleApiRequest(db, config, req, res, url) {
         authenticated: Boolean(auth),
         user: auth?.user || null,
         publicUrl: config.publicUrl,
+        oidc: {
+          enabled: Boolean(config.oidc?.enabled),
+          providerName: config.oidc?.providerName || 'SSO',
+          loginUrl: '/api/v1/auth/oidc/login',
+          redirectUri: config.oidc?.redirectUri || '',
+          disableLocalLogin: Boolean(config.oidc?.disableLocalLogin),
+        },
       });
+    }
+
+    if (path === '/api/v1/auth/oidc/login' && method === 'GET' && oidcHandler) {
+      return oidcHandler.handleLogin(req, res);
+    }
+
+    if (path === '/api/v1/auth/oidc/callback' && method === 'GET' && oidcHandler) {
+      return oidcHandler.handleCallback(req, res, url);
     }
 
     if (path === '/api/v1/auth/setup' && method === 'POST') {
@@ -127,6 +142,9 @@ export async function handleApiRequest(db, config, req, res, url) {
     }
 
     if (path === '/api/v1/auth/login' && method === 'POST') {
+      if (config.oidc?.disableLocalLogin) {
+        return sendJson(res, 403, { error: 'Local password login is disabled; sign in with SSO.' });
+      }
       const body = await readJsonBody(req, config.maxBodyBytes);
       const username = String(body.username || '').trim().toLowerCase();
       const password = String(body.password || '');
