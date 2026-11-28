@@ -101,8 +101,11 @@
           </div>
           <div class="toolbar-group">
             <span id="graphStats" class="muted sm">0 nodes</span>
+            <div class="segmented" role="group" aria-label="Graph layout">
+              <button id="layoutConstellationBtn" class="seg-btn active" data-layout="constellation">Constellation</button>
+              <button id="layoutOrbitBtn" class="seg-btn" data-layout="orbit">Orbit</button>
+            </div>
             <button id="graphFreezeBtn" class="btn ghost sm">Freeze</button>
-            <button id="graphResetBtn" class="btn ghost sm">Reset</button>
             <button id="graphAddMemBtn" class="btn primary sm">+ Memory</button>
           </div>
         </div>
@@ -110,6 +113,12 @@
         <div class="graph-stage">
           <div class="graph-canvas-wrap" id="graphCanvasWrap">
             <canvas id="graphCanvas"></canvas>
+            <div id="graphTooltip" class="graph-tooltip" hidden></div>
+            <div class="graph-zoom-controls">
+              <button id="graphZoomIn" class="btn ghost xs" title="Zoom in">+</button>
+              <button id="graphZoomOut" class="btn ghost xs" title="Zoom out">−</button>
+              <button id="graphResetBtn" class="btn ghost xs" title="Fit graph to screen">Fit</button>
+            </div>
             <div class="graph-legend">
               <span><b>Drag</b> node or pan</span>
               <span><b>Scroll</b> zoom</span>

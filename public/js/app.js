@@ -280,8 +280,35 @@ $('newWorkspaceBtn').addEventListener('click', async () => {
 
 function initGraphView() {
   if (state.graphView) return;
+  const tooltip = $('graphTooltip');
+
   state.graphView = new MemoryGraphView($('graphCanvas'), {
     onSelect: (node, neighbors) => renderInspector(node, neighbors),
+    onHover: (node, pos) => {
+      if (!node) {
+        tooltip.hidden = true;
+        return;
+      }
+      const meta = node.meta || {};
+      let excerpt = meta.body || meta.description || meta.tagline || node.subtitle || '';
+      if (node.type === 'brand' && meta.colors?.length) {
+        excerpt = meta.colors.map((c) => `${c.name} (${c.hex})`).join(' · ');
+      }
+      if (excerpt.length > 150) excerpt = `${excerpt.slice(0, 148)}…`;
+      tooltip.innerHTML = `
+        <div class="row between">
+          <span class="pill ${esc(node.type)}">${esc(node.type)}</span>
+          <span class="muted xs">${node.degree || 0} links</span>
+        </div>
+        <div class="tt-title">${esc(node.label)}</div>
+        ${excerpt ? `<div class="tt-excerpt">${esc(excerpt)}</div>` : ''}
+      `;
+      tooltip.hidden = false;
+      const x = Math.min((pos.width || 600) - 304, Math.max(12, pos.x + 16));
+      const y = Math.min((pos.height || 400) - 130, Math.max(12, pos.y + 16));
+      tooltip.style.left = `${x}px`;
+      tooltip.style.top = `${y}px`;
+    },
   });
 
   $('graphSearch').addEventListener('input', (e) => state.graphView.setSearch(e.target.value));
@@ -292,8 +319,19 @@ function initGraphView() {
     state.graphView.setFrozen(next);
     $('graphFreezeBtn').textContent = next ? 'Resume' : 'Freeze';
   });
-  $('graphResetBtn').addEventListener('click', () => state.graphView.resetView());
+  $('graphResetBtn').addEventListener('click', () => state.graphView.fitToScreen());
+  $('graphZoomIn').addEventListener('click', () => state.graphView.zoomBy(1.25));
+  $('graphZoomOut').addEventListener('click', () => state.graphView.zoomBy(0.8));
   $('graphAddMemBtn').addEventListener('click', () => openMemoryModal());
+
+  [$('layoutConstellationBtn'), $('layoutOrbitBtn')].forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.layout;
+      state.graphView.setLayout(mode);
+      $('layoutConstellationBtn').classList.toggle('active', mode === 'constellation');
+      $('layoutOrbitBtn').classList.toggle('active', mode === 'orbit');
+    });
+  });
 
   $('graphTypeFilters').querySelectorAll('.chip').forEach((chip) => {
     chip.addEventListener('click', () => {

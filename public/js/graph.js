@@ -9,40 +9,101 @@ const NODE_COLORS = {
   deck: '#a855f7',
 };
 
+const CLUSTER_TINTS = [
+  '229, 83, 75',   // coral
+  '56, 189, 248',  // sky
+  '168, 85, 247',  // violet
+  '16, 185, 129',  // emerald
+  '245, 158, 11',  // amber
+  '236, 72, 153',  // pink
+];
+
 const EDGE_COLORS = {
-  contains: 'rgba(148, 179, 214, 0.22)',
-  in_repo: 'rgba(6, 182, 212, 0.28)',
-  tagged: 'rgba(100, 116, 139, 0.20)',
-  shared_file: 'rgba(99, 102, 241, 0.45)',
-  brand: 'rgba(236, 72, 153, 0.38)',
-  replaces: 'rgba(245, 158, 11, 0.72)',
-  relates_to: 'rgba(16, 185, 129, 0.65)',
-  derived_from: 'rgba(168, 85, 247, 0.65)',
-  depends_on: 'rgba(229, 83, 75, 0.65)',
+  contains: 'rgba(148, 179, 214, 0.20)',
+  in_repo: 'rgba(6, 182, 212, 0.26)',
+  tagged: 'rgba(100, 116, 139, 0.16)',
+  shared_file: 'rgba(129, 140, 248, 0.42)',
+  brand: 'rgba(236, 72, 153, 0.36)',
+  replaces: 'rgba(245, 158, 11, 0.78)',
+  relates_to: 'rgba(16, 185, 129, 0.70)',
+  derived_from: 'rgba(168, 85, 247, 0.72)',
+  depends_on: 'rgba(229, 83, 75, 0.78)',
 };
 
+const DIRECTIONAL_EDGES = new Set(['replaces', 'depends_on', 'derived_from']);
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function polygonPath(ctx, cx, cy, r, sides, rotation = -Math.PI / 2) {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rotation + (i / sides) * Math.PI * 2;
+    const x = cx + Math.cos(a) * r;
+    const y = cy + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
+function hashUnit(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % 1000) / 1000;
+}
+
 export class MemoryGraphView {
-  constructor(canvas, { onSelect }) {
+  constructor(canvas, { onSelect, onHover } = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onSelect = onSelect;
+    this.onHover = onHover;
+
     this.rawNodes = [];
     this.rawEdges = [];
     this.nodes = [];
     this.edges = [];
     this.nodeMap = new Map();
-    this.visibleTypes = new Set(['workspace', 'repo', 'rule', 'learning', 'skill', 'tag', 'brand', 'deck']);
+    this.clusters = new Map();
+
+    this.visibleTypes = new Set([
+      'workspace',
+      'repo',
+      'rule',
+      'learning',
+      'skill',
+      'tag',
+      'brand',
+      'deck',
+    ]);
+    this.layout = 'constellation'; // 'constellation' | 'orbit'
     this.searchTerm = '';
     this.selectedId = null;
     this.hoveredId = null;
     this.frozen = false;
 
     this.camera = { x: 0, y: 0, zoom: 1 };
+    this.targetCamera = { x: 0, y: 0, zoom: 1 };
     this.draggingNode = null;
     this.panning = false;
     this.panStart = { x: 0, y: 0 };
+    this.pointerScreen = { x: 0, y: 0 };
     this.rafId = null;
     this.energy = 1;
+    this.tickCount = 0;
+    this.pendingFit = false;
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas.parentElement);
@@ -66,15 +127,40 @@ export class MemoryGraphView {
     this.rawNodes = graph.nodes || [];
     this.rawEdges = graph.edges || [];
 
-    const count = Math.max(1, this.rawNodes.length);
+    // Build per-workspace constellation centers
+    const wsNodes = this.rawNodes.filter((n) => n.type === 'workspace');
+    this.clusters.clear();
+    const wsCount = Math.max(1, wsNodes.length);
+    const spread = wsCount === 1 ? 0 : Math.max(260, 175 * wsCount);
+
+    wsNodes.forEach((ws, idx) => {
+      const angle = (idx / wsCount) * Math.PI * 2 - Math.PI / 2;
+      this.clusters.set(ws.workspaceId, {
+        id: ws.workspaceId,
+        label: ws.label,
+        cx: wsCount === 1 ? 0 : Math.cos(angle) * spread,
+        cy: wsCount === 1 ? 0 : Math.sin(angle) * spread,
+        tint: CLUSTER_TINTS[idx % CLUSTER_TINTS.length],
+        orbitRadii: [92, 162, 232],
+      });
+    });
+
     this.nodes = this.rawNodes.map((n, i) => {
       const old = prevPos.get(n.id);
-      const angle = (i / count) * Math.PI * 2;
-      const radius = n.type === 'workspace' ? 30 : 120 + (i % 5) * 42;
+      const cl = this.clusters.get(n.workspaceId) || { cx: 0, cy: 0, tint: CLUSTER_TINTS[0] };
+      const angle = hashUnit(n.id) * Math.PI * 2;
+      const dist =
+        n.type === 'workspace'
+          ? 0
+          : n.type === 'repo' || n.type === 'brand' || n.type === 'deck'
+            ? 85
+            : 145 + (i % 4) * 28;
       return {
         ...n,
-        x: old ? old.x : Math.cos(angle) * radius,
-        y: old ? old.y : Math.sin(angle) * radius,
+        x: old ? old.x : cl.cx + Math.cos(angle) * dist,
+        y: old ? old.y : cl.cy + Math.sin(angle) * dist,
+        tx: cl.cx,
+        ty: cl.cy,
         vx: 0,
         vy: 0,
         radius: this.computeRadius(n),
@@ -83,27 +169,97 @@ export class MemoryGraphView {
 
     this.nodeMap = new Map(this.nodes.map((n) => [n.id, n]));
     this.edges = this.rawEdges
-      .map((e) => ({
-        ...e,
-        sourceNode: this.nodeMap.get(e.source),
-        targetNode: this.nodeMap.get(e.target),
-      }))
+      .map((e) => {
+        const sourceNode = this.nodeMap.get(e.source);
+        const targetNode = this.nodeMap.get(e.target);
+        const curveSign = hashUnit(`${e.source}:${e.target}`) > 0.5 ? 1 : -1;
+        const curveAmount = e.type === 'contains' || e.type === 'in_repo' ? 0.10 : 0.18;
+        return {
+          ...e,
+          sourceNode,
+          targetNode,
+          curve: curveSign * curveAmount,
+        };
+      })
       .filter((e) => e.sourceNode && e.targetNode);
 
+    this.computeOrbitTargets();
+    if (this.layout === 'orbit') {
+      for (const n of this.nodes) {
+        n.x = n.tx;
+        n.y = n.ty;
+      }
+    }
+
     this.energy = 1;
+    this.pendingFit = true;
     if (this.selectedId && !this.nodeMap.has(this.selectedId)) {
       this.selectedId = null;
       this.onSelect?.(null, []);
     }
   }
 
+  computeOrbitTargets() {
+    const byWs = new Map();
+    for (const n of this.nodes) {
+      if (!byWs.has(n.workspaceId)) byWs.set(n.workspaceId, []);
+      byWs.get(n.workspaceId).push(n);
+    }
+
+    for (const [wsId, list] of byWs.entries()) {
+      const cl = this.clusters.get(wsId) || { cx: 0, cy: 0 };
+      const ring0 = []; // workspace
+      const ring1 = []; // repo, brand, deck
+      const ring2 = []; // rule, skill
+      const ring3 = []; // learning, tag
+
+      for (const n of list) {
+        if (n.type === 'workspace') ring0.push(n);
+        else if (n.type === 'repo' || n.type === 'brand' || n.type === 'deck') ring1.push(n);
+        else if (n.type === 'rule' || n.type === 'skill') ring2.push(n);
+        else ring3.push(n);
+      }
+
+      const r1 = Math.max(82, ring1.length * 18);
+      const r2 = Math.max(r1 + 66, ring2.length * 16);
+      const r3 = Math.max(r2 + 72, ring3.length * 13);
+      if (cl) cl.orbitRadii = [r1, r2, r3];
+
+      const placeRing = (arr, radius, offset = 0) => {
+        if (!arr.length) return;
+        arr.forEach((n, idx) => {
+          const a = offset + (idx / arr.length) * Math.PI * 2 - Math.PI / 2;
+          n.tx = cl.cx + Math.cos(a) * radius;
+          n.ty = cl.cy + Math.sin(a) * radius;
+        });
+      };
+
+      for (const n of ring0) {
+        n.tx = cl.cx;
+        n.ty = cl.cy;
+      }
+      placeRing(ring1, r1, 0.2);
+      placeRing(ring2, r2, 0.55);
+      placeRing(ring3, r3, 0.1);
+    }
+  }
+
   computeRadius(n) {
-    if (n.type === 'workspace') return 20;
+    if (n.type === 'workspace') return 21;
     if (n.type === 'repo') return 14;
-    if (n.type === 'brand') return 13;
-    if (n.type === 'deck') return 12;
-    if (n.type === 'tag') return 8 + Math.min(n.degree || 0, 6) * 0.7;
-    return 10 + Math.min(n.weight || 1, 4) * 2.1;
+    if (n.type === 'brand') return 14;
+    if (n.type === 'deck') return 14;
+    if (n.type === 'rule') return 13.5;
+    if (n.type === 'skill') return 13;
+    if (n.type === 'tag') return 7.5 + Math.min(n.degree || 0, 6) * 0.6;
+    return 10.5 + Math.min(n.weight || 1, 4) * 1.9;
+  }
+
+  setLayout(mode) {
+    this.layout = mode === 'orbit' ? 'orbit' : 'constellation';
+    this.computeOrbitTargets();
+    this.energy = 0.9;
+    this.pendingFit = true;
   }
 
   setTypeVisible(type, visible) {
@@ -134,17 +290,49 @@ export class MemoryGraphView {
     if (!val) this.energy = 0.6;
   }
 
+  zoomBy(factor) {
+    this.targetCamera.zoom = Math.max(0.28, Math.min(2.8, this.targetCamera.zoom * factor));
+  }
+
+  fitToScreen() {
+    const vis = this.nodes.filter((n) => this.isVisible(n));
+    if (!vis.length) {
+      this.targetCamera = { x: 0, y: 0, zoom: 1 };
+      return;
+    }
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
+    for (const n of vis) {
+      minX = Math.min(minX, n.x - n.radius - 45);
+      maxX = Math.max(maxX, n.x + n.radius + 45);
+      minY = Math.min(minY, n.y - n.radius - 40);
+      maxY = Math.max(maxY, n.y + n.radius + 55);
+    }
+    const bw = Math.max(160, maxX - minX);
+    const bh = Math.max(160, maxY - minY);
+    const pad = 48;
+    const zoom = Math.max(
+      0.32,
+      Math.min(1.45, Math.min((this.width - pad * 2) / bw, (this.height - pad * 2) / bh)),
+    );
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    this.targetCamera = { x: -cx * zoom, y: -cy * zoom, zoom };
+  }
+
   resetView() {
-    this.camera = { x: 0, y: 0, zoom: 1 };
-    this.energy = 0.8;
+    this.energy = 0.7;
+    this.fitToScreen();
   }
 
   focusNode(id) {
     const node = this.nodeMap.get(id);
     if (!node) return;
     this.selectedId = id;
-    this.camera.x = -node.x * this.camera.zoom;
-    this.camera.y = -node.y * this.camera.zoom;
+    const zoom = Math.max(this.targetCamera.zoom, 1.15);
+    this.targetCamera = { x: -node.x * zoom, y: -node.y * zoom, zoom };
     this.onSelect?.(node, this.getNeighbors(id));
   }
 
@@ -167,6 +355,13 @@ export class MemoryGraphView {
     };
   }
 
+  worldToScreen(wx, wy) {
+    return {
+      x: wx * this.camera.zoom + this.width / 2 + this.camera.x,
+      y: wy * this.camera.zoom + this.height / 2 + this.camera.y,
+    };
+  }
+
   hitTest(sx, sy) {
     const { x, y } = this.screenToWorld(sx, sy);
     for (let i = this.nodes.length - 1; i >= 0; i--) {
@@ -174,7 +369,7 @@ export class MemoryGraphView {
       if (!this.isVisible(n)) continue;
       const dx = x - n.x;
       const dy = y - n.y;
-      const r = n.radius + 5;
+      const r = n.radius + 6;
       if (dx * dx + dy * dy <= r * r) return n;
     }
     return null;
@@ -202,22 +397,35 @@ export class MemoryGraphView {
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
+      this.pointerScreen = { x: sx, y: sy };
+
       if (this.draggingNode) {
         const w = this.screenToWorld(sx, sy);
         this.draggingNode.x = w.x;
         this.draggingNode.y = w.y;
         this.draggingNode.vx = 0;
         this.draggingNode.vy = 0;
+        this.onHover?.(null, this.pointerScreen);
         return;
       }
       if (this.panning) {
         this.camera.x = sx - this.panStart.x;
         this.camera.y = sy - this.panStart.y;
+        this.targetCamera.x = this.camera.x;
+        this.targetCamera.y = this.camera.y;
+        this.onHover?.(null, this.pointerScreen);
         return;
       }
       const hit = this.hitTest(sx, sy);
-      this.hoveredId = hit ? hit.id : null;
+      const nextHover = hit ? hit.id : null;
+      this.hoveredId = nextHover;
       this.canvas.style.cursor = hit ? 'pointer' : 'grab';
+      this.onHover?.(hit, { x: sx, y: sy, width: this.width, height: this.height });
+    });
+
+    this.canvas.addEventListener('pointerleave', () => {
+      this.hoveredId = null;
+      this.onHover?.(null, this.pointerScreen);
     });
 
     this.canvas.addEventListener('pointerup', (e) => {
@@ -241,32 +449,69 @@ export class MemoryGraphView {
         const rect = this.canvas.getBoundingClientRect();
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
-        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        const factor = e.deltaY < 0 ? 1.13 : 0.885;
         const nextZoom = Math.max(0.25, Math.min(3.2, this.camera.zoom * factor));
         const ratio = nextZoom / this.camera.zoom;
         this.camera.x = sx - this.width / 2 - (sx - this.width / 2 - this.camera.x) * ratio;
         this.camera.y = sy - this.height / 2 - (sy - this.height / 2 - this.camera.y) * ratio;
         this.camera.zoom = nextZoom;
+        this.targetCamera = { ...this.camera };
       },
       { passive: false },
     );
   }
 
   stepPhysics() {
-    if (this.frozen || this.energy < 0.008) return;
+    // Smooth camera interpolation
+    if (!this.panning) {
+      this.camera.x += (this.targetCamera.x - this.camera.x) * 0.14;
+      this.camera.y += (this.targetCamera.y - this.camera.y) * 0.14;
+      this.camera.zoom += (this.targetCamera.zoom - this.camera.zoom) * 0.14;
+    }
+
+    if (this.frozen) return;
+
+    if (this.layout === 'orbit') {
+      let maxDelta = 0;
+      for (const n of this.nodes) {
+        if (n === this.draggingNode) continue;
+        const dx = n.tx - n.x;
+        const dy = n.ty - n.y;
+        n.x += dx * 0.12;
+        n.y += dy * 0.12;
+        maxDelta = Math.max(maxDelta, Math.abs(dx) + Math.abs(dy));
+      }
+      if (this.pendingFit && maxDelta < 25) {
+        this.pendingFit = false;
+        this.fitToScreen();
+      }
+      return;
+    }
+
+    if (this.energy < 0.008) {
+      if (this.pendingFit) {
+        this.pendingFit = false;
+        this.fitToScreen();
+      }
+      return;
+    }
+
     const vis = this.nodes.filter((n) => this.isVisible(n));
-    const repulsion = 2600;
-    const gravity = 0.018;
+    const repulsion = 3400;
 
     for (let i = 0; i < vis.length; i++) {
       const a = vis[i];
       for (let j = i + 1; j < vis.length; j++) {
         const b = vis[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let dist2 = dx * dx + dy * dy + 16;
-        const force = (repulsion / dist2) * this.energy;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist2 = dx * dx + dy * dy + 24;
         const dist = Math.sqrt(dist2);
+        const minSep = a.radius + b.radius + 26;
+        let force = (repulsion / dist2) * this.energy;
+        if (dist < minSep) {
+          force += (minSep - dist) * 0.18;
+        }
         const fx = (dx / dist) * force;
         const fy = (dy / dist) * force;
         a.vx -= fx;
@@ -280,11 +525,18 @@ export class MemoryGraphView {
       const a = e.sourceNode;
       const b = e.targetNode;
       if (!this.isVisible(a) || !this.isVisible(b)) continue;
-      const ideal = e.type === 'contains' ? 110 : e.type === 'tagged' ? 85 : 95;
+      const ideal =
+        e.type === 'contains'
+          ? 120
+          : e.type === 'in_repo'
+            ? 105
+            : e.type === 'tagged'
+              ? 88
+              : 100;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy) || 1;
-      const pull = (dist - ideal) * 0.032 * this.energy;
+      const pull = (dist - ideal) * 0.036 * this.energy;
       const fx = (dx / dist) * pull;
       const fy = (dy / dist) * pull;
       a.vx += fx;
@@ -293,26 +545,399 @@ export class MemoryGraphView {
       b.vy -= fy;
     }
 
+    // Per-workspace constellation gravity well
     for (const n of vis) {
       if (n === this.draggingNode) continue;
-      n.vx -= n.x * gravity * this.energy;
-      n.vy -= n.y * gravity * this.energy;
-      n.vx *= 0.84;
-      n.vy *= 0.84;
+      const cl = this.clusters.get(n.workspaceId) || { cx: 0, cy: 0 };
+      const g = n.type === 'workspace' ? 0.08 : 0.022;
+      n.vx += (cl.cx - n.x) * g * this.energy;
+      n.vy += (cl.cy - n.y) * g * this.energy;
+      n.vx *= 0.82;
+      n.vy *= 0.82;
       n.x += n.vx;
       n.y += n.vy;
     }
 
-    this.energy *= 0.992;
+    this.energy *= 0.988;
+    if (this.pendingFit && this.energy < 0.45) {
+      this.pendingFit = false;
+      this.fitToScreen();
+    }
+  }
+
+  drawBackdrop(ctx) {
+    // Subtle cartographic dot grid synced to camera
+    const spacing = 36 * this.camera.zoom;
+    if (spacing < 12) return;
+    const alpha = Math.min(0.24, Math.max(0.05, (spacing - 12) / 120));
+    ctx.fillStyle = `rgba(148, 179, 214, ${alpha.toFixed(3)})`;
+
+    const ox = ((this.width / 2 + this.camera.x) % spacing + spacing) % spacing;
+    const oy = ((this.height / 2 + this.camera.y) % spacing + spacing) % spacing;
+
+    for (let x = ox; x < this.width; x += spacing) {
+      for (let y = oy; y < this.height; y += spacing) {
+        ctx.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
+      }
+    }
+  }
+
+  drawClusterHalos(ctx) {
+    const byWs = new Map();
+    for (const n of this.nodes) {
+      if (!this.isVisible(n)) continue;
+      if (!byWs.has(n.workspaceId)) byWs.set(n.workspaceId, []);
+      byWs.get(n.workspaceId).push(n);
+    }
+
+    for (const [wsId, list] of byWs.entries()) {
+      const cl = this.clusters.get(wsId);
+      if (!cl || list.length < 2) continue;
+
+      let cx = 0,
+        cy = 0;
+      const wsNode = list.find((n) => n.type === 'workspace');
+      if (wsNode) {
+        cx = wsNode.x;
+        cy = wsNode.y;
+      } else {
+        for (const n of list) {
+          cx += n.x;
+          cy += n.y;
+        }
+        cx /= list.length;
+        cy /= list.length;
+      }
+
+      let maxR = 110;
+      for (const n of list) {
+        maxR = Math.max(maxR, Math.hypot(n.x - cx, n.y - cy) + n.radius + 42);
+      }
+      maxR = Math.min(maxR, 380);
+
+      // Nebula gradient
+      const grad = ctx.createRadialGradient(cx, cy, 12, cx, cy, maxR);
+      grad.addColorStop(0, `rgba(${cl.tint}, 0.12)`);
+      grad.addColorStop(0.65, `rgba(${cl.tint}, 0.04)`);
+      grad.addColorStop(1, `rgba(${cl.tint}, 0)`);
+      ctx.beginPath();
+      ctx.arc(cx, cy, maxR, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Subtle cartographic contour ring
+      ctx.beginPath();
+      ctx.arc(cx, cy, maxR * 0.88, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${cl.tint}, 0.13)`;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 6]);
+      ctx.stroke();
+
+      // Orbit guide rings in Orbit layout
+      if (this.layout === 'orbit' && cl.orbitRadii) {
+        ctx.setLineDash([2, 6]);
+        ctx.strokeStyle = `rgba(${cl.tint}, 0.14)`;
+        for (const r of cl.orbitRadii) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      ctx.setLineDash([]);
+    }
+  }
+
+  drawEdges(ctx, activeId, timeSec) {
+    for (const e of this.edges) {
+      const a = e.sourceNode;
+      const b = e.targetNode;
+      if (!this.isVisible(a) || !this.isVisible(b)) continue;
+
+      const highlighted = Boolean(activeId && (e.source === activeId || e.target === activeId));
+      const dimmed = Boolean(activeId && !highlighted);
+
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const mx = (a.x + b.x) / 2 - dy * e.curve;
+      const my = (a.y + b.y) / 2 + dx * e.curve;
+
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.14 : 1;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.quadraticCurveTo(mx, my, b.x, b.y);
+      ctx.strokeStyle = highlighted
+        ? e.explicit
+          ? '#fde047'
+          : 'rgba(226, 239, 255, 0.85)'
+        : EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)';
+      ctx.lineWidth = highlighted ? 2 : e.explicit ? 1.5 : 1;
+      if (e.type === 'shared_file' || e.type === 'tagged') {
+        ctx.setLineDash([4, 4]);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Directional arrowhead for explicit causal/superseding links
+      if (DIRECTIONAL_EDGES.has(e.type) || (highlighted && e.explicit)) {
+        const t = Math.max(0.55, 1 - (b.radius + 7) / dist);
+        const ax = (1 - t) * (1 - t) * a.x + 2 * (1 - t) * t * mx + t * t * b.x;
+        const ay = (1 - t) * (1 - t) * a.y + 2 * (1 - t) * t * my + t * t * b.y;
+        const tx = 2 * (1 - t) * (mx - a.x) + 2 * t * (b.x - mx);
+        const ty = 2 * (1 - t) * (my - a.y) + 2 * t * (b.y - my);
+        const ang = Math.atan2(ty, tx);
+        const head = 7;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(ax - head * Math.cos(ang - 0.45), ay - head * Math.sin(ang - 0.45));
+        ctx.lineTo(ax - head * Math.cos(ang + 0.45), ay - head * Math.sin(ang + 0.45));
+        ctx.closePath();
+        ctx.fillStyle = highlighted ? '#fde047' : EDGE_COLORS[e.type] || '#cbd5e1';
+        ctx.fill();
+      }
+
+      // Animated traveling light pulse along highlighted edges
+      if (highlighted) {
+        const phase = (timeSec * 0.65 + hashUnit(e.source + e.target)) % 1;
+        const px = (1 - phase) * (1 - phase) * a.x + 2 * (1 - phase) * phase * mx + phase * phase * b.x;
+        const py = (1 - phase) * (1 - phase) * a.y + 2 * (1 - phase) * phase * my + phase * phase * b.y;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.shadowColor = '#38bdf8';
+        ctx.shadowBlur = 8;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+
+      ctx.restore();
+    }
+  }
+
+  drawNodeShape(ctx, n, color, isSelected, isHovered, isMatch, timeSec) {
+    const r = n.radius;
+
+    // Soft bloom glow for hubs, selected, hovered, or matched nodes
+    if (isSelected || isHovered || isMatch || n.type === 'workspace' || n.type === 'rule') {
+      const pulse = n.type === 'rule' ? 2 + Math.sin(timeSec * 3) * 1.4 : 0;
+      const glowR = r + (isSelected ? 14 : isHovered ? 11 : 8) + pulse;
+      const g = ctx.createRadialGradient(n.x, n.y, r * 0.4, n.x, n.y, glowR);
+      const glowColor = isMatch ? '#fde047' : color;
+      g.addColorStop(0, `${glowColor}66`);
+      g.addColorStop(1, `${glowColor}00`);
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, glowR, 0, Math.PI * 2);
+      ctx.fillStyle = g;
+      ctx.fill();
+    }
+
+    // Selection / match outer ring
+    if (isSelected || isMatch) {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 5.5, 0, Math.PI * 2);
+      ctx.strokeStyle = isSelected ? '#ffffff' : '#fde047';
+      ctx.lineWidth = isSelected ? 2.2 : 1.8;
+      ctx.stroke();
+    }
+
+    if (n.type === 'workspace') {
+      // Double orbital ring + coral orb + center compass dot
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 4, 0, Math.PI * 2);
+      ctx.strokeStyle = `${color}88`;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      const grad = ctx.createRadialGradient(n.x - r * 0.3, n.y - r * 0.3, 2, n.x, n.y, r);
+      grad.addColorStop(0, '#ff7b74');
+      grad.addColorStop(1, color);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = '#07111b';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff5f4';
+      ctx.fill();
+    } else if (n.type === 'brand') {
+      // Actual project brand color wheel ring around dark center
+      const palette = (n.meta?.colors || []).map((c) => c.hex).filter(Boolean);
+      const segs = palette.length ? palette : [color, '#38bdf8', '#f59e0b'];
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#0e1c2b';
+      ctx.fill();
+
+      const step = (Math.PI * 2) / segs.length;
+      segs.forEach((hex, i) => {
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r - 1.5, i * step - Math.PI / 2, (i + 1) * step - Math.PI / 2);
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 4.2;
+        ctx.stroke();
+      });
+
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#eef4fa';
+      ctx.fill();
+    } else if (n.type === 'deck') {
+      // Mini 16:9 slide card
+      const w = r * 2.15;
+      const h = r * 1.38;
+      roundRectPath(ctx, n.x - w / 2, n.y - h / 2, w, h, 4);
+      ctx.fillStyle = '#18132d';
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      // Accent bar + mini lines
+      ctx.fillStyle = color;
+      ctx.fillRect(n.x - w / 2 + 4, n.y - h / 2 + 4, w * 0.42, 2.6);
+      ctx.fillStyle = 'rgba(238, 244, 250, 0.55)';
+      ctx.fillRect(n.x - w / 2 + 4, n.y, w * 0.65, 2);
+      ctx.fillRect(n.x - w / 2 + 4, n.y + 4.5, w * 0.48, 2);
+    } else if (n.type === 'rule') {
+      // Amber diamond shield with "!" mark
+      polygonPath(ctx, n.x, n.y, r + 1.5, 4, -Math.PI / 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#07111b';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = '#07111b';
+      ctx.font = '800 12px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', n.x, n.y + 0.5);
+    } else if (n.type === 'skill') {
+      // Emerald hexagon
+      polygonPath(ctx, n.x, n.y, r + 0.8, 6, 0);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#07111b';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      // Small play triangle
+      ctx.beginPath();
+      ctx.moveTo(n.x - 2.5, n.y - 3.8);
+      ctx.lineTo(n.x + 4.2, n.y);
+      ctx.lineTo(n.x - 2.5, n.y + 3.8);
+      ctx.closePath();
+      ctx.fillStyle = '#052e22';
+      ctx.fill();
+    } else if (n.type === 'repo') {
+      // Cyan rounded badge
+      roundRectPath(ctx, n.x - r, n.y - r * 0.84, r * 2, r * 1.68, 5);
+      ctx.fillStyle = '#0a2533';
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = '700 10px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('</>', n.x, n.y + 0.5);
+    } else {
+      // Luminous learning / tag orb with subtle highlight
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      const grad = ctx.createRadialGradient(n.x - r * 0.35, n.y - r * 0.35, 1, n.x, n.y, r);
+      grad.addColorStop(0, n.type === 'tag' ? '#94a3b8' : '#a5b4fc');
+      grad.addColorStop(1, color);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = '#07111b';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+
+  drawLabels(ctx, activeId, neighborSet) {
+    // Priority-ordered collision-avoiding screen-space pill labels
+    const priority = (n) => {
+      if (n.id === this.selectedId || n.id === this.hoveredId) return 100;
+      if (this.searchTerm && this.matchesSearch(n)) return 95;
+      if (n.type === 'workspace') return 90;
+      if (activeId && neighborSet.has(n.id)) return 80;
+      if (n.type === 'repo' || n.type === 'brand' || n.type === 'deck') return 65;
+      if (n.type === 'rule' || n.type === 'skill') return 55;
+      if (n.type === 'learning') return 35 + Math.min(n.degree || 0, 10);
+      return 15;
+    };
+
+    const candidates = this.nodes
+      .filter((n) => this.isVisible(n))
+      .sort((a, b) => priority(b) - priority(a));
+
+    const placed = [];
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (const n of candidates) {
+      const p = priority(n);
+      const isFocused = n.id === this.selectedId || n.id === this.hoveredId;
+      const isMatch = this.searchTerm && this.matchesSearch(n);
+      const dimmed =
+        (activeId && !neighborSet.has(n.id)) || (this.searchTerm && !isMatch && !isFocused);
+
+      // Hide minor labels when zoomed far out unless focused/matched
+      if (!isFocused && !isMatch && p < 60 && this.camera.zoom < 0.62) continue;
+      if (!isFocused && !isMatch && p < 25 && this.camera.zoom < 0.85) continue;
+      if (dimmed && !isFocused) continue;
+
+      const pos = this.worldToScreen(n.x, n.y);
+      const maxChars = isFocused ? 46 : n.type === 'workspace' ? 30 : 26;
+      const label = n.label.length > maxChars ? `${n.label.slice(0, maxChars - 1)}…` : n.label;
+      const fontSize = n.type === 'workspace' ? 12 : 11;
+      ctx.font = `${n.type === 'workspace' || isFocused ? '650' : '500'} ${fontSize}px system-ui, sans-serif`;
+
+      const textW = ctx.measureText(label).width;
+      const padX = 7;
+      const boxW = textW + padX * 2;
+      const boxH = fontSize + 8;
+      const bx = pos.x - boxW / 2;
+      const by = pos.y + n.radius * this.camera.zoom + 6;
+
+      // Skip if colliding with an already placed higher-priority label (unless focused)
+      if (!isFocused) {
+        const overlaps = placed.some(
+          (r) => bx < r.x + r.w + 4 && bx + boxW + 4 > r.x && by < r.y + r.h + 2 && by + boxH + 2 > r.y,
+        );
+        if (overlaps) continue;
+      }
+      placed.push({ x: bx, y: by, w: boxW, h: boxH });
+
+      roundRectPath(ctx, bx, by, boxW, boxH, 6);
+      ctx.fillStyle = isFocused
+        ? 'rgba(15, 30, 48, 0.96)'
+        : 'rgba(7, 17, 27, 0.82)';
+      ctx.fill();
+      ctx.strokeStyle = isFocused
+        ? NODE_COLORS[n.type] || '#e5534b'
+        : isMatch
+          ? 'rgba(253, 224, 71, 0.7)'
+          : 'rgba(148, 179, 214, 0.22)';
+      ctx.lineWidth = isFocused ? 1.3 : 1;
+      ctx.stroke();
+
+      ctx.fillStyle = isFocused || isMatch || n.type === 'workspace' ? '#f8fbff' : '#d2e2f2';
+      ctx.fillText(label, pos.x, by + boxH / 2 + 0.5);
+    }
   }
 
   draw() {
     const ctx = this.ctx;
+    const timeSec = performance.now() / 1000;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    ctx.save();
-    ctx.translate(this.width / 2 + this.camera.x, this.height / 2 + this.camera.y);
-    ctx.scale(this.camera.zoom, this.camera.zoom);
+    this.drawBackdrop(ctx);
 
     const activeId = this.hoveredId || this.selectedId;
     const neighborSet = new Set();
@@ -324,76 +949,37 @@ export class MemoryGraphView {
       }
     }
 
-    // Draw edges
-    for (const e of this.edges) {
-      const a = e.sourceNode;
-      const b = e.targetNode;
-      if (!this.isVisible(a) || !this.isVisible(b)) continue;
-      const highlighted = activeId && (e.source === activeId || e.target === activeId);
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = highlighted ? '#eef4fa' : EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.25)';
-      ctx.lineWidth = highlighted ? 1.8 : e.explicit ? 1.5 : 1;
-      if (e.type === 'shared_file' || e.type === 'tagged') {
-        ctx.setLineDash([4, 4]);
-      } else {
-        ctx.setLineDash([]);
-      }
-      ctx.stroke();
-    }
-    ctx.setLineDash([]);
+    ctx.save();
+    ctx.translate(this.width / 2 + this.camera.x, this.height / 2 + this.camera.y);
+    ctx.scale(this.camera.zoom, this.camera.zoom);
 
-    // Draw nodes
+    this.drawClusterHalos(ctx);
+    this.drawEdges(ctx, activeId, timeSec);
+
     for (const n of this.nodes) {
       if (!this.isVisible(n)) continue;
       const color = NODE_COLORS[n.type] || '#6366f1';
       const isSelected = n.id === this.selectedId;
-      const isMatch = this.searchTerm && this.matchesSearch(n);
+      const isHovered = n.id === this.hoveredId;
+      const isMatch = Boolean(this.searchTerm && this.matchesSearch(n));
       const dimmed =
         (activeId && !neighborSet.has(n.id)) || (this.searchTerm && !isMatch && !isSelected);
 
-      ctx.globalAlpha = dimmed ? 0.22 : 1;
-
-      if (isSelected || isMatch || n.type === 'rule') {
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, n.radius + (isSelected ? 5 : 3.5), 0, Math.PI * 2);
-        ctx.strokeStyle = isSelected ? '#ffffff' : isMatch ? '#fde047' : color;
-        ctx.lineWidth = isSelected ? 2.4 : 1.5;
-        ctx.stroke();
-      }
-
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
-      ctx.fillStyle = color;
-      ctx.fill();
-      ctx.strokeStyle = '#07111b';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      // Label
-      const showLabel =
-        this.camera.zoom > 0.65 ||
-        n.type === 'workspace' ||
-        n.type === 'repo' ||
-        isSelected ||
-        isMatch ||
-        n.id === this.hoveredId;
-      if (showLabel) {
-        const text = n.label.length > 34 ? `${n.label.slice(0, 32)}…` : n.label;
-        ctx.font = `${n.type === 'workspace' ? '700 12.5px' : '500 11px'} system-ui, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillStyle = isSelected || isMatch ? '#ffffff' : '#dce8f5';
-        ctx.fillText(text, n.x, n.y + n.radius + 14);
-      }
-      ctx.globalAlpha = 1;
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.20 : 1;
+      this.drawNodeShape(ctx, n, color, isSelected, isHovered, isMatch, timeSec);
+      ctx.restore();
     }
 
     ctx.restore();
+
+    // Draw crisp screen-space pill labels on top
+    this.drawLabels(ctx, activeId, neighborSet);
   }
 
   startLoop() {
     const tick = () => {
+      this.tickCount++;
       this.stepPhysics();
       this.draw();
       this.rafId = requestAnimationFrame(tick);

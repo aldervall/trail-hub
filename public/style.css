@@ -163,7 +163,33 @@ textarea { resize: vertical; }
   position: absolute; bottom: 12px; left: 14px; display: flex; gap: 12px;
   background: rgba(14, 28, 43, 0.86); border: 1px solid var(--border);
   padding: 6px 10px; border-radius: 8px; font-size: 11.5px; color: var(--muted);
-  pointer-events: none;
+  pointer-events: none; backdrop-filter: blur(8px);
+}
+.segmented {
+  display: inline-flex; background: #0a1623; border: 1px solid var(--border);
+  border-radius: 8px; padding: 2px; gap: 2px;
+}
+.seg-btn {
+  background: transparent; border: none; color: var(--muted); font-size: 11.5px;
+  font-weight: 600; padding: 4px 9px; border-radius: 6px; cursor: pointer;
+}
+.seg-btn.active { background: var(--surface-2); color: var(--text); }
+.graph-zoom-controls {
+  position: absolute; bottom: 12px; right: 14px; display: flex; gap: 4px;
+  background: rgba(14, 28, 43, 0.88); border: 1px solid var(--border);
+  padding: 4px; border-radius: 9px; backdrop-filter: blur(8px);
+}
+.graph-tooltip {
+  position: absolute; z-index: 15; pointer-events: none;
+  max-width: 290px; background: rgba(11, 23, 36, 0.95);
+  border: 1px solid rgba(148, 179, 214, 0.34); border-radius: 10px;
+  padding: 10px 12px; box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px); display: flex; flex-direction: column; gap: 5px;
+}
+.graph-tooltip .tt-title { font-weight: 650; font-size: 12.5px; color: #f8fbff; }
+.graph-tooltip .tt-excerpt {
+  font-size: 11.5px; color: var(--muted); line-height: 1.4;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
 }
 
 .inspector {
