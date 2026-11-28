@@ -1,0 +1,148 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../src/server.js';
+
+describe('Brand auto-fetch & always-prepared presentation', () => {
+  let app;
+  let baseUrl;
+  let tempDir;
+  let cookie;
+  let wsSlug;
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'trail-brand-test-'));
+
+    const mockFetch = async (rawUrl) => {
+      const u = String(rawUrl);
+      if (u === 'https://example-brand.se/' || u === 'https://example-brand.se') {
+        return new Response(
+          `<!doctype html>
+          <html>
+            <head>
+              <title>Example Brand</title>
+              <meta name="description" content="Fast multiplayer games on your TV." />
+              <meta name="theme-color" content="#E5534B" />
+              <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&family=Inter:wght@400&display=swap" rel="stylesheet" />
+              <link rel="stylesheet" href="/assets/app.css" />
+              <link rel="icon" type="image/svg+xml" href="/img/logo.svg" />
+            </head>
+            <body>
+              <img class="site-logo" src="/img/logo.svg" alt="Brand Logo" />
+            </body>
+          </html>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+      if (u === 'https://example-brand.se/assets/app.css') {
+        return new Response(
+          `:root { --bg: #08121E; --surface: #132336; --accent: #E5534B; --text: #F4F7FA; }`,
+          { status: 200, headers: { 'Content-Type': 'text/css' } },
+        );
+      }
+      if (u === 'https://example-brand.se/img/logo.svg') {
+        return new Response(
+          `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="#E5534B"/></svg>`,
+          { status: 200, headers: { 'Content-Type': 'image/svg+xml' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    app = createApp({
+      dataDir: tempDir,
+      uploadsDir: join(tempDir, 'uploads'),
+      dbPath: join(tempDir, 'trail.db'),
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'https://trail.aldervall.se',
+      cookieSecure: false,
+      fetchImpl: mockFetch,
+    });
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+
+    const setup = await fetch(`${baseUrl}/api/v1/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'nial',
+        password: 'password123',
+        workspace_name: 'Small Hours',
+      }),
+    });
+    cookie = setup.headers.get('set-cookie').split(';')[0];
+    const data = await setup.json();
+    wsSlug = data.workspace.slug;
+  });
+
+  after(async () => {
+    await app.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('always ensures a prepared presentation exists for every workspace', async () => {
+    const res = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/brand`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.ok(data.prepared_deck);
+    assert.equal(data.prepared_deck.slug, 'prepared-overview');
+    assert.ok(data.prepared_deck.slides.length >= 3);
+  });
+
+  it('fetches logo, palette, fonts, and tagline from a website and refreshes the prepared deck', async () => {
+    // Add an always_follow rule first so it appears in the refreshed prepared deck
+    await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/learnings`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'No passing controllers',
+        body: 'Everyone uses their own phone.',
+        kind: 'rule',
+        always_follow: true,
+      }),
+    });
+
+    const res = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/brand/fetch`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example-brand.se' }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+
+    assert.ok(data.brand.logo_url.startsWith('/uploads/brand-'));
+    assert.ok(data.brand.logo_url.endsWith('.svg'));
+    assert.equal(data.brand.tagline, 'Fast multiplayer games on your TV.');
+    assert.ok(data.brand.colors.some((c) => c.hex === '#E5534B' && c.role === 'accent'));
+    assert.ok(data.brand.colors.some((c) => c.hex === '#08121E' && c.role === 'background'));
+    assert.ok(data.brand.fonts.some((f) => f.name === 'Space Grotesk'));
+    assert.ok(data.logo_candidates.length >= 1);
+
+    // Verify downloaded logo is served locally
+    const logoRes = await fetch(`${baseUrl}${data.brand.logo_url}`);
+    assert.equal(logoRes.status, 200);
+    assert.equal(logoRes.headers.get('content-type'), 'image/svg+xml');
+
+    // Prepared deck should now include the fetched tagline and the always_follow rule
+    assert.ok(
+      data.prepared_deck.slides.some((s) => s.subtitle?.includes('Fast multiplayer games')),
+    );
+    assert.ok(
+      data.prepared_deck.slides.some((s) => (s.bullets || []).includes('No passing controllers')),
+    );
+  });
+
+  it('blocks loopback and metadata SSRF targets', async () => {
+    const res = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/brand/fetch`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'http://169.254.169.254/latest/meta-data/' }),
+    });
+    assert.equal(res.status, 400);
+  });
+});

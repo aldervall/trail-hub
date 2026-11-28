@@ -13,7 +13,7 @@ import {
   rankLearnings,
   updateLearning,
 } from './memory.js';
-import { createDeck, getBrand, getDeck, listDecks, updateDeck } from './slides.js';
+import { createDeck, ensurePreparedDeck, getBrand, getDeck, listDecks, updateDeck } from './slides.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 const PROTOCOL_VERSION = '2025-06-18';
@@ -437,6 +437,7 @@ export function createMcpHandler(db, config) {
 
     if (name === 'make_collateral') {
       const brand = getBrand(db, ws.id);
+      ensurePreparedDeck(db, ws, user);
       const decks = listDecks(db, ws.id);
       const brandRules = listLearnings(db, ws.id, { status: 'active' }).filter(
         (l) => l.always_follow || l.tags.some((t) => t.toLowerCase().includes('brand')),

@@ -10,6 +10,9 @@ const state = {
   graphData: { nodes: [], edges: [] },
   learnings: [],
   brand: null,
+  preparedDeck: null,
+  brandPrepIndex: 0,
+  logoCandidates: [],
   decks: [],
   activeDeck: null,
   activeSlideIndex: 0,
@@ -638,9 +641,75 @@ function openMemoryModal(existing = null) {
 
 async function loadBrand() {
   if (!state.activeWorkspace) return;
-  const { brand } = await api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`);
+  const { brand, prepared_deck } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`,
+  );
   state.brand = brand;
+  state.preparedDeck = prepared_deck || null;
+  state.brandPrepIndex = 0;
+  state.logoCandidates = [];
+  $('logoCandidatesWrap').hidden = true;
+  $('brandFetchStatus').hidden = true;
   renderBrandForm();
+}
+
+function renderBrandPreparedPreview() {
+  const deck = state.preparedDeck;
+  const preview = $('brandPreparedPreview');
+  if (!deck || !deck.slides?.length) {
+    preview.innerHTML = '<div class="muted" style="margin:auto">No prepared presentation yet.</div>';
+    $('brandPrepCounter').textContent = '0 / 0';
+    $('brandPrepTitle').textContent = '';
+    return;
+  }
+  state.brandPrepIndex = Math.max(0, Math.min(deck.slides.length - 1, state.brandPrepIndex));
+  const slide = deck.slides[state.brandPrepIndex];
+  renderSlideCanvas(preview, slide, state.brand, {
+    workspaceName: state.activeWorkspace?.name || '',
+    index: state.brandPrepIndex,
+    total: deck.slides.length,
+  });
+  $('brandPrepCounter').textContent = `${state.brandPrepIndex + 1} / ${deck.slides.length}`;
+  $('brandPrepTitle').textContent = `${deck.title} · ${slide.title}`;
+  $('brandExportPreparedLink').href = `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(deck.slug)}/export.html`;
+}
+
+function renderLogoCandidates() {
+  const wrap = $('logoCandidatesWrap');
+  const list = $('logoCandidatesList');
+  if (!state.logoCandidates.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  list.innerHTML = state.logoCandidates
+    .map(
+      (c, i) => `<button type="button" class="logo-cand-btn" data-cand="${i}" title="${esc(c.url)}">
+        <img src="${esc(c.url)}" alt="" onerror="this.style.display='none'" />
+        <span>${esc(c.source)}</span>
+      </button>`,
+    )
+    .join('');
+  list.querySelectorAll('[data-cand]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const cand = state.logoCandidates[Number(b.dataset.cand)];
+      if (!cand || !state.activeWorkspace) return;
+      b.disabled = true;
+      try {
+        const { brand } = await api(
+          `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand/logo-url`,
+          { method: 'POST', body: { url: cand.url } },
+        );
+        state.brand = brand;
+        renderBrandForm();
+        toast('Logo downloaded & saved');
+      } catch (err) {
+        toast(`Could not use logo: ${err.message}`);
+      } finally {
+        b.disabled = false;
+      }
+    });
+  });
 }
 
 function renderBrandForm() {
@@ -745,6 +814,9 @@ function renderBrandForm() {
       renderBrandForm();
     });
   });
+
+  renderLogoCandidates();
+  renderBrandPreparedPreview();
 }
 
 $('addColorBtn').addEventListener('click', () => {
@@ -794,13 +866,97 @@ $('saveBrandBtn').addEventListener('click', async () => {
       .map((s) => s.trim())
       .filter(Boolean),
   };
-  const { brand } = await api(
+  const { brand, prepared_deck } = await api(
     `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`,
     { method: 'PUT', body: payload },
   );
   state.brand = brand;
+  if (prepared_deck) state.preparedDeck = prepared_deck;
   renderBrandForm();
   toast('Brand kit saved');
+});
+
+$('fetchBrandBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace) return;
+  const url = $('brandWebsite').value.trim();
+  if (!url) {
+    toast('Enter a website URL first');
+    return;
+  }
+  const btn = $('fetchBrandBtn');
+  const statusEl = $('brandFetchStatus');
+  btn.disabled = true;
+  btn.textContent = 'Fetching…';
+  statusEl.hidden = false;
+  statusEl.textContent = `Scanning ${url} for logos, palette, fonts, and metadata…`;
+  try {
+    const res = await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand/fetch`,
+      { method: 'POST', body: { url } },
+    );
+    state.brand = res.brand;
+    state.preparedDeck = res.prepared_deck;
+    state.logoCandidates = res.logo_candidates || [];
+    state.brandPrepIndex = 0;
+    renderBrandForm();
+    statusEl.textContent = `Fetched ${res.extracted.logoFetched ? 'logo, ' : ''}${res.extracted.colorsFound} colors, ${res.extracted.fontsFound} fonts & updated Prepared Presentation.`;
+    toast('Brand assets fetched & presentation prepared');
+  } catch (err) {
+    statusEl.textContent = `Fetch error: ${err.message}`;
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Fetch Brand & Logo';
+  }
+});
+
+$('brandPrepPrev').addEventListener('click', () => {
+  if (state.brandPrepIndex > 0) {
+    state.brandPrepIndex--;
+    renderBrandPreparedPreview();
+  }
+});
+$('brandPrepNext').addEventListener('click', () => {
+  if (state.preparedDeck && state.brandPrepIndex < state.preparedDeck.slides.length - 1) {
+    state.brandPrepIndex++;
+    renderBrandPreparedPreview();
+  }
+});
+$('brandSyncPreparedBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace) return;
+  const { deck } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/prepared`,
+    { method: 'POST' },
+  );
+  state.preparedDeck = deck;
+  state.brandPrepIndex = 0;
+  renderBrandPreparedPreview();
+  toast('Prepared presentation refreshed from Brand Kit & memories');
+});
+$('brandPresentBtn').addEventListener('click', () => {
+  if (!state.preparedDeck) return;
+  state.activeDeck = structuredClone(state.preparedDeck);
+  state.activeSlideIndex = state.brandPrepIndex;
+  openPresent();
+});
+$('brandOpenStudioBtn').addEventListener('click', () => {
+  if (state.preparedDeck) {
+    state.activeDeck = structuredClone(state.preparedDeck);
+    state.activeSlideIndex = state.brandPrepIndex;
+  }
+  switchTab('slides');
+});
+$('syncPreparedDeckBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace) return;
+  const { deck } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/prepared`,
+    { method: 'POST' },
+  );
+  state.preparedDeck = deck;
+  state.activeDeck = structuredClone(deck);
+  state.activeSlideIndex = 0;
+  await loadSlidesTab();
+  toast('Prepared presentation synced');
 });
 
 // ---------------- TAB 4: MARKETING SLIDE STUDIO ----------------

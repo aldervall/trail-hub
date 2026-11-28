@@ -28,6 +28,7 @@ import {
 import {
   createDeck,
   deleteDeck,
+  ensurePreparedDeck,
   getBrand,
   getDeck,
   listDecks,
@@ -35,6 +36,7 @@ import {
   updateDeck,
   upsertBrand,
 } from './slides.js';
+import { downloadLogoToUploads, fetchBrandFromWebsite } from './brand-fetch.js';
 import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
 
 export function buildProjectSnippets(publicUrl, workspace) {
@@ -76,7 +78,7 @@ This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
   return { mcpUrl, mcpJson, agentsSnippet, trailConfig };
 }
 
-export async function handleApiRequest(db, config, req, res, url, oidcHandler = null) {
+export async function handleApiRequest(db, config, req, res, url, oidcHandler = null, fetchImpl = fetch) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
 
@@ -416,7 +418,9 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         summary: `Created workspace: ${name}`,
       });
       const ws = findAccessibleWorkspace(db, user, id);
-      return sendJson(res, 201, { workspace: serializeWorkspace(ws) });
+      const serialized = serializeWorkspace(ws);
+      ensurePreparedDeck(db, serialized, user);
+      return sendJson(res, 201, { workspace: serialized });
     }
 
     // Global memory graph across all accessible workspaces
@@ -532,13 +536,15 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
 
       // Brand Kit
       if (sub === '/brand' && method === 'GET') {
-        return sendJson(res, 200, { brand: getBrand(db, ws.id) });
+        const prepared = ensurePreparedDeck(db, ws, user);
+        return sendJson(res, 200, { brand: getBrand(db, ws.id), prepared_deck: prepared });
       }
 
       if (sub === '/brand' && (method === 'PUT' || method === 'PATCH')) {
         const body = await readJsonBody(req, config.maxBodyBytes);
         const brand = upsertBrand(db, ws.id, user, body);
-        return sendJson(res, 200, { brand });
+        const prepared = ensurePreparedDeck(db, ws, user);
+        return sendJson(res, 200, { brand, prepared_deck: prepared });
       }
 
       if (sub === '/brand/logo' && method === 'POST') {
@@ -548,9 +554,49 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         return sendJson(res, 200, { logo_url: logoUrl, brand });
       }
 
+      if (sub === '/brand/logo-url' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const logoUrl = await downloadLogoToUploads(body.url, config.uploadsDir, fetchImpl);
+        const brand = upsertBrand(db, ws.id, user, { logo_url: logoUrl });
+        return sendJson(res, 200, { logo_url: logoUrl, brand });
+      }
+
+      if (sub === '/brand/fetch' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const current = getBrand(db, ws.id);
+        const targetUrl = String(body.url || current.website || '').trim();
+        if (!targetUrl) return sendJson(res, 400, { error: 'Enter a website URL to fetch brand assets from' });
+        const extracted = await fetchBrandFromWebsite(targetUrl, config.uploadsDir, fetchImpl);
+        const brand = upsertBrand(db, ws.id, user, {
+          website: extracted.website,
+          tagline: extracted.tagline || current.tagline,
+          logo_url: extracted.logo_url || current.logo_url,
+          colors: extracted.colors.length ? extracted.colors : current.colors,
+          fonts: extracted.fonts.length ? extracted.fonts : current.fonts,
+        });
+        const prepared = ensurePreparedDeck(db, ws, user, { forceRegenerate: true });
+        return sendJson(res, 200, {
+          brand,
+          prepared_deck: prepared,
+          logo_candidates: extracted.logo_candidates,
+          extracted: {
+            siteName: extracted.siteName,
+            colorsFound: extracted.colors.length,
+            fontsFound: extracted.fonts.length,
+            logoFetched: Boolean(extracted.logo_url),
+          },
+        });
+      }
+
       // Slide Decks
       if (sub === '/decks' && method === 'GET') {
+        ensurePreparedDeck(db, ws, user);
         return sendJson(res, 200, { decks: listDecks(db, ws.id) });
+      }
+
+      if (sub === '/decks/prepared' && method === 'POST') {
+        const deck = ensurePreparedDeck(db, ws, user, { forceRegenerate: true });
+        return sendJson(res, 200, { deck });
       }
 
       if (sub === '/decks' && method === 'POST') {

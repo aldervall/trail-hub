@@ -278,7 +278,8 @@ describe('Trail Hub end-to-end', () => {
     });
     const colPayload = JSON.parse(col.json.result.content[0].text);
     assert.equal(colPayload.brand.website, 'https://smallhours.se');
-    assert.equal(colPayload.sample_decks.length, 1);
+    assert.ok(colPayload.sample_decks.length >= 2);
+    assert.ok(colPayload.sample_decks.some((d) => d.slug === 'prepared-overview'));
 
     // Switch workspace and save a brand-new slide deck directly from MCP
     const sw = await reqJson('/mcp', {

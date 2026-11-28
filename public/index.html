@@ -166,25 +166,61 @@
         </div>
 
         <div class="brand-grid">
+          <div class="card stack span-2 prepared-card">
+            <div class="row between" style="flex-wrap:wrap;gap:10px">
+              <div>
+                <h3>Prepared Presentation</h3>
+                <p class="muted sm">Always ready for this project — styled live from your Brand Kit and populated from your workspace memories.</p>
+              </div>
+              <div class="row gap-xs">
+                <button id="brandSyncPreparedBtn" class="btn ghost sm">Sync from Brand & Memories</button>
+                <button id="brandPresentBtn" class="btn ghost sm">Present</button>
+                <button id="brandOpenStudioBtn" class="btn ghost sm">Edit in Slide Studio</button>
+                <a id="brandExportPreparedLink" class="btn primary sm" target="_blank" rel="noopener">Export HTML / PDF</a>
+              </div>
+            </div>
+            <div class="prepared-stage-row">
+              <div class="prepared-canvas-wrap">
+                <div id="brandPreparedPreview" class="slide-canvas prepared-canvas"></div>
+              </div>
+              <div class="row between">
+                <div class="row gap-xs">
+                  <button id="brandPrepPrev" class="btn ghost xs">← Prev</button>
+                  <span id="brandPrepCounter" class="muted xs">1 / 1</span>
+                  <button id="brandPrepNext" class="btn ghost xs">Next →</button>
+                </div>
+                <span id="brandPrepTitle" class="muted xs"></span>
+              </div>
+            </div>
+          </div>
+
           <div class="card stack">
             <h3>Identity & Logo</h3>
             <label>
               <span>Website</span>
-              <input id="brandWebsite" type="url" class="input" placeholder="https://example.com" />
+              <div class="row gap-xs">
+                <input id="brandWebsite" type="url" class="input flex-1" placeholder="https://smallhours.se" />
+                <button id="fetchBrandBtn" class="btn primary sm" type="button">Fetch Brand & Logo</button>
+              </div>
             </label>
+            <div id="brandFetchStatus" class="muted xs" hidden></div>
             <label>
               <span>Tagline</span>
               <input id="brandTagline" type="text" class="input" placeholder="One clear sentence describing the product." />
             </label>
             <div class="logo-row">
               <div class="logo-preview" id="brandLogoPreview">No logo</div>
-              <div class="stack sm">
+              <div class="stack sm flex-1">
                 <input id="brandLogoUrl" type="text" class="input sm" placeholder="/uploads/... or https://..." />
-                <label class="btn ghost sm file-btn">
+                <label class="btn ghost sm file-btn" style="width:fit-content">
                   Upload Logo (PNG/SVG/WEBP)
                   <input id="brandLogoFile" type="file" accept="image/*" hidden />
                 </label>
               </div>
+            </div>
+            <div id="logoCandidatesWrap" class="stack xs" hidden>
+              <span class="muted xs bold">Discovered Logos & Icons (click to use)</span>
+              <div id="logoCandidatesList" class="logo-candidates"></div>
             </div>
           </div>
 
@@ -248,6 +284,7 @@
                 <input id="deckAudienceInput" class="input sm" placeholder="Audience (e.g. Investors, Launch)" />
               </div>
               <div class="row gap-sm">
+                <button id="syncPreparedDeckBtn" class="btn ghost sm" title="Refresh prepared deck from Brand Kit and memories">Sync Prepared</button>
                 <button id="presentDeckBtn" class="btn ghost sm">Present</button>
                 <a id="exportDeckLink" class="btn ghost sm" target="_blank" rel="noopener">Export HTML / PDF</a>
                 <button id="saveDeckBtn" class="btn primary sm">Save Deck</button>

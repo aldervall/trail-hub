@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { defaultBrand, nowIso, serializeBrand, serializeDeck, slugify } from './db.js';
 import { logActivity } from './auth.js';
+import { listLearnings } from './memory.js';
 
 export function getBrand(db, workspaceId) {
   const row = db.prepare('SELECT * FROM brands WHERE workspace_id = ?').get(workspaceId);
@@ -325,6 +326,146 @@ export function deleteDeck(db, workspaceId, idOrSlug, user) {
     summary: `Deleted slide deck: ${current.title}`,
   });
   return true;
+}
+
+export const PREPARED_DECK_SLUG = 'prepared-overview';
+
+export function buildPreparedSlides(workspace, brand, learnings = []) {
+  const rules = learnings.filter((l) => l.always_follow);
+  const highlights = learnings.filter((l) => l.kind !== 'skill' && !l.always_follow).slice(0, 4);
+  const skills = learnings.filter((l) => l.kind === 'skill');
+
+  const slides = [
+    {
+      id: randomUUID(),
+      layout: 'cover',
+      eyebrow: 'PREPARED PRESENTATION',
+      title: workspace.name,
+      subtitle:
+        brand.tagline ||
+        workspace.description ||
+        'Brand-aligned project overview ready to present and iterate.',
+      bullets: [],
+      metrics: [],
+      quote: '',
+      quoteAuthor: '',
+      cta: '',
+      speakerNotes: `Auto-prepared deck for ${workspace.name}. Update the Brand Kit or memories and click Sync Prepared Deck to refresh.`,
+    },
+    {
+      id: randomUUID(),
+      layout: 'metrics',
+      eyebrow: 'AT A GLANCE',
+      title: `${workspace.name} snapshot`,
+      subtitle: brand.website || 'Live metrics from your workspace memory and brand kit.',
+      bullets: [],
+      metrics: [
+        { value: String(learnings.length), label: 'Saved team memories' },
+        { value: String(rules.length), label: 'Always-follow guardrails' },
+        { value: String((brand.colors || []).length), label: 'Brand palette colors' },
+      ],
+      quote: '',
+      quoteAuthor: '',
+      cta: '',
+      speakerNotes: 'Replace or expand these metrics with product KPIs as your project grows.',
+    },
+  ];
+
+  if (rules.length || (brand.off_brand || []).length) {
+    slides.push({
+      id: randomUUID(),
+      layout: 'two-col',
+      eyebrow: 'BRAND & PRODUCT PRINCIPLES',
+      title: 'How we build and communicate',
+      subtitle: 'Core guardrails and voice guidelines enforced across every session.',
+      bullets: rules.length
+        ? rules.slice(0, 4).map((r) => r.title)
+        : (brand.voice || []).map((v) => `${v.trait}${v.not_opposite ? ` (not ${v.not_opposite})` : ''}`),
+      rightTitle: 'Off-Brand / Avoid',
+      rightBullets:
+        (brand.off_brand || []).length
+          ? brand.off_brand.slice(0, 4)
+          : ['Inconsistent styling', 'Unverified claims'],
+      metrics: [],
+      quote: '',
+      quoteAuthor: '',
+      cta: '',
+      speakerNotes: 'Backed directly by your workspace always_follow rules and off-brand list.',
+    });
+  }
+
+  if (highlights.length) {
+    slides.push({
+      id: randomUUID(),
+      layout: 'bullets',
+      eyebrow: 'KEY DECISIONS & HIGHLIGHTS',
+      title: 'What makes this project work',
+      subtitle: workspace.repos?.length ? `Repositories: ${workspace.repos.join(', ')}` : '',
+      bullets: highlights.map((h) => h.title),
+      metrics: [],
+      quote: '',
+      quoteAuthor: '',
+      cta: '',
+      speakerNotes: 'Pulled from top-ranked workspace learnings.',
+    });
+  }
+
+  if (brand.voice?.length && brand.voice[0].quote) {
+    slides.push({
+      id: randomUUID(),
+      layout: 'quote',
+      eyebrow: 'BRAND VOICE',
+      title: brand.voice[0].trait,
+      subtitle: '',
+      bullets: [],
+      metrics: [],
+      quote: brand.voice[0].quote,
+      quoteAuthor: `${workspace.name}${brand.website ? ` · ${brand.website}` : ''}`,
+      cta: '',
+      speakerNotes: 'Anchor slide showcasing the brand voice.',
+    });
+  }
+
+  slides.push({
+    id: randomUUID(),
+    layout: 'cta',
+    eyebrow: skills.length ? `TEAM SKILLS READY (${skills.length})` : 'NEXT STEPS',
+    title: `Explore ${workspace.name}`,
+    subtitle: brand.tagline || 'Ready to present, iterate, or export to PDF.',
+    bullets: [],
+    metrics: [],
+    quote: '',
+    quoteAuthor: '',
+    cta: brand.website || 'Open Live Workspace →',
+    speakerNotes: 'Close with your primary website or demo link.',
+  });
+
+  return slides;
+}
+
+/**
+ * Guarantees every workspace always has a prepared brand-styled presentation.
+ * When `forceRegenerate` is true, refreshes its slides from the latest Brand Kit & memories.
+ */
+export function ensurePreparedDeck(db, workspace, user = null, { forceRegenerate = false } = {}) {
+  const existing = getDeck(db, workspace.id, PREPARED_DECK_SLUG);
+  if (existing && !forceRegenerate) return existing;
+
+  const brand = getBrand(db, workspace.id);
+  const learnings = listLearnings(db, workspace.id, { status: 'active' });
+  const slides = buildPreparedSlides(workspace, brand, learnings);
+  const payload = {
+    slug: PREPARED_DECK_SLUG,
+    title: `${workspace.name} — Brand Presentation`,
+    subtitle: brand.tagline || workspace.description || '',
+    audience: 'Stakeholders & Marketing',
+    slides,
+  };
+
+  if (existing) {
+    return updateDeck(db, workspace.id, existing.id, user, payload);
+  }
+  return createDeck(db, workspace.id, user, payload);
 }
 
 function esc(str) {

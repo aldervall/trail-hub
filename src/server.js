@@ -60,7 +60,7 @@ export function createApp(overrides = {}) {
 
     // REST API
     if (path.startsWith('/api/v1/')) {
-      return handleApiRequest(db, config, req, res, url, oidcHandler);
+      return handleApiRequest(db, config, req, res, url, oidcHandler, overrides.fetchImpl || fetch);
     }
 
     // Uploaded brand assets
