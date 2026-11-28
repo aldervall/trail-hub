@@ -34,7 +34,7 @@ Open `https://trail.aldervall.se` in your browser to complete the one-step Admin
 **Caddy**
 ```caddyfile
 trail.aldervall.se {
-    reverse_proxy 127.0.0.1:3400
+    reverse_proxy 10.10.0.21:3400
 }
 ```
 
@@ -45,7 +45,7 @@ server {
     server_name trail.aldervall.se;
 
     location / {
-        proxy_pass http://127.0.0.1:3400;
+        proxy_pass http://10.10.0.21:3400;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
