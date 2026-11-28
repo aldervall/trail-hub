@@ -8,7 +8,7 @@ const state = {
   graphView: null,
   liveSource: null,
   events: [],
-  autoFollow: true,
+  autoFollow: false,
   pairTimer: null,
   pairCode: '',
   pairSecret: '',
@@ -234,7 +234,7 @@ function renderSpotlight(ev) {
     ${
       hits.length
         ? `<div class="tv-hit-row">${hits
-            .slice(0, 7)
+            .slice(0, 4)
             .map((h) => `<span class="tv-hit-chip ${esc(h.type || 'learning')}">${esc(h.title)}</span>`)
             .join('')}</div>`
         : ''
@@ -254,7 +254,7 @@ function renderFeed() {
   }
 
   container.innerHTML = list
-    .slice(0, 8)
+    .slice(0, 4)
     .map(
       (ev) => `<button type="button" class="tv-event-btn" data-id="${esc(ev.id)}">
         <div class="tv-event-top">
@@ -422,8 +422,6 @@ $('tvPulseBtn').addEventListener('click', async () => {
       body: {
         workspace: ws,
         tool: 'test_pulse',
-        query: 'Live TV signal check',
-        summary: 'TV Live Map pulse verified',
       },
     });
   } catch {

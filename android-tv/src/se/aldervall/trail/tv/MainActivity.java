@@ -76,6 +76,8 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
+        s.setTextZoom(100);
+        s.setBuiltInZoomControls(false);
         s.setMediaPlaybackRequiresUserGesture(false);
 
         CookieManager cookies = CookieManager.getInstance();

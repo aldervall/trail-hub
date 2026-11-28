@@ -368,14 +368,18 @@ export class MemoryGraphView {
     }
     const bw = Math.max(220, maxX - minX);
     const bh = Math.max(200, maxY - minY);
-    const pad = 72;
+    const padX = this.tvDisplay ? 130 : 72;
+    const padTop = this.tvDisplay ? 110 : 72;
+    const padBottom = this.tvDisplay ? 185 : 72;
+    const maxZoom = this.tvDisplay ? 0.96 : 1.35;
     const zoom = Math.max(
-      0.52,
-      Math.min(1.35, Math.min((this.width - pad * 2) / bw, (this.height - pad * 2) / bh)),
+      0.45,
+      Math.min(maxZoom, Math.min((this.width - padX * 2) / bw, (this.height - padTop - padBottom) / bh)),
     );
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
-    this.targetCamera = { x: -cx * zoom, y: -cy * zoom, zoom };
+    const yOffset = this.tvDisplay ? (padTop - padBottom) / 2 : 0;
+    this.targetCamera = { x: -cx * zoom, y: -cy * zoom + yOffset, zoom };
   }
 
   triggerLiveEvent(event) {
@@ -494,14 +498,18 @@ export class MemoryGraphView {
     }
     const bw = Math.max(160, maxX - minX);
     const bh = Math.max(160, maxY - minY);
-    const pad = 48;
+    const padX = this.tvDisplay ? 110 : 48;
+    const padTop = this.tvDisplay ? 96 : 48;
+    const padBottom = this.tvDisplay ? 175 : 48;
+    const maxZoom = this.tvDisplay ? 0.92 : 1.45;
     const zoom = Math.max(
       0.32,
-      Math.min(1.45, Math.min((this.width - pad * 2) / bw, (this.height - pad * 2) / bh)),
+      Math.min(maxZoom, Math.min((this.width - padX * 2) / bw, (this.height - padTop - padBottom) / bh)),
     );
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
-    this.targetCamera = { x: -cx * zoom, y: -cy * zoom, zoom };
+    const yOffset = this.tvDisplay ? (padTop - padBottom) / 2 : 0;
+    this.targetCamera = { x: -cx * zoom, y: -cy * zoom + yOffset, zoom };
   }
 
   resetView() {

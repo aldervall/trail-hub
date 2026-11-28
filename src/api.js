@@ -580,35 +580,60 @@ export async function handleApiRequest(
 
       if (!nodeIds.length) {
         const all = listLearnings(db, ws.id, { status: 'active', viewerUserId: user.id });
-        const matches = rankLearnings(all, query || files.join(' '), { repo, files, limit: 10 });
-        const alwaysFollow = all.filter((l) => l.always_follow);
-        const repos = new Set(repo ? [repo] : []);
-        for (const m of [...alwaysFollow, ...matches]) {
-          if (m.repo) repos.add(m.repo);
-        }
-        nodeIds = [
-          `ws:${ws.id}`,
-          ...[...repos].map((r) => `repo:${ws.id}:${r}`),
-          ...alwaysFollow.map((r) => `mem:${r.id}`),
-          ...matches.map((m) => `mem:${m.id}`),
-        ];
-        if (!hits.length) {
-          const seen = new Set();
-          for (const item of [...alwaysFollow.slice(0, 4), ...matches.slice(0, 8)]) {
-            const id = `mem:${item.id}`;
-            if (seen.has(id)) continue;
-            seen.add(id);
-            hits.push({
-              id,
+        if (tool === 'test_pulse') {
+          const sample = all.slice(0, 2);
+          const repos = new Set(repo ? [repo] : []);
+          for (const m of sample) {
+            if (m.repo) repos.add(m.repo);
+          }
+          nodeIds = [
+            `ws:${ws.id}`,
+            ...[...repos].map((r) => `repo:${ws.id}:${r}`),
+            ...sample.map((m) => `mem:${m.id}`),
+          ];
+          if (!hits.length) {
+            hits = sample.map((item) => ({
+              id: `mem:${item.id}`,
               title: item.title,
               type: item.kind === 'skill' ? 'skill' : item.always_follow ? 'rule' : 'learning',
-            });
+            }));
           }
-        }
-        if (!summary) {
-          summary = query
-            ? `${tool.replace(/_/g, ' ')} "${query}" -> ${matches.length} memory hits`
-            : `${tool.replace(/_/g, ' ')} (${matches.length} memory hits)`;
+          if (!summary) {
+            summary = sample.length
+              ? `Signal check — pulsed ${sample.length} memor${sample.length === 1 ? 'y' : 'ies'}`
+              : `Signal check on ${ws.name}`;
+          }
+        } else {
+          const matches = rankLearnings(all, query || files.join(' '), { repo, files, limit: 10 });
+          const alwaysFollow = all.filter((l) => l.always_follow);
+          const repos = new Set(repo ? [repo] : []);
+          for (const m of [...alwaysFollow, ...matches]) {
+            if (m.repo) repos.add(m.repo);
+          }
+          nodeIds = [
+            `ws:${ws.id}`,
+            ...[...repos].map((r) => `repo:${ws.id}:${r}`),
+            ...alwaysFollow.map((r) => `mem:${r.id}`),
+            ...matches.map((m) => `mem:${m.id}`),
+          ];
+          if (!hits.length) {
+            const seen = new Set();
+            for (const item of [...alwaysFollow.slice(0, 4), ...matches.slice(0, 8)]) {
+              const id = `mem:${item.id}`;
+              if (seen.has(id)) continue;
+              seen.add(id);
+              hits.push({
+                id,
+                title: item.title,
+                type: item.kind === 'skill' ? 'skill' : item.always_follow ? 'rule' : 'learning',
+              });
+            }
+          }
+          if (!summary) {
+            summary = query
+              ? `${tool.replace(/_/g, ' ')} "${query}" -> ${matches.length} memory hits`
+              : `${tool.replace(/_/g, ' ')} (${matches.length} memory hits)`;
+          }
         }
       } else if (!nodeIds.includes(`ws:${ws.id}`)) {
         nodeIds = [`ws:${ws.id}`, ...nodeIds];
