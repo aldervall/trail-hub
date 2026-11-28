@@ -533,7 +533,10 @@ async function loadMemories() {
       const label = l.kind === 'skill' ? 'Skill' : l.always_follow ? 'Always Follow' : 'Learning';
       return `<article class="card mem-card">
         <div class="row between">
-          <span class="pill ${badge}">${label}</span>
+          <div class="row gap-xs">
+            <span class="pill ${badge}">${label}</span>
+            ${l.scope === 'personal' ? '<span class="pill">Personal</span>' : ''}
+          </div>
           <span class="muted xs">${l.repo ? `${esc(l.repo)} · ` : ''}${l.reuse_count}× used</span>
         </div>
         <h4>${esc(l.title)}</h4>
@@ -593,6 +596,13 @@ function openMemoryModal(existing = null) {
             <option value="skill" ${existing?.kind === 'skill' ? 'selected' : ''}>Reusable Skill</option>
           </select>
         </label>
+        <label class="flex-1"><span>Scope</span>
+          <select name="scope">
+            <option value="team" ${(existing?.scope || 'team') === 'team' ? 'selected' : ''}>Team (shared)</option>
+            <option value="repo" ${existing?.scope === 'repo' ? 'selected' : ''}>Repo (shared)</option>
+            <option value="personal" ${existing?.scope === 'personal' ? 'selected' : ''}>Personal (only me)</option>
+          </select>
+        </label>
         <label class="flex-1"><span>Repo (optional)</span><input name="repo" value="${esc(existing?.repo || '')}" placeholder="small-hours" /></label>
       </div>
       <label><span>Description (optional — when to use a skill)</span><input name="description" value="${esc(existing?.description || '')}" /></label>
@@ -612,6 +622,7 @@ function openMemoryModal(existing = null) {
         const payload = {
           title: fd.get('title'),
           kind: fd.get('kind'),
+          scope: fd.get('scope'),
           repo: fd.get('repo'),
           description: fd.get('description'),
           body: fd.get('body'),
@@ -619,21 +630,25 @@ function openMemoryModal(existing = null) {
           files: String(fd.get('files') || '').split(',').map((s) => s.trim()).filter(Boolean),
           always_follow: fd.get('always_follow') === 'on',
         };
-        if (existing) {
-          await api(`/api/v1/workspaces/${encodeURIComponent(wsSlug)}/learnings/${encodeURIComponent(existing.id)}`, {
-            method: 'PATCH',
-            body: payload,
-          });
-        } else {
-          await api(`/api/v1/workspaces/${encodeURIComponent(wsSlug)}/learnings`, {
-            method: 'POST',
-            body: payload,
-          });
+        try {
+          if (existing) {
+            await api(`/api/v1/workspaces/${encodeURIComponent(wsSlug)}/learnings/${encodeURIComponent(existing.id)}`, {
+              method: 'PATCH',
+              body: payload,
+            });
+          } else {
+            await api(`/api/v1/workspaces/${encodeURIComponent(wsSlug)}/learnings`, {
+              method: 'POST',
+              body: payload,
+            });
+          }
+          closeModal();
+          toast(existing ? 'Memory updated' : 'Memory saved');
+          await loadWorkspaces();
+          await refreshActiveTab();
+        } catch (err) {
+          toast(err.message);
         }
-        closeModal();
-        toast(existing ? 'Memory updated' : 'Memory saved');
-        await loadWorkspaces();
-        await refreshActiveTab();
       });
     },
   );

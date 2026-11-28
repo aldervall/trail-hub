@@ -189,6 +189,20 @@ export function openDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_activity_workspace ON activity(workspace_id, created_at DESC);
   `);
 
+  // Safe idempotent column migrations for existing trail.db files
+  const learningCols = new Set(
+    db
+      .prepare('PRAGMA table_info(learnings)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!learningCols.has('scope')) {
+    db.exec("ALTER TABLE learnings ADD COLUMN scope TEXT NOT NULL DEFAULT 'team';");
+  }
+  if (!learningCols.has('source')) {
+    db.exec("ALTER TABLE learnings ADD COLUMN source TEXT NOT NULL DEFAULT 'agent';");
+  }
+
   return db;
 }
 
@@ -239,6 +253,8 @@ export function serializeLearning(row) {
     id: row.id,
     workspace_id: row.workspace_id,
     kind: row.kind,
+    scope: row.scope || 'team',
+    source: row.source || 'agent',
     title: row.title,
     description: row.description,
     body: row.body,

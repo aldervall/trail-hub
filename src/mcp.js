@@ -8,11 +8,13 @@ import {
 import { serializeWorkspace } from './db.js';
 import {
   createLearning,
+  getTeamOverview,
   incrementReuse,
   listLearnings,
   rankLearnings,
   updateLearning,
 } from './memory.js';
+import { checkDiffAgainstMemories } from './memory-guard.js';
 import { createDeck, ensurePreparedDeck, getBrand, getDeck, listDecks, updateDeck } from './slides.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
@@ -42,12 +44,17 @@ const TOOLS = [
   {
     name: 'get_context',
     description:
-      'Retrieve your team learnings, always-follow rules, and skills that bear on a task. Call before drafting, coding, or deciding anything.',
+      'Retrieve your team learnings, personal learnings, always-follow rules, and skills that bear on a task or files. Call before drafting, coding, or deciding anything.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Task or topic in a few words.' },
         repo: { type: 'string', description: 'Optional repository name to prioritize.' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional file paths you are about to read or edit.',
+        },
         workspace: { type: 'string', description: 'Optional workspace slug override.' },
       },
       required: ['query'],
@@ -56,13 +63,14 @@ const TOOLS = [
   },
   {
     name: 'search_learnings',
-    description: 'Search saved learnings, rules, and skills by keyword, repo, or tag.',
+    description: 'Search saved learnings, rules, and skills by keyword, repo, scope, or tag.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search query.' },
         repo: { type: 'string', description: 'Optional repository filter.' },
         tag: { type: 'string', description: 'Optional tag filter.' },
+        scope: { type: 'string', enum: ['team', 'repo', 'personal', 'all'] },
         kind: { type: 'string', enum: ['learning', 'rule', 'skill', 'all'] },
         workspace: { type: 'string', description: 'Optional workspace slug override.' },
       },
@@ -73,22 +81,55 @@ const TOOLS = [
   {
     name: 'save_learning',
     description:
-      'Save a new team learning, always-follow rule, or reusable skill into the active workspace.',
+      'Save a new learning, always-follow rule, or reusable skill. Automatically checks for secrets, status-diary notes, and duplicates.',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', description: 'Short descriptive title.' },
         body: { type: 'string', description: 'Markdown body explaining what and why (or steps for a skill).' },
         kind: { type: 'string', enum: ['learning', 'rule', 'skill'], description: 'Defaults to learning.' },
+        scope: {
+          type: 'string',
+          enum: ['team', 'repo', 'personal'],
+          description: 'team/repo is shared with teammates; personal stays private to your account.',
+        },
         description: { type: 'string', description: 'For a skill: when to use it.' },
         repo: { type: 'string', description: 'Optional repo name.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Touched file paths or symbols.' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Topic tags.' },
         always_follow: { type: 'boolean', description: 'True when this rule must always be followed.' },
         replaces_id: { type: 'string', description: 'Optional ID of an older learning this supersedes.' },
+        force: { type: 'boolean', description: 'Bypass duplicate/status quality gate (secrets are still blocked).' },
         workspace: { type: 'string', description: 'Optional workspace slug override.' },
       },
       required: ['title', 'body'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'check_diff',
+    description:
+      'Check a git diff or changed file list against live team & personal learnings and always-follow guardrails before committing or opening a PR.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        diff: { type: 'string', description: 'Unified git diff text.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Changed file paths.' },
+        repo: { type: 'string', description: 'Optional repository name.' },
+        workspace: { type: 'string', description: 'Optional workspace slug override.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'team_overview',
+    description:
+      'See what the team recently learned, most-reused rules, and files with overlapping learnings across the workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: 'Optional workspace slug override.' },
+      },
       additionalProperties: false,
     },
   },
@@ -218,11 +259,11 @@ export function createMcpHandler(db, config) {
     return all.length ? serializeWorkspace(all[0]) : null;
   }
 
-  function buildInstructions(ws) {
+  function buildInstructions(ws, viewerUserId = null) {
     if (!ws) {
       return `Connected to Trail Hub (${config.publicUrl}). Create a workspace to start storing team memories, brand kits, and marketing slides.`;
     }
-    const items = listLearnings(db, ws.id, { status: 'active' });
+    const items = listLearnings(db, ws.id, { status: 'active', viewerUserId });
     const rules = items.filter((l) => l.always_follow);
     const skills = items.filter((l) => l.kind === 'skill').slice(0, 6);
     const brand = getBrand(db, ws.id);
@@ -315,8 +356,12 @@ export function createMcpHandler(db, config) {
     }
 
     if (name === 'get_context') {
-      const all = listLearnings(db, ws.id, { status: 'active' });
-      const matches = rankLearnings(all, a.query || '', { repo: a.repo || '', limit: 15 });
+      const all = listLearnings(db, ws.id, { status: 'active', viewerUserId: user.id });
+      const matches = rankLearnings(all, a.query || '', {
+        repo: a.repo || '',
+        files: a.files || [],
+        limit: 15,
+      });
       const alwaysFollow = all.filter((l) => l.always_follow);
       const skills = matches.filter((l) => l.kind === 'skill');
       const learnings = matches.filter((l) => l.kind !== 'skill');
@@ -330,6 +375,7 @@ export function createMcpHandler(db, config) {
           id: r.id,
           title: r.title,
           body: r.body,
+          scope: r.scope,
           repo: r.repo,
           tags: r.tags,
         })),
@@ -337,6 +383,7 @@ export function createMcpHandler(db, config) {
           id: l.id,
           title: l.title,
           body: l.body,
+          scope: l.scope,
           repo: l.repo,
           files: l.files,
           tags: l.tags,
@@ -358,8 +405,10 @@ export function createMcpHandler(db, config) {
         q: a.query || '',
         repo: a.repo || undefined,
         tag: a.tag || undefined,
+        scope: a.scope || undefined,
         kind: a.kind || undefined,
         status: 'active',
+        viewerUserId: user.id,
       });
       return toolResult({
         workspace: ws.slug,
@@ -368,12 +417,37 @@ export function createMcpHandler(db, config) {
       });
     }
 
-    if (name === 'save_learning') {
-      const saved = createLearning(db, ws.id, user, a);
-      return toolResult({
-        saved,
-        url: `${config.publicUrl}/#w=${ws.slug}&tab=memories&id=${saved.id}`,
+    if (name === 'check_diff') {
+      const all = listLearnings(db, ws.id, { status: 'active', viewerUserId: user.id });
+      const result = checkDiffAgainstMemories({
+        diff: a.diff || '',
+        files: a.files || [],
+        repo: a.repo || '',
+        learnings: all,
       });
+      return toolResult({
+        workspace: ws.slug,
+        ...result,
+      });
+    }
+
+    if (name === 'team_overview') {
+      return toolResult({
+        workspace: ws.slug,
+        ...getTeamOverview(db, ws.id, user.id),
+      });
+    }
+
+    if (name === 'save_learning') {
+      try {
+        const saved = createLearning(db, ws.id, user, a);
+        return toolResult({
+          saved,
+          url: `${config.publicUrl}/#w=${ws.slug}&tab=memories&id=${saved.id}`,
+        });
+      } catch (err) {
+        return toolError(err.message || 'Could not save learning');
+      }
     }
 
     if (name === 'use_skill') {
@@ -560,7 +634,7 @@ export function createMcpHandler(db, config) {
                 prompts: { listChanged: false },
               },
               serverInfo: SERVER_INFO,
-              instructions: buildInstructions(ws),
+              instructions: buildInstructions(ws, auth.user.id),
             },
           };
         }

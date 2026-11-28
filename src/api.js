@@ -22,9 +22,11 @@ import {
   createLearningLink,
   deleteLearning,
   deleteLearningLink,
+  getTeamOverview,
   listLearnings,
   updateLearning,
 } from './memory.js';
+import { checkDiffAgainstMemories } from './memory-guard.js';
 import {
   createDeck,
   deleteDeck,
@@ -53,7 +55,7 @@ export function buildProjectSnippets(publicUrl, workspace) {
   const mcpJson = JSON.stringify(
     {
       mcpServers: {
-        trail: {
+        'trail-hub': {
           url: mcpUrl,
           headers: {
             Authorization: 'Bearer <YOUR_DEVICE_TOKEN>',
@@ -69,9 +71,10 @@ export function buildProjectSnippets(publicUrl, workspace) {
 
 This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
 
-- Before exploring or deciding anything non-trivial, call \`get_context\` with your task.
+- Before exploring or deciding anything non-trivial, call \`get_context\` with your task (and optional \`files\`).
 - Always follow rules returned with \`always_follow: true\`.
-- When you discover an important architectural decision, root cause, or rule worth remembering across machines, offer to save it with \`save_learning\`.
+- Before committing or opening a PR, run \`check_diff\` with your diff or changed files against the team's learnings and guardrails.
+- When you discover an important architectural decision, root cause, or rule worth remembering across machines, offer to save it with \`save_learning\` (use \`scope: "personal"\` for machine-specific preferences).
 - Before creating marketing copy, docs, or slide decks, call \`get_brand\` and \`make_collateral\`. You can save or update decks directly via \`save_deck\`.`;
 
   const trailConfig = JSON.stringify(
@@ -445,7 +448,11 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
       } else {
         workspaces = getAccessibleWorkspaces(db, user);
       }
-      const graph = buildMemoryGraph(db, workspaces, { includeArchived, includeTags });
+      const graph = buildMemoryGraph(db, workspaces, {
+        includeArchived,
+        includeTags,
+        viewerUserId: user.id,
+      });
       return sendJson(res, 200, graph);
     }
 
@@ -495,14 +502,35 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         return sendJson(res, 200, { activity: rows });
       }
 
+      if (sub === '/team' && method === 'GET') {
+        return sendJson(res, 200, getTeamOverview(db, ws.id, user.id));
+      }
+
+      if (sub === '/check' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const learnings = listLearnings(db, ws.id, {
+          status: 'active',
+          viewerUserId: user.id,
+        });
+        const result = checkDiffAgainstMemories({
+          diff: body.diff || '',
+          files: body.files || [],
+          repo: body.repo || '',
+          learnings,
+        });
+        return sendJson(res, 200, result);
+      }
+
       // Learnings
       if (sub === '/learnings' && method === 'GET') {
         const learnings = listLearnings(db, ws.id, {
           kind: url.searchParams.get('kind') || undefined,
+          scope: url.searchParams.get('scope') || undefined,
           repo: url.searchParams.get('repo') || undefined,
           tag: url.searchParams.get('tag') || undefined,
           status: url.searchParams.get('status') || 'active',
           q: url.searchParams.get('q') || undefined,
+          viewerUserId: user.id,
         });
         return sendJson(res, 200, { learnings });
       }

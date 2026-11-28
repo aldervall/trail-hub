@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { nowIso, serializeBrand, serializeDeck, serializeLearning, serializeWorkspace } from './db.js';
 import { logActivity } from './auth.js';
+import { gateLearning, secretReason, trailTerms } from './memory-guard.js';
 
 function cleanStringArray(val) {
   if (!Array.isArray(val)) return [];
@@ -31,9 +32,22 @@ export function listLearnings(db, workspaceId, filters = {}) {
     params.push(filters.kind);
   }
 
+  if (filters.scope && filters.scope !== 'all') {
+    clauses.push('scope = ?');
+    params.push(filters.scope);
+  }
+
   if (filters.repo) {
     clauses.push('repo = ?');
     params.push(filters.repo);
+  }
+
+  // Personal scope privacy: only visible to the author who saved it
+  if (filters.viewerUserId) {
+    clauses.push("(scope != 'personal' OR author_id = ?)");
+    params.push(filters.viewerUserId);
+  } else if (filters.excludePersonal) {
+    clauses.push("scope != 'personal'");
   }
 
   const rows = db
@@ -49,59 +63,119 @@ export function listLearnings(db, workspaceId, filters = {}) {
     items = items.filter((item) => item.tags.some((x) => x.toLowerCase() === t));
   }
 
-  if (filters.q) {
-    items = rankLearnings(items, filters.q);
+  if (filters.q || (Array.isArray(filters.files) && filters.files.length)) {
+    items = rankLearnings(items, filters.q || '', {
+      repo: filters.repo || '',
+      files: filters.files || [],
+    });
   }
 
   return items;
 }
 
 export function tokenizeQuery(query) {
-  return String(query || '')
-    .toLowerCase()
-    .split(/[^a-z0-9_./-]+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 2);
+  return trailTerms(query);
 }
 
-export function rankLearnings(items, query, { repo = '', limit = 25 } = {}) {
-  const tokens = tokenizeQuery(query);
+function dirOf(pathStr) {
+  const idx = pathStr.lastIndexOf('/');
+  return idx === -1 ? '' : pathStr.slice(0, idx).toLowerCase();
+}
+
+/**
+ * Trail-Code-compatible ranked recall:
+ * - Splits camelCase/snake_case identifiers and folds plurals/verbs.
+ * - Matches touched files and sibling folders (`files` option).
+ * - Enforces a relevance bar so unrelated notes don't pollute context.
+ */
+export function rankLearnings(items, query, { repo = '', files = [], limit = 25 } = {}) {
+  const tokens = trailTerms(query);
   const queryLower = String(query || '').trim().toLowerCase();
   const repoLower = String(repo || '').trim().toLowerCase();
+  const queryFiles = (Array.isArray(files) ? files : [])
+    .map((f) => String(f || '').trim().toLowerCase())
+    .filter(Boolean);
+  const queryDirs = new Set(queryFiles.map(dirOf).filter(Boolean));
 
   const scored = [];
   for (const item of items) {
     let score = 0;
+    let titleHits = 0;
+    let bodyHits = 0;
+    let fileHits = 0;
+
     const titleLower = item.title.toLowerCase();
     const descLower = item.description.toLowerCase();
     const bodyLower = item.body.toLowerCase();
-    const tagsLower = item.tags.map((t) => t.toLowerCase());
-    const filesLower = item.files.map((f) => f.toLowerCase());
+    const titleTerms = new Set(trailTerms(item.title));
+    const bodyTerms = new Set(trailTerms(`${item.description} ${item.body}`));
+    const tagTerms = new Set(item.tags.flatMap((t) => trailTerms(t)));
+    const itemFiles = item.files.map((f) => f.toLowerCase());
+
+    if (queryLower) {
+      if (titleLower.includes(queryLower)) {
+        score += 20;
+        titleHits += 2;
+      }
+      if (descLower.includes(queryLower)) {
+        score += 10;
+        bodyHits += 1;
+      }
+      if (bodyLower.includes(queryLower)) {
+        score += 8;
+        bodyHits += 1;
+      }
+    }
+
+    for (const tok of tokens) {
+      if (titleTerms.has(tok) || titleLower.includes(tok)) {
+        score += 8;
+        titleHits++;
+      } else if (tagTerms.has(tok)) {
+        score += 7;
+        titleHits++;
+      } else if (bodyTerms.has(tok) || bodyLower.includes(tok)) {
+        score += 3;
+        bodyHits++;
+      }
+      if (itemFiles.some((f) => f.includes(tok))) {
+        score += 7;
+        fileHits++;
+      }
+      if (item.repo.toLowerCase().includes(tok)) {
+        score += 4;
+      }
+    }
+
+    for (const qf of queryFiles) {
+      if (itemFiles.some((f) => f === qf || qf.endsWith(`/${f}`) || f.endsWith(`/${qf}`))) {
+        score += 14;
+        fileHits++;
+      } else if (queryDirs.size && itemFiles.some((f) => queryDirs.has(dirOf(f)))) {
+        score += 5;
+        fileHits++;
+      }
+    }
+
+    // Relevance bar (mirrors Trail-Code's `findNotes`):
+    // Must clear title hit, 2+ term hits, file hit, or be an always_follow guardrail.
+    const hasSearch = tokens.length > 0 || queryFiles.length > 0;
+    const clearsBar =
+      !hasSearch ||
+      item.always_follow ||
+      titleHits >= 1 ||
+      fileHits >= 1 ||
+      bodyHits >= 2 ||
+      (tokens.length === 1 && bodyHits >= 1);
+
+    if (!clearsBar) continue;
 
     if (item.always_follow) score += 8;
     if (repoLower && item.repo.toLowerCase() === repoLower) score += 6;
     if (!item.repo) score += 1;
-
-    if (queryLower) {
-      if (titleLower.includes(queryLower)) score += 20;
-      if (descLower.includes(queryLower)) score += 10;
-      if (bodyLower.includes(queryLower)) score += 8;
-    }
-
-    for (const tok of tokens) {
-      if (titleLower.includes(tok)) score += 7;
-      if (descLower.includes(tok)) score += 4;
-      if (bodyLower.includes(tok)) score += 2;
-      if (tagsLower.some((t) => t.includes(tok))) score += 6;
-      if (filesLower.some((f) => f.includes(tok))) score += 8;
-      if (item.repo.toLowerCase().includes(tok)) score += 4;
-    }
-
     score += Math.min(item.reuse_count, 10) * 0.5;
 
-    if (!tokens.length || score > 0 || item.always_follow) {
-      scored.push({ item, score });
-    }
+    scored.push({ item, score });
   }
 
   scored.sort((a, b) => b.score - a.score || b.item.reuse_count - a.item.reuse_count);
@@ -115,12 +189,39 @@ export function createLearning(db, workspaceId, user, payload) {
   if (!body) throw new Error('body is required');
 
   const kind = ['learning', 'skill', 'rule'].includes(payload.kind) ? payload.kind : 'learning';
+  const scope = ['team', 'repo', 'personal'].includes(payload.scope)
+    ? payload.scope
+    : payload.personal
+      ? 'personal'
+      : payload.repo
+        ? 'repo'
+        : 'team';
+  const source = String(payload.source || 'agent').trim();
   const alwaysFollow = kind === 'rule' || Boolean(payload.always_follow);
   const description = String(payload.description || '').trim();
   const repo = String(payload.repo || '').trim();
   const files = cleanStringArray(payload.files);
   const tags = cleanStringArray(payload.tags);
   const replacesId = payload.replaces_id ? String(payload.replaces_id).trim() : null;
+  const status = payload.status === 'held' ? 'held' : 'active';
+
+  // Run Trail-Code secret & quality/duplicate gate
+  const existing = listLearnings(db, workspaceId, {
+    status: 'active',
+    viewerUserId: user?.id || null,
+  });
+  const gate = gateLearning(
+    { title, description, body, files, replaces_id: replacesId },
+    existing,
+    { skipQualityGate: Boolean(payload.force) },
+  );
+  if (gate.problems.length) {
+    const err = new Error(gate.problems.join(' '));
+    err.status = 422;
+    err.gate = gate;
+    throw err;
+  }
+
   const ts = nowIso();
   const id = randomUUID();
 
@@ -137,13 +238,15 @@ export function createLearning(db, workspaceId, user, payload) {
 
   db.prepare(
     `INSERT INTO learnings (
-      id, workspace_id, kind, title, description, body, repo, files_json, tags_json,
+      id, workspace_id, kind, scope, source, title, description, body, repo, files_json, tags_json,
       always_follow, replaces_id, author_id, author_name, reuse_count, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
   ).run(
     id,
     workspaceId,
     kind,
+    scope,
+    source,
     title,
     description,
     body,
@@ -154,6 +257,7 @@ export function createLearning(db, workspaceId, user, payload) {
     replacesId,
     user?.id || null,
     user?.display_name || user?.username || 'Agent',
+    status,
     ts,
     ts,
   );
@@ -164,7 +268,7 @@ export function createLearning(db, workspaceId, user, payload) {
     ).run(randomUUID(), workspaceId, id, replacesId, 'replaces', ts);
   }
 
-  if (repo) {
+  if (repo && scope !== 'personal') {
     ensureRepoOnWorkspace(db, workspaceId, repo);
   }
 
@@ -174,11 +278,13 @@ export function createLearning(db, workspaceId, user, payload) {
     userId: user?.id || null,
     kind: kind === 'skill' ? 'skill_saved' : 'learning_saved',
     targetId: id,
-    summary: `Saved ${kind}: ${title}`,
+    summary: `Saved ${scope} ${kind}: ${title}`,
   });
 
   const row = db.prepare('SELECT * FROM learnings WHERE id = ?').get(id);
-  return serializeLearning(row);
+  const saved = serializeLearning(row);
+  if (gate.warnings.length) saved.warnings = gate.warnings;
+  return saved;
 }
 
 export function updateLearning(db, workspaceId, id, user, payload) {
@@ -192,12 +298,23 @@ export function updateLearning(db, workspaceId, id, user, payload) {
   const body = payload.body !== undefined ? String(payload.body).trim() : current.body;
   if (!title || !body) throw new Error('title and body cannot be empty');
 
+  const description =
+    payload.description !== undefined ? String(payload.description).trim() : current.description;
+  const secretErr = secretReason(`${title}\n${description}\n${body}`);
+  if (secretErr) {
+    const err = new Error(secretErr);
+    err.status = 422;
+    throw err;
+  }
+
   const kind =
     payload.kind && ['learning', 'skill', 'rule'].includes(payload.kind)
       ? payload.kind
       : current.kind;
-  const description =
-    payload.description !== undefined ? String(payload.description).trim() : current.description;
+  const scope =
+    payload.scope && ['team', 'repo', 'personal'].includes(payload.scope)
+      ? payload.scope
+      : current.scope;
   const repo = payload.repo !== undefined ? String(payload.repo).trim() : current.repo;
   const files = payload.files !== undefined ? cleanStringArray(payload.files) : current.files;
   const tags = payload.tags !== undefined ? cleanStringArray(payload.tags) : current.tags;
@@ -208,18 +325,19 @@ export function updateLearning(db, workspaceId, id, user, payload) {
         ? true
         : current.always_follow;
   const status =
-    payload.status && ['active', 'superseded', 'archived'].includes(payload.status)
+    payload.status && ['active', 'held', 'superseded', 'archived'].includes(payload.status)
       ? payload.status
       : current.status;
   const ts = nowIso();
 
   db.prepare(
     `UPDATE learnings
-     SET kind = ?, title = ?, description = ?, body = ?, repo = ?, files_json = ?, tags_json = ?,
+     SET kind = ?, scope = ?, title = ?, description = ?, body = ?, repo = ?, files_json = ?, tags_json = ?,
          always_follow = ?, status = ?, updated_at = ?
      WHERE id = ? AND workspace_id = ?`,
   ).run(
     kind,
+    scope,
     title,
     description,
     body,
@@ -233,7 +351,7 @@ export function updateLearning(db, workspaceId, id, user, payload) {
     workspaceId,
   );
 
-  if (repo) {
+  if (repo && scope !== 'personal') {
     ensureRepoOnWorkspace(db, workspaceId, repo);
   }
   db.prepare('UPDATE workspaces SET updated_at = ? WHERE id = ?').run(ts, workspaceId);
@@ -246,6 +364,52 @@ export function updateLearning(db, workspaceId, id, user, payload) {
   });
 
   return serializeLearning(db.prepare('SELECT * FROM learnings WHERE id = ?').get(id));
+}
+
+export function getTeamOverview(db, workspaceId, viewerUserId = null) {
+  const active = listLearnings(db, workspaceId, { status: 'active', viewerUserId });
+  const recent = [...active]
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, 10)
+    .map((l) => ({
+      id: l.id,
+      title: l.title,
+      kind: l.kind,
+      scope: l.scope,
+      repo: l.repo,
+      author: l.author_name,
+      reuse_count: l.reuse_count,
+      created_at: l.created_at,
+    }));
+
+  const topReused = [...active]
+    .filter((l) => l.reuse_count > 0)
+    .sort((a, b) => b.reuse_count - a.reuse_count)
+    .slice(0, 8)
+    .map((l) => ({ id: l.id, title: l.title, reuse_count: l.reuse_count, author: l.author_name }));
+
+  // File hotspots touched by 2+ learnings (overlap map)
+  const fileMap = new Map();
+  for (const l of active) {
+    for (const f of l.files) {
+      if (!fileMap.has(f)) fileMap.set(f, []);
+      fileMap.get(f).push({ id: l.id, title: l.title, author: l.author_name });
+    }
+  }
+  const overlappingFiles = [...fileMap.entries()]
+    .filter(([, list]) => list.length >= 2)
+    .sort((a, b) => b[1].length - a[1].length)
+    .slice(0, 12)
+    .map(([file, items]) => ({ file, count: items.length, learnings: items }));
+
+  return {
+    total_active: active.length,
+    always_follow_count: active.filter((l) => l.always_follow).length,
+    skills_count: active.filter((l) => l.kind === 'skill').length,
+    recent,
+    top_reused: topReused,
+    overlapping_files: overlappingFiles,
+  };
 }
 
 export function deleteLearning(db, workspaceId, id, user) {
@@ -323,7 +487,11 @@ export function ensureRepoOnWorkspace(db, workspaceId, repoName) {
  * Nodes: workspace, repo, learning, rule (always_follow), skill, tag, brand, deck.
  * Edges: membership, in_repo, tagged, shared_file, replaces, relates_to, derived_from, depends_on, branded_by.
  */
-export function buildMemoryGraph(db, workspaces, { includeArchived = false, includeTags = true } = {}) {
+export function buildMemoryGraph(
+  db,
+  workspaces,
+  { includeArchived = false, includeTags = true, viewerUserId = null } = {},
+) {
   const nodes = [];
   const edges = [];
   const nodeIds = new Set();
@@ -366,6 +534,7 @@ export function buildMemoryGraph(db, workspaces, { includeArchived = false, incl
     const repoSet = new Set(ws.repos);
     const learnings = listLearnings(db, ws.id, {
       status: includeArchived ? 'all' : 'active',
+      viewerUserId,
     });
 
     for (const l of learnings) {
