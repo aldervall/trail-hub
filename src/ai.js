@@ -11,6 +11,16 @@ import { listLearnings } from './memory.js';
 import { getBrand, getDeck, updateDeck } from './slides.js';
 
 export const PROVIDER_PRESETS = {
+  'antigravity-cli': {
+    label: 'Antigravity CLI (agy)',
+    defaultBaseUrl: 'http://host.docker.internal:3411/agy/v1',
+    defaultModel: 'gemini-4-neon-medium',
+  },
+  'claude-code': {
+    label: 'Claude Code CLI (claude)',
+    defaultBaseUrl: 'http://host.docker.internal:3411/claude/v1',
+    defaultModel: 'sonnet',
+  },
   anthropic: {
     label: 'Anthropic (Claude)',
     defaultBaseUrl: 'https://api.anthropic.com',

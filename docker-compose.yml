@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     ports:
       - "${BIND_ADDR:-0.0.0.0}:${PORT:-3400}:3400"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - path: .env
         required: false

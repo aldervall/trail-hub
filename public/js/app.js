@@ -1046,16 +1046,18 @@ function openAiProviderModal() {
     `<form id="aiProvForm" class="stack sm">
       <label><span>Provider Type</span>
         <select name="provider_type" id="aiTypeSel">
+          <option value="antigravity-cli">Antigravity CLI (agy via host bridge)</option>
+          <option value="claude-code">Claude Code CLI (claude via host bridge)</option>
           <option value="anthropic">Anthropic (Claude API)</option>
           <option value="gemini">Google Gemini API</option>
           <option value="openai">OpenAI API</option>
           <option value="openai-compatible">OpenAI-Compatible (OpenRouter / GPUStack / Ollama)</option>
         </select>
       </label>
-      <label><span>Label</span><input name="name" id="aiNameInp" required value="Anthropic Claude" placeholder="e.g. Claude Sonnet / Local GPUStack" /></label>
-      <label><span>Base URL</span><input name="base_url" id="aiBaseInp" value="https://api.anthropic.com" placeholder="https://api.anthropic.com or http://10.10.0.21/v1" /></label>
-      <label><span>Model ID</span><input name="model" id="aiModelInp" required value="claude-sonnet-4-5" placeholder="claude-sonnet-4-5 / gemini-2.5-flash / gpt-4.1-mini" /></label>
-      <label><span>API Key (encrypted at rest; optional for local Ollama/GPUStack)</span><input name="api_key" type="password" placeholder="sk-ant-... / AIza... / sk-..." /></label>
+      <label><span>Label</span><input name="name" id="aiNameInp" required value="Antigravity CLI (agy)" placeholder="e.g. Antigravity CLI / Claude Sonnet" /></label>
+      <label><span>Base URL</span><input name="base_url" id="aiBaseInp" value="http://host.docker.internal:3411/agy/v1" placeholder="http://host.docker.internal:3411/agy/v1" /></label>
+      <label><span>Model ID</span><input name="model" id="aiModelInp" required value="gemini-4-neon-medium" placeholder="gemini-4-neon-medium / sonnet / claude-sonnet-4-5" /></label>
+      <label><span>API Key or Bridge Token (encrypted at rest)</span><input name="api_key" type="password" placeholder="sk-ant-... / AIza... / bridge token" /></label>
       <label><span>Scope</span>
         <select name="scope">
           <option value="team">Team-wide (available across all projects)</option>
@@ -1070,6 +1072,8 @@ function openAiProviderModal() {
     </form>`,
     (body) => {
       const defaults = {
+        'antigravity-cli': { name: 'Antigravity CLI (agy)', base: 'http://host.docker.internal:3411/agy/v1', model: 'gemini-4-neon-medium' },
+        'claude-code': { name: 'Claude Code CLI', base: 'http://host.docker.internal:3411/claude/v1', model: 'sonnet' },
         anthropic: { name: 'Anthropic Claude', base: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
         gemini: { name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
         openai: { name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
