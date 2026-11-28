@@ -309,6 +309,31 @@
           </div>
 
           <aside class="slides-editor">
+            <div class="ai-copilot-box stack sm">
+              <div class="row between">
+                <h4>AI Slide Co-Pilot</h4>
+                <button id="slideAddAiKeyBtn" class="btn ghost xs" type="button">+ AI Key</button>
+              </div>
+              <div class="row gap-xs">
+                <select id="slideAiProviderSelect" class="input sm flex-1" aria-label="AI provider"></select>
+                <select id="slideAiScope" class="input sm" aria-label="AI edit scope">
+                  <option value="deck">Whole deck</option>
+                  <option value="slide">Current slide</option>
+                </select>
+              </div>
+              <textarea id="slideAiPrompt" class="input" rows="2" placeholder="e.g. Make this a punchy 6-slide launch pitch using our brand voice…"></textarea>
+              <div class="ai-quick-chips">
+                <button type="button" class="chip" data-ai-quick="Sharpen every headline, remove filler, and enforce all brand voice and off-brand rules.">Sharpen copy</button>
+                <button type="button" class="chip" data-ai-quick="Apply all unresolved iteration feedback notes to the deck.">Apply feedback</button>
+                <button type="button" class="chip" data-ai-quick="Expand into a 6-slide investor & launch pitch with problem, solution, metrics, and clear CTA.">6-slide pitch</button>
+              </div>
+              <div class="row gap-xs">
+                <button id="slideAiRunBtn" class="btn primary sm flex-1" type="button">Run AI Co-Pilot</button>
+                <button id="slideCliHandoffBtn" class="btn ghost sm" type="button" title="Copy prompt for Claude Code or Antigravity CLI">Claude / AGY CLI</button>
+              </div>
+              <div id="slideAiStatus" class="muted xs" hidden></div>
+            </div>
+            <hr class="divider" />
             <div id="slideEditorForm" class="stack sm"></div>
             <hr class="divider" />
             <div class="stack sm">
@@ -361,6 +386,17 @@
               </div>
               <pre id="snippetAgents" class="code-box"></pre>
             </div>
+          </div>
+
+          <div class="card stack span-2">
+            <div class="row between">
+              <div>
+                <h3>AI Providers & API Keys (Slide Co-Pilot)</h3>
+                <p class="muted sm">Connect Anthropic (Claude), Google Gemini, OpenAI, OpenRouter, or your own local GPUStack/Ollama server. Keys are encrypted at rest with AES-256-GCM and scoped to your team or active project.</p>
+              </div>
+              <button id="connectAddAiKeyBtn" class="btn primary sm" type="button">+ Add AI Provider</button>
+            </div>
+            <div id="aiProvidersList" class="stack xs"></div>
           </div>
 
           <div class="card stack span-2" id="teamAdminCard">

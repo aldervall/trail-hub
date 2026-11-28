@@ -326,6 +326,12 @@ textarea { resize: vertical; }
   background: var(--surface); border-left: 1px solid var(--border);
   padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
 }
+.ai-copilot-box {
+  background: linear-gradient(160deg, rgba(229, 83, 75, 0.08), rgba(99, 102, 241, 0.08));
+  border: 1px solid rgba(148, 179, 214, 0.24); border-radius: 10px; padding: 11px;
+}
+.ai-quick-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.ai-quick-chips .chip { font-size: 11px; padding: 3px 7px; }
 .divider { border: none; border-top: 1px solid var(--border); margin: 4px 0; }
 .feedback-item {
   background: #0a1623; border: 1px solid var(--border); border-radius: 8px;

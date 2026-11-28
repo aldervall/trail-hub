@@ -16,6 +16,8 @@ const state = {
   decks: [],
   activeDeck: null,
   activeSlideIndex: 0,
+  aiProviders: [],
+  aiPresets: {},
   tokens: [],
   teams: [],
   users: [],
@@ -961,11 +963,139 @@ $('syncPreparedDeckBtn').addEventListener('click', async () => {
 
 // ---------------- TAB 4: MARKETING SLIDE STUDIO ----------------
 
+async function loadAiProviders() {
+  if (!state.activeWorkspace) return;
+  const { providers, presets } = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers`,
+  );
+  state.aiProviders = providers || [];
+  state.aiPresets = presets || {};
+  renderAiProviderControls();
+}
+
+function renderAiProviderControls() {
+  const sel = $('slideAiProviderSelect');
+  if (sel) {
+    if (!state.aiProviders.length) {
+      sel.innerHTML = '<option value="">No AI key yet — click + AI Key</option>';
+    } else {
+      sel.innerHTML = state.aiProviders
+        .map(
+          (p) =>
+            `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.model)})${p.workspace_id ? ' · Project' : ''}</option>`,
+        )
+        .join('');
+    }
+  }
+
+  const list = $('aiProvidersList');
+  if (list) {
+    list.innerHTML = state.aiProviders.length
+      ? state.aiProviders
+          .map(
+            (p) => `<div class="token-row">
+              <div>
+                <b>${esc(p.name)}</b>
+                <span class="pill ${p.workspace_id ? 'workspace' : 'learning'}">${p.workspace_id ? 'This project' : 'Team shared'}</span>
+                ${p.is_default ? '<span class="pill skill">Default</span>' : ''}
+                <div class="muted xs">${esc(p.provider_type)} · <code>${esc(p.model)}</code> · ${esc(p.base_url)}${p.api_key_hint ? ` · key <code>${esc(p.api_key_hint)}</code>` : ' · no key'}</div>
+              </div>
+              <button class="btn danger xs" data-del-ai="${esc(p.id)}">Remove</button>
+            </div>`,
+          )
+          .join('')
+      : '<p class="muted sm">No AI providers configured yet. Add your Anthropic, Gemini, OpenAI, OpenRouter, or local GPUStack/Ollama endpoint — or use Claude Code / Antigravity CLI via MCP.</p>';
+
+    list.querySelectorAll('[data-del-ai]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (!confirm('Remove this AI provider?')) return;
+        await api(
+          `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers/${encodeURIComponent(b.dataset.delAi)}`,
+          { method: 'DELETE' },
+        );
+        toast('AI provider removed');
+        await loadAiProviders();
+      });
+    });
+  }
+}
+
+function openAiProviderModal() {
+  if (!state.activeWorkspace) return;
+  const presets = state.aiPresets || {};
+  openModal(
+    'Add AI Provider / API Key',
+    `<form id="aiProvForm" class="stack sm">
+      <label><span>Provider Type</span>
+        <select name="provider_type" id="aiTypeSel">
+          <option value="anthropic">Anthropic (Claude API)</option>
+          <option value="gemini">Google Gemini API</option>
+          <option value="openai">OpenAI API</option>
+          <option value="openai-compatible">OpenAI-Compatible (OpenRouter / GPUStack / Ollama)</option>
+        </select>
+      </label>
+      <label><span>Label</span><input name="name" id="aiNameInp" required value="Anthropic Claude" placeholder="e.g. Claude Sonnet / Local GPUStack" /></label>
+      <label><span>Base URL</span><input name="base_url" id="aiBaseInp" value="https://api.anthropic.com" placeholder="https://api.anthropic.com or http://10.10.0.21/v1" /></label>
+      <label><span>Model ID</span><input name="model" id="aiModelInp" required value="claude-sonnet-4-5" placeholder="claude-sonnet-4-5 / gemini-2.5-flash / gpt-4.1-mini" /></label>
+      <label><span>API Key (encrypted at rest; optional for local Ollama/GPUStack)</span><input name="api_key" type="password" placeholder="sk-ant-... / AIza... / sk-..." /></label>
+      <label><span>Scope</span>
+        <select name="scope">
+          <option value="team">Team-wide (available across all projects)</option>
+          <option value="workspace">This project only (${esc(state.activeWorkspace.name)})</option>
+        </select>
+      </label>
+      <label class="toggle-chip" style="width:fit-content">
+        <input type="checkbox" name="is_default" checked />
+        <span>Set as default provider</span>
+      </label>
+      <button type="submit" class="btn primary">Save Encrypted Provider</button>
+    </form>`,
+    (body) => {
+      const defaults = {
+        anthropic: { name: 'Anthropic Claude', base: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
+        gemini: { name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
+        openai: { name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
+        'openai-compatible': { name: 'OpenRouter / Local LLM', base: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5' },
+      };
+      body.querySelector('#aiTypeSel').addEventListener('change', (e) => {
+        const d = presets[e.target.value] || defaults[e.target.value];
+        if (!d) return;
+        body.querySelector('#aiNameInp').value = d.label || d.name;
+        body.querySelector('#aiBaseInp').value = d.defaultBaseUrl || d.base;
+        body.querySelector('#aiModelInp').value = d.defaultModel || d.model;
+      });
+      body.querySelector('#aiProvForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        await api(
+          `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers`,
+          {
+            method: 'POST',
+            body: {
+              provider_type: fd.get('provider_type'),
+              name: fd.get('name'),
+              base_url: fd.get('base_url'),
+              model: fd.get('model'),
+              api_key: fd.get('api_key'),
+              scope: fd.get('scope'),
+              is_default: fd.get('is_default') === 'on',
+            },
+          },
+        );
+        closeModal();
+        await loadAiProviders();
+        toast('AI provider saved');
+      });
+    },
+  );
+}
+
 async function loadSlidesTab() {
   if (!state.activeWorkspace) return;
   const [brandRes, decksRes] = await Promise.all([
     api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`),
     api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks`),
+    loadAiProviders(),
   ]);
   state.brand = brandRes.brand;
   state.decks = decksRes.decks;
@@ -1273,6 +1403,99 @@ $('slideDelBtn').addEventListener('click', () => {
   renderSlideStudio();
 });
 
+$('slideAddAiKeyBtn').addEventListener('click', openAiProviderModal);
+$('connectAddAiKeyBtn').addEventListener('click', openAiProviderModal);
+
+document.querySelectorAll('[data-ai-quick]').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    $('slideAiPrompt').value = chip.dataset.aiQuick;
+    $('slideAiPrompt').focus();
+  });
+});
+
+$('slideAiRunBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace || !state.activeDeck) return;
+  const instruction = $('slideAiPrompt').value.trim();
+  if (!instruction) {
+    toast('Enter an instruction for the AI Co-Pilot');
+    return;
+  }
+  const providerId = $('slideAiProviderSelect').value || null;
+  if (!providerId && !state.aiProviders.length) {
+    openAiProviderModal();
+    return;
+  }
+  const btn = $('slideAiRunBtn');
+  const statusEl = $('slideAiStatus');
+  btn.disabled = true;
+  btn.textContent = 'Generating…';
+  statusEl.hidden = false;
+  statusEl.textContent = 'Sending Brand Kit, workspace rules, and slides to AI…';
+  try {
+    const res = await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/ai-iterate`,
+      {
+        method: 'POST',
+        body: {
+          providerId,
+          instruction,
+          scope: $('slideAiScope').value,
+          slideIndex: state.activeSlideIndex,
+        },
+      },
+    );
+    state.activeDeck = structuredClone(res.deck);
+    if (res.deck.slug === 'prepared-overview') state.preparedDeck = res.deck;
+    const idx = state.decks.findIndex((d) => d.id === res.deck.id);
+    if (idx !== -1) state.decks[idx] = res.deck;
+    renderSlideStudio();
+    statusEl.textContent = `${res.provider.name}: ${res.summary}`;
+    toast('Slides updated by AI');
+  } catch (err) {
+    statusEl.textContent = `Error: ${err.message}`;
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Run AI Co-Pilot';
+  }
+});
+
+$('slideCliHandoffBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace || !state.activeDeck) return;
+  const instruction = $('slideAiPrompt').value.trim();
+  const data = await api(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/cli-prompt`,
+    { method: 'POST', body: { instruction } },
+  );
+  openModal(
+    'Iterate with Claude Code / Antigravity CLI',
+    `<p class="muted sm">No extra API key needed — your CLI agent reads your Brand Kit & memories over MCP and saves slides straight back into Slide Studio via <code>save_deck</code>.</p>
+    <div class="stack xs">
+      <div class="row between"><label class="sm bold">Prompt (paste into Claude Code / Antigravity / Cursor)</label><button class="btn ghost xs" id="copyCliPrompt">Copy</button></div>
+      <pre class="code-box" id="cliPromptText">${esc(data.prompt)}</pre>
+    </div>
+    <div class="stack xs">
+      <div class="row between"><label class="sm bold">Claude Code One-Liner</label><button class="btn ghost xs" id="copyClaudeCmd">Copy</button></div>
+      <pre class="code-box" id="claudeCmdText">${esc(data.claudeCodeCmd)}</pre>
+    </div>
+    <div class="stack xs">
+      <div class="row between"><label class="sm bold">Antigravity CLI One-Liner</label><button class="btn ghost xs" id="copyAgyCmd">Copy</button></div>
+      <pre class="code-box" id="agyCmdText">${esc(data.antigravityCmd)}</pre>
+    </div>`,
+    (body) => {
+      const bindCopy = (btnId, srcId) => {
+        body.querySelector(btnId).addEventListener('click', async () => {
+          await navigator.clipboard.writeText(body.querySelector(srcId).textContent);
+          toast('Copied to clipboard');
+        });
+      };
+      bindCopy('#copyCliPrompt', '#cliPromptText');
+      bindCopy('#copyClaudeCmd', '#claudeCmdText');
+      bindCopy('#copyAgyCmd', '#agyCmdText');
+    },
+  );
+});
+
 $('saveDeckBtn').addEventListener('click', async () => {
   if (!state.activeWorkspace || !state.activeDeck) return;
   const { deck } = await api(
@@ -1339,7 +1562,11 @@ window.addEventListener('keydown', (e) => {
 // ---------------- TAB 5: CONNECT & ACCESS ----------------
 
 async function loadConnectTab() {
-  const [{ tokens }, { teams }] = await Promise.all([api('/api/v1/tokens'), api('/api/v1/teams')]);
+  const [{ tokens }, { teams }] = await Promise.all([
+    api('/api/v1/tokens'),
+    api('/api/v1/teams'),
+    loadAiProviders(),
+  ]);
   state.tokens = tokens;
   state.teams = teams;
 

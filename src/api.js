@@ -37,6 +37,15 @@ import {
   upsertBrand,
 } from './slides.js';
 import { downloadLogoToUploads, fetchBrandFromWebsite } from './brand-fetch.js';
+import {
+  PROVIDER_PRESETS,
+  buildCliHandoffPrompt,
+  createAiProvider,
+  deleteAiProvider,
+  iterateDeckWithAi,
+  listAiProviders,
+  updateAiProvider,
+} from './ai.js';
 import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
 
 export function buildProjectSnippets(publicUrl, workspace) {
@@ -588,6 +597,39 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         });
       }
 
+      // AI Providers (Bring-Your-Own API Keys: Anthropic, Gemini, OpenAI, GPUStack/Ollama)
+      if (sub === '/ai/providers' && method === 'GET') {
+        const providers = listAiProviders(db, { teamId: ws.team_id, workspaceId: ws.id });
+        return sendJson(res, 200, { providers, presets: PROVIDER_PRESETS });
+      }
+
+      if (sub === '/ai/providers' && method === 'POST') {
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const scopeWorkspaceId = body.scope === 'workspace' ? ws.id : null;
+        const provider = createAiProvider(db, config, user, {
+          teamId: ws.team_id,
+          workspaceId: scopeWorkspaceId,
+          payload: body,
+        });
+        return sendJson(res, 201, { provider });
+      }
+
+      const aiProvMatch = sub.match(/^\/ai\/providers\/([^/]+)$/);
+      if (aiProvMatch) {
+        const pid = decodeURIComponent(aiProvMatch[1]);
+        if (method === 'PATCH' || method === 'PUT') {
+          const body = await readJsonBody(req, config.maxBodyBytes);
+          const provider = updateAiProvider(db, config, ws.team_id, pid, body);
+          if (!provider) return sendJson(res, 404, { error: 'AI provider not found' });
+          return sendJson(res, 200, { provider });
+        }
+        if (method === 'DELETE') {
+          const ok = deleteAiProvider(db, ws.team_id, pid);
+          if (!ok) return sendJson(res, 404, { error: 'AI provider not found' });
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
       // Slide Decks
       if (sub === '/decks' && method === 'GET') {
         ensurePreparedDeck(db, ws, user);
@@ -603,6 +645,34 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         const body = await readJsonBody(req, config.maxBodyBytes);
         const deck = createDeck(db, ws.id, user, body);
         return sendJson(res, 201, { deck });
+      }
+
+      const deckAiMatch = sub.match(/^\/decks\/([^/]+)\/ai-iterate$/);
+      if (deckAiMatch && method === 'POST') {
+        const did = decodeURIComponent(deckAiMatch[1]);
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const result = await iterateDeckWithAi(db, config, ws, did, user, body, fetchImpl);
+        return sendJson(res, 200, result);
+      }
+
+      const deckCliMatch = sub.match(/^\/decks\/([^/]+)\/cli-prompt$/);
+      if (deckCliMatch && method === 'POST') {
+        const did = decodeURIComponent(deckCliMatch[1]);
+        const deck = getDeck(db, ws.id, did);
+        if (!deck) return sendJson(res, 404, { error: 'Deck not found' });
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const prompt = buildCliHandoffPrompt({
+          publicUrl: config.publicUrl,
+          workspace: ws,
+          deck,
+          instruction: body.instruction || '',
+        });
+        const escaped = prompt.replace(/'/g, "'\\''");
+        return sendJson(res, 200, {
+          prompt,
+          claudeCodeCmd: `claude '${escaped}'`,
+          antigravityCmd: `agy '${escaped}'`,
+        });
       }
 
       const deckExportMatch = sub.match(/^\/decks\/([^/]+)\/export\.html$/);

@@ -12,8 +12,8 @@ Built on **Node.js 24+ ESM** with **zero external npm dependencies** (`node:http
   - Tools: `list_workspaces`, `switch_workspace`, `get_context`, `search_learnings`, `save_learning`, `use_skill`, `edit_skill`, `finish_skill`, `get_brand`, `make_collateral`, `save_deck`.
 - **Team-Scoped Workspaces:** Group projects under teams; admins manage users and team membership.
 - **Interactive Memory Graph:** Zoomable force-directed visualization connecting workspaces, repos, learnings, always-follow rules, skills, shared tags, shared files, superseding history, brand kits, and slide decks.
-- **Project Brand Kit:** Website, tagline, logo upload, color palette with share proportions, typography, voice traits, and off-brand rules — automatically returned by `get_brand` and applied live in the Slide Studio.
-- **Marketing Slide Studio:** Create and iterate on multi-slide decks per project (`cover`, `bullets`, `two-col`, `metrics`, `quote`, `cta`), record iteration feedback (fed back to agents via `make_collateral`), present fullscreen, and export standalone HTML / print-to-PDF decks.
+- **Project Brand Kit:** Website, tagline, logo upload + **Auto-Fetch from Website** (extracts logos, colors, fonts, tagline), color palette with share proportions, typography, voice traits, and off-brand rules — automatically returned by `get_brand` and applied live to each workspace's **Always-Prepared Presentation**.
+- **Marketing Slide Studio & AI Slide Co-Pilot:** Create and iterate on multi-slide decks per project (`cover`, `bullets`, `two-col`, `metrics`, `quote`, `cta`), plug in your own **encrypted API keys** (**Anthropic Claude**, **Google Gemini**, **OpenAI**, **OpenRouter**, or local **GPUStack / Ollama**), or generate 1-click handoff commands for **Claude Code** / **Antigravity CLI** over MCP, present fullscreen, and export standalone HTML / print-to-PDF decks.
 
 ---
 

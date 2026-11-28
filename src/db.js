@@ -169,6 +169,23 @@ export function openDatabase(dbPath) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS ai_providers (
+      id TEXT PRIMARY KEY,
+      team_id TEXT REFERENCES teams(id) ON DELETE CASCADE,
+      workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      provider_type TEXT NOT NULL,
+      base_url TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL,
+      api_key_enc TEXT NOT NULL DEFAULT '',
+      api_key_hint TEXT NOT NULL DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ai_providers_team ON ai_providers(team_id, workspace_id);
     CREATE INDEX IF NOT EXISTS idx_activity_workspace ON activity(workspace_id, created_at DESC);
   `);
 
