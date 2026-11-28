@@ -211,6 +211,152 @@ export function deleteAiProvider(db, teamId, id) {
   return info.changes > 0;
 }
 
+const estimateTokens = (chars) => Math.ceil(Number(chars || 0) / 4);
+
+/** Records one AI call so `/usage` can show how much this workspace has used. */
+export function recordAiUsage(db, { workspaceId, provider, user, kind, promptChars, completionChars, durationMs, ok, error = '' }) {
+  db.prepare(
+    `INSERT INTO ai_usage (
+      id, workspace_id, provider_id, provider_name, model, user_id, kind,
+      tokens_in, tokens_out, duration_ms, ok, error, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(),
+    workspaceId,
+    provider?.id || null,
+    provider?.name || '',
+    provider?.model || '',
+    user?.id || null,
+    kind,
+    estimateTokens(promptChars),
+    estimateTokens(completionChars),
+    Math.round(durationMs || 0),
+    ok ? 1 : 0,
+    String(error || '').slice(0, 300),
+    nowIso(),
+  );
+}
+
+function usageWindow(db, workspaceId, sinceIso) {
+  const rows = db
+    .prepare(
+      `SELECT model, COUNT(*) AS calls, SUM(ok) AS ok_calls, SUM(tokens_in) AS tokens_in,
+              SUM(tokens_out) AS tokens_out, AVG(duration_ms) AS avg_ms
+       FROM ai_usage WHERE workspace_id = ? AND created_at >= ? GROUP BY model ORDER BY calls DESC`,
+    )
+    .all(workspaceId, sinceIso);
+  const by_model = rows.map((r) => ({
+    model: r.model,
+    calls: Number(r.calls),
+    failed: Number(r.calls) - Number(r.ok_calls || 0),
+    tokens_in: Number(r.tokens_in || 0),
+    tokens_out: Number(r.tokens_out || 0),
+    avg_seconds: Math.round(Number(r.avg_ms || 0) / 100) / 10,
+  }));
+  return {
+    calls: by_model.reduce((a, r) => a + r.calls, 0),
+    failed: by_model.reduce((a, r) => a + r.failed, 0),
+    tokens_in: by_model.reduce((a, r) => a + r.tokens_in, 0),
+    tokens_out: by_model.reduce((a, r) => a + r.tokens_out, 0),
+    by_model,
+  };
+}
+
+/** Usage this workspace has generated through Trail Hub (token counts are estimates: ~4 chars/token). */
+export function getLocalUsage(db, workspaceId) {
+  const now = Date.now();
+  return {
+    last_24h: usageWindow(db, workspaceId, new Date(now - 86_400_000).toISOString()),
+    last_7d: usageWindow(db, workspaceId, new Date(now - 7 * 86_400_000).toISOString()),
+    tokens_are_estimates: true,
+  };
+}
+
+function bridgeRoot(provider) {
+  // base_url looks like http://host.docker.internal:3411/agy/v1
+  return provider.base_url.replace(/\/+$/, '');
+}
+
+/** Models the provider can use. Local CLI bridges and OpenAI-style APIs expose GET /models. */
+export async function fetchProviderModels(provider, apiKey, fetchImpl = fetch) {
+  const fallback = [{ id: provider.model, label: provider.model }];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60_000);
+  try {
+    if (provider.provider_type === 'gemini') {
+      const r = await fetchImpl(
+        `${provider.base_url}/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+        { signal: controller.signal },
+      );
+      const data = await r.json().catch(() => ({}));
+      const list = (data.models || [])
+        .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+        .map((m) => ({ id: String(m.name || '').replace(/^models\//, ''), label: m.displayName || m.name }));
+      return list.length ? list : fallback;
+    }
+
+    const headers = {};
+    let url = `${bridgeRoot(provider)}/models`;
+    if (provider.provider_type === 'anthropic') {
+      url = `${provider.base_url}/v1/models`;
+      headers['x-api-key'] = apiKey;
+      headers['anthropic-version'] = '2023-06-01';
+    } else if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const r = await fetchImpl(url, { headers, signal: controller.signal });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
+    const list = (data.data || []).map((m) => ({
+      id: m.id,
+      label: m.label || m.display_name || m.id,
+      group: m.group || '',
+    }));
+    return list.length ? list : fallback;
+  } catch (err) {
+    const e = new Error(err?.name === 'AbortError' ? 'Timeout when listing models' : err.message);
+    e.fallback = fallback;
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Live quota — only the Antigravity CLI bridge reports this (same data as `/usage` in agy). */
+export async function fetchProviderQuota(provider, apiKey, fetchImpl = fetch, { refresh = false } = {}) {
+  if (provider.provider_type !== 'antigravity-cli') return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90_000);
+  try {
+    const r = await fetchImpl(`${bridgeRoot(provider)}/usage${refresh ? '?refresh=1' : ''}`, {
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      signal: controller.signal,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function getProviderForUser(db, workspace, providerId = null) {
+  return getRawProvider(db, workspace.team_id, workspace.id, providerId);
+}
+
+export function providerSecret(provider, config) {
+  return decryptSecret(provider.api_key_enc, config.sessionSecret);
+}
+
+/** Adds a pointer to /usage and /model when a failure looks like an exhausted quota. */
+function decorateQuotaError(err) {
+  const msg = String(err?.message || '');
+  if (/quota|limit|exhaust|resource_exhausted|\b429\b|rate/i.test(msg)) {
+    err.message = `${msg}\nKvoten verkar vara slut för den här modellen. Skriv /usage för att se kvot och /model <id> för att byta modell.`;
+  }
+  return err;
+}
+
 function getRawProvider(db, teamId, workspaceId, providerId = null) {
   if (providerId) {
     return (
@@ -450,15 +596,40 @@ Strictly obey the project's brand voice, off-brand rules, and always-follow guar
     user_instruction: cleanInstruction,
   };
 
-  const rawText = await callAiModel(
+  const iterUserPrompt = JSON.stringify(contextPayload, null, 2);
+  const iterStarted = Date.now();
+  let rawText;
+  try {
+    rawText = await callAiModel(
+      provider,
+      apiKey,
+      { systemPrompt, userPrompt: iterUserPrompt },
+      fetchImpl,
+    );
+  } catch (err) {
+    recordAiUsage(db, {
+      workspaceId: workspace.id,
+      provider,
+      user,
+      kind: 'iterate',
+      promptChars: systemPrompt.length + iterUserPrompt.length,
+      completionChars: 0,
+      durationMs: Date.now() - iterStarted,
+      ok: false,
+      error: err.message,
+    });
+    throw decorateQuotaError(err);
+  }
+  recordAiUsage(db, {
+    workspaceId: workspace.id,
     provider,
-    apiKey,
-    {
-      systemPrompt,
-      userPrompt: JSON.stringify(contextPayload, null, 2),
-    },
-    fetchImpl,
-  );
+    user,
+    kind: 'iterate',
+    promptChars: systemPrompt.length + iterUserPrompt.length,
+    completionChars: rawText.length,
+    durationMs: Date.now() - iterStarted,
+    ok: true,
+  });
 
   const parsed = extractJsonObject(rawText);
   if (!Array.isArray(parsed.slides) || !parsed.slides.length) {
@@ -685,7 +856,36 @@ ${JSON.stringify({
     { role: 'user', content: userMessage },
   ];
 
-  const rawText = await callAiModel(provider, apiKey, { systemPrompt, messages }, fetchImpl);
+  const chatPromptChars =
+    systemPrompt.length + messages.reduce((sum, m) => sum + String(m.content || '').length, 0);
+  const chatStarted = Date.now();
+  let rawText;
+  try {
+    rawText = await callAiModel(provider, apiKey, { systemPrompt, messages }, fetchImpl);
+  } catch (err) {
+    recordAiUsage(db, {
+      workspaceId: workspace.id,
+      provider,
+      user,
+      kind: 'chat',
+      promptChars: chatPromptChars,
+      completionChars: 0,
+      durationMs: Date.now() - chatStarted,
+      ok: false,
+      error: err.message,
+    });
+    throw decorateQuotaError(err);
+  }
+  recordAiUsage(db, {
+    workspaceId: workspace.id,
+    provider,
+    user,
+    kind: 'chat',
+    promptChars: chatPromptChars,
+    completionChars: rawText.length,
+    durationMs: Date.now() - chatStarted,
+    ok: true,
+  });
   const parsed = extractJsonObject(rawText);
   const replyText = String(parsed.reply || parsed.summary || 'Done!').trim();
   const thinkingText = String(parsed.thinking || '').trim();

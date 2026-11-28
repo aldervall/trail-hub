@@ -132,9 +132,78 @@ function runCommand(bin, args, { timeoutMs, env }) {
   });
 }
 
+/** Which quota bucket (as named by `/usage`) a model id draws from. */
+export function modelQuotaGroup(modelId) {
+  const id = String(modelId || '').toLowerCase();
+  if (id.startsWith('claude') || id.startsWith('gpt')) return 'Claude and GPT models';
+  return 'Gemini Models';
+}
+
+/** Parses `agy models` output: "<id>\t<label>" per line, after a "Fetching…" banner. */
+export function parseAgyModels(output) {
+  const out = [];
+  for (const line of String(output || '').split('\n')) {
+    const [id, ...rest] = line.replace(/\r/g, '').split('\t');
+    if (!id || /\s/.test(id.trim()) || !rest.length) continue;
+    const cleanId = id.trim();
+    out.push({
+      id: cleanId,
+      label: rest.join(' ').trim() || cleanId,
+      group: modelQuotaGroup(cleanId),
+    });
+  }
+  return out;
+}
+
+/**
+ * Parses `agy --print=/usage` output into groups:
+ * "<group>\t<Weekly|Five Hour> Limit Remaining\t<pct>%\t<ISO reset time>"
+ */
+export function parseAgyUsage(output) {
+  const groups = new Map();
+  for (const line of String(output || '').split('\n')) {
+    const cols = line.replace(/\r/g, '').split('\t');
+    if (cols.length < 3) continue;
+    const [group, metric, pctRaw, resetRaw] = cols.map((c) => c.trim());
+    const pct = Number.parseFloat(String(pctRaw).replace('%', ''));
+    if (!group || !Number.isFinite(pct)) continue;
+    const key = /five\s*hour/i.test(metric) ? 'five_hour' : /week/i.test(metric) ? 'weekly' : null;
+    if (!key) continue;
+    // `1970-01-01…` is how agy says "no reset time reported".
+    const resetsAt = resetRaw && !resetRaw.startsWith('1970-') ? resetRaw : null;
+    if (!groups.has(group)) groups.set(group, { group });
+    groups.get(group)[key] = { remaining_pct: pct, resets_at: resetsAt };
+  }
+  return [...groups.values()];
+}
+
 export function createBridgeServer(overrides = {}) {
   const config = { ...loadBridgeConfig(), ...overrides };
   const runner = overrides.runner || runCommand;
+  const cache = { models: null, usage: null };
+
+  async function getAgyModels(cfg, run) {
+    if (cache.models && Date.now() - cache.models.at < 5 * 60_000) return cache.models.data;
+    const out = await run(cfg.agyBin, ['models'], { timeoutMs: 45_000, env: process.env });
+    const data = parseAgyModels(out);
+    if (!data.length) throw new Error('agy returned no models (is the CLI signed in?)');
+    cache.models = { at: Date.now(), data };
+    return data;
+  }
+
+  async function getAgyUsage(cfg, run, { force = false } = {}) {
+    if (!force && cache.usage && Date.now() - cache.usage.at < 60_000) return cache.usage.data;
+    // Slash commands run in print mode; deliberately NOT passing --disable-slash-commands.
+    const out = await run(cfg.agyBin, ['--print-timeout=40s', '--print=/usage'], {
+      timeoutMs: 60_000,
+      env: process.env,
+    });
+    const groups = parseAgyUsage(out);
+    if (!groups.length) throw new Error('agy /usage returned no quota data');
+    const data = { groups, fetched_at: new Date().toISOString() };
+    cache.usage = { at: Date.now(), data };
+    return data;
+  }
 
   return createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -158,16 +227,49 @@ export function createBridgeServer(overrides = {}) {
       }
     }
 
-    if (req.method === 'GET' && (path === '/v1/models' || path === '/agy/v1/models' || path === '/claude/v1/models')) {
+    if (req.method === 'GET' && path === '/claude/v1/models') {
       return sendJson(res, 200, {
         object: 'list',
-        data: [
-          { id: config.defaultAgyModel, object: 'model', owned_by: 'antigravity-cli' },
-          { id: 'gemini-4-neon-high', object: 'model', owned_by: 'antigravity-cli' },
-          { id: 'gemini-4-hydrogen-medium', object: 'model', owned_by: 'antigravity-cli' },
-          { id: config.defaultClaudeModel, object: 'model', owned_by: 'claude-code' },
-        ],
+        data: ['sonnet', 'opus', 'haiku'].map((id) => ({
+          id,
+          label: `Claude ${id[0].toUpperCase()}${id.slice(1)}`,
+          object: 'model',
+          owned_by: 'claude-code',
+        })),
       });
+    }
+
+    if (req.method === 'GET' && (path === '/v1/models' || path === '/agy/v1/models')) {
+      try {
+        const models = await getAgyModels(config, runner);
+        return sendJson(res, 200, {
+          object: 'list',
+          data: models.map((m) => ({
+            id: m.id,
+            label: m.label,
+            group: m.group,
+            object: 'model',
+            owned_by: 'antigravity-cli',
+          })),
+        });
+      } catch (err) {
+        return sendJson(res, 502, { error: { message: err.message || 'Could not list agy models' } });
+      }
+    }
+
+    // Same data as `/usage` (alias `/quota`) inside the agy TUI.
+    if (req.method === 'GET' && (path === '/agy/v1/usage' || path === '/v1/usage')) {
+      try {
+        const force = url.searchParams.get('refresh') === '1';
+        const usage = await getAgyUsage(config, runner, { force });
+        return sendJson(res, 200, usage);
+      } catch (err) {
+        return sendJson(res, 502, { error: { message: err.message || 'Could not read agy usage' } });
+      }
+    }
+
+    if (req.method === 'GET' && path === '/claude/v1/usage') {
+      return sendJson(res, 200, { groups: [], fetched_at: new Date().toISOString() });
     }
 
     const isChat =
@@ -227,6 +329,7 @@ export function createBridgeServer(overrides = {}) {
         });
       }
 
+      cache.usage = null; // a completion changes remaining quota; re-read on next /usage
       return sendJson(res, 200, {
         id: `cli-${Date.now()}`,
         object: 'chat.completion',

@@ -210,6 +210,24 @@ export function openDatabase(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_media_assets_ws ON media_assets(workspace_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS ai_usage (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+      provider_id TEXT,
+      provider_name TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL DEFAULT 'chat',
+      tokens_in INTEGER NOT NULL DEFAULT 0,
+      tokens_out INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      ok INTEGER NOT NULL DEFAULT 1,
+      error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ai_usage_ws ON ai_usage(workspace_id, created_at DESC);
   `);
 
   // Safe idempotent column migrations for existing trail.db files

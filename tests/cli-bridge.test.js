@@ -1,6 +1,12 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createBridgeServer, flattenMessagesToPrompt } from '../scripts/cli-bridge.js';
+import {
+  createBridgeServer,
+  flattenMessagesToPrompt,
+  modelQuotaGroup,
+  parseAgyModels,
+  parseAgyUsage,
+} from '../scripts/cli-bridge.js';
 
 describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
   let server;
@@ -15,6 +21,22 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
       defaultAgyModel: 'gemini-4-neon-medium',
       runner: async (bin, args) => {
         lastCall = { bin, args };
+        if (args[0] === 'models') {
+          return [
+            'Fetching available models...',
+            'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
+            'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
+            'gpt-oss-120b-medium\tGPT OSS 120B (Medium)',
+          ].join('\n');
+        }
+        if (args.includes('--print=/usage')) {
+          return [
+            'Gemini Models\tWeekly Limit Remaining\t69%\t2026-12-04T08:10:14Z',
+            'Gemini Models\tFive Hour Limit Remaining\t0%\t2026-11-28T21:48:24Z',
+            'Claude and GPT models\tWeekly Limit Remaining\t81%\t1970-01-01T00:00:00Z',
+            'Claude and GPT models\tFive Hour Limit Remaining\t63%\t1970-01-01T00:00:00Z',
+          ].join('\n');
+        }
         return JSON.stringify({
           reply: `Executed via ${bin}`,
           slides: [{ layout: 'cover', title: 'CLI Generated Cover' }],
@@ -91,5 +113,48 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     ]);
     assert.ok(p.includes('[SYSTEM INSTRUCTIONS]'));
     assert.ok(p.includes('[PREVIOUS ASSISTANT REPLY]'));
+  });
+
+  it('lists real agy models (like /model) grouped by quota bucket', async () => {
+    const res = await fetch(`${baseUrl}/agy/v1/models`, {
+      headers: { Authorization: 'Bearer bridge-secret-123' },
+    });
+    assert.equal(res.status, 200);
+    const { data } = await res.json();
+    assert.deepEqual(
+      data.map((m) => m.id),
+      ['gemini-4-neon-medium', 'claude-sonnet-5-5-medium', 'gpt-oss-120b-medium'],
+    );
+    assert.equal(data[0].group, 'Gemini Models');
+    assert.equal(data[1].group, 'Claude and GPT models');
+    assert.equal(data[2].group, 'Claude and GPT models');
+    assert.equal(data[1].label, 'Claude Sonnet 5.5 (Medium)');
+  });
+
+  it('exposes agy /usage quota (5h + weekly) and runs it with slash commands enabled', async () => {
+    const res = await fetch(`${baseUrl}/agy/v1/usage`, {
+      headers: { Authorization: 'Bearer bridge-secret-123' },
+    });
+    assert.equal(res.status, 200);
+    const usage = await res.json();
+    assert.ok(!lastCall.args.includes('--disable-slash-commands'));
+    const gemini = usage.groups.find((g) => g.group === 'Gemini Models');
+    assert.equal(gemini.five_hour.remaining_pct, 0);
+    assert.equal(gemini.weekly.remaining_pct, 69);
+    assert.equal(gemini.weekly.resets_at, '2026-12-04T08:10:14Z');
+    const claude = usage.groups.find((g) => g.group === 'Claude and GPT models');
+    assert.equal(claude.five_hour.remaining_pct, 63);
+    assert.equal(claude.five_hour.resets_at, null); // 1970 epoch means "no reset reported"
+
+    const unauth = await fetch(`${baseUrl}/agy/v1/usage`);
+    assert.equal(unauth.status, 401);
+  });
+
+  it('maps models to quota buckets and parses raw agy output', () => {
+    assert.equal(modelQuotaGroup('gemini-3.8-flash-low'), 'Gemini Models');
+    assert.equal(modelQuotaGroup('claude-opus-5-5-high'), 'Claude and GPT models');
+    assert.equal(modelQuotaGroup('gpt-oss-120b-medium'), 'Claude and GPT models');
+    assert.equal(parseAgyModels('Fetching available models...\n').length, 0);
+    assert.equal(parseAgyUsage('garbage\nGemini Models\tWeekly Limit Remaining\t50%\t').length, 1);
   });
 });

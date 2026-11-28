@@ -49,9 +49,14 @@ import {
   clearDeckChat,
   createAiProvider,
   deleteAiProvider,
+  fetchProviderModels,
+  fetchProviderQuota,
+  getLocalUsage,
+  getProviderForUser,
   iterateDeckWithAi,
   listAiProviders,
   listDeckChat,
+  providerSecret,
   updateAiProvider,
 } from './ai.js';
 import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
@@ -693,6 +698,49 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         const ok = deleteMediaAsset(db, ws.id, decodeURIComponent(mediaIdMatch[1]));
         if (!ok) return sendJson(res, 404, { error: 'Media asset not found' });
         return sendJson(res, 200, { ok: true });
+      }
+
+      // `/model` — models the provider offers (for the CLI bridge this is `agy models`)
+      if (sub === '/ai/models' && method === 'GET') {
+        const provider = getProviderForUser(db, ws, url.searchParams.get('providerId') || null);
+        if (!provider) return sendJson(res, 404, { error: 'No AI provider configured' });
+        try {
+          const models = await fetchProviderModels(provider, providerSecret(provider, config), fetchImpl);
+          return sendJson(res, 200, {
+            provider: { id: provider.id, name: provider.name, type: provider.provider_type },
+            current: provider.model,
+            models,
+          });
+        } catch (err) {
+          return sendJson(res, 200, {
+            provider: { id: provider.id, name: provider.name, type: provider.provider_type },
+            current: provider.model,
+            models: err.fallback || [{ id: provider.model, label: provider.model }],
+            warning: err.message,
+          });
+        }
+      }
+
+      // `/usage` — live quota (agy only) plus what this workspace has used through Trail Hub
+      if (sub === '/ai/usage' && method === 'GET') {
+        const provider = getProviderForUser(db, ws, url.searchParams.get('providerId') || null);
+        const local = getLocalUsage(db, ws.id);
+        if (!provider) return sendJson(res, 200, { provider: null, quota: null, local });
+        let quota = null;
+        let quotaError = null;
+        try {
+          quota = await fetchProviderQuota(provider, providerSecret(provider, config), fetchImpl, {
+            refresh: url.searchParams.get('refresh') === '1',
+          });
+        } catch (err) {
+          quotaError = err.message;
+        }
+        return sendJson(res, 200, {
+          provider: { id: provider.id, name: provider.name, type: provider.provider_type, model: provider.model },
+          quota,
+          quota_error: quotaError,
+          local,
+        });
       }
 
       // Slide Decks

@@ -321,6 +321,10 @@
                   <select id="slideAiProviderSelect" class="input sm flex-1" aria-label="AI provider"></select>
                   <button id="slideAddAiKeyBtn" class="btn ghost xs" type="button" title="Add AI API key">+ Key</button>
                 </div>
+                <div class="row gap-xs">
+                  <button id="slideModelPill" class="model-pill flex-1" type="button" title="Klicka för /model — byt modell"></button>
+                  <button id="slideUsagePill" class="usage-pill" type="button" title="Klicka för /usage — kvot och förbrukning">/usage</button>
+                </div>
                 <div class="row between gap-xs">
                   <select id="slideAiScope" class="input sm" aria-label="AI edit scope">
                     <option value="deck">Whole deck</option>
@@ -336,12 +340,13 @@
 
               <div id="slideChatMessages" class="chat-messages"></div>
 
+              <div id="slashHint" class="slash-hint" hidden></div>
               <div class="chat-composer">
                 <label class="btn ghost sm file-btn" title="Ladda upp skärmdump/bild till projektets bildbank (eller klistra in med Ctrl+V)">
                   📷
                   <input id="chatMediaFile" type="file" accept="image/*" hidden />
                 </label>
-                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Skriv vad du vill ändra… (Enter skickar, Ctrl+V klistrar in skärmdump)"></textarea>
+                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Skriv vad du vill ändra… (/model, /usage, /help)"></textarea>
                 <button id="slideAiRunBtn" class="btn primary sm" type="button">Send</button>
               </div>
             </div>

@@ -20,6 +20,8 @@ const state = {
   deckChatMessages: [],
   deckUndoSlides: null,
   slideRightTab: 'chat',
+  chatNotes: [],
+  aiQuota: null,
   aiProviders: [],
   aiPresets: {},
   tokens: [],
@@ -990,6 +992,7 @@ async function loadAiProviders() {
   state.aiProviders = providers || [];
   state.aiPresets = presets || {};
   renderAiProviderControls();
+  refreshQuotaPill();
 }
 
 function renderAiProviderControls() {
@@ -1006,6 +1009,8 @@ function renderAiProviderControls() {
         .join('');
     }
   }
+  renderModelPill();
+  renderUsagePill();
 
   const list = $('aiProvidersList');
   if (list) {
@@ -1134,6 +1139,7 @@ async function loadSlidesTab() {
 }
 
 async function loadDeckChat() {
+  state.chatNotes = [];
   if (!state.activeWorkspace || !state.activeDeck) {
     state.deckChatMessages = [];
     renderDeckChat();
@@ -1164,7 +1170,7 @@ function renderDeckChat(pendingState = null) {
   $('slideChatUndoBtn').hidden = !state.deckUndoSlides;
 
   const msgs = state.deckChatMessages || [];
-  if (!msgs.length && !pendingState) {
+  if (!msgs.length && !pendingState && !state.chatNotes.length) {
     el.innerHTML = `<div class="chat-empty">
       <div class="bold sm">Chatta direkt med AI om denna presentation</div>
       <p class="muted xs">Be AI:n ändra rubriker, skriva om på svenska/engelska, lägga till slides eller bolla upplägg — ditt Brand Kit och projektets regler följer alltid med.</p>
@@ -1234,6 +1240,8 @@ function renderDeckChat(pendingState = null) {
     </div>`;
   });
 
+  for (const note of state.chatNotes) renderedMsgs.push(renderChatNote(note));
+
   if (pendingState) {
     renderedMsgs.push(
       `<div class="chat-msg user"><div>${esc(pendingState.message)}</div></div>`,
@@ -1248,6 +1256,7 @@ function renderDeckChat(pendingState = null) {
   }
 
   el.innerHTML = renderedMsgs.join('');
+  bindChatNoteHandlers(el);
   el.querySelectorAll('[data-jump-slide]').forEach((b) => {
     b.addEventListener('click', () => {
       const idx = Number(b.dataset.jumpSlide);
@@ -1642,10 +1651,376 @@ $('connectAddAiKeyBtn').addEventListener('click', openAiProviderModal);
 $('slideTabChatBtn').addEventListener('click', () => setSlideRightTab('chat'));
 $('slideTabEditBtn').addEventListener('click', () => setSlideRightTab('edit'));
 
+// ---------------- SLASH COMMANDS (/model, /usage, /help, /clear) — mirrors the agy CLI ----------------
+
+const SLASH_COMMANDS = [
+  { cmd: '/model', hint: 'visa och byt modell' },
+  { cmd: '/usage', hint: 'kvot och förbrukning' },
+  { cmd: '/help', hint: 'alla kommandon' },
+  { cmd: '/clear', hint: 'rensa chatten' },
+];
+
+function quotaGroupFor(modelId) {
+  const id = String(modelId || '').toLowerCase();
+  return id.startsWith('claude') || id.startsWith('gpt') ? 'Claude and GPT models' : 'Gemini Models';
+}
+
+function selectedProvider() {
+  const id = $('slideAiProviderSelect')?.value;
+  return state.aiProviders.find((p) => p.id === id) || state.aiProviders[0] || null;
+}
+
+function pctClass(p) {
+  return p <= 0 ? 'out' : p < 25 ? 'low' : 'ok';
+}
+
+function fmtReset(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms)) return '';
+  if (ms <= 0) return 'återställs nu';
+  const m = Math.round(ms / 60000);
+  if (m < 90) return `återställs om ${m} min`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `återställs om ${h} h`;
+  return `återställs om ${Math.round(h / 24)} dygn`;
+}
+
+function renderModelPill() {
+  const pill = $('slideModelPill');
+  if (!pill) return;
+  const p = selectedProvider();
+  pill.textContent = p ? `⚙ ${p.model}` : '⚙ ingen modell';
+  pill.title = p ? `${p.name} — klicka för /model` : 'Lägg till en AI-nyckel först';
+}
+
+function renderUsagePill() {
+  const pill = $('slideUsagePill');
+  if (!pill) return;
+  pill.classList.remove('ok', 'low', 'out');
+  pill.textContent = '/usage';
+  const p = selectedProvider();
+  const g = p && state.aiQuota?.groups?.find((x) => x.group === quotaGroupFor(p.model));
+  const five = g?.five_hour?.remaining_pct;
+  if (typeof five !== 'number') return;
+  pill.textContent = `5h ${Math.round(five)}%`;
+  pill.classList.add(pctClass(five));
+  pill.title = `Kvot kvar (${g.group}): 5h ${Math.round(five)}%${g.weekly ? `, vecka ${Math.round(g.weekly.remaining_pct)}%` : ''} — klicka för /usage`;
+}
+
+async function refreshQuotaPill() {
+  const p = selectedProvider();
+  if (!state.activeWorkspace || !p || p.provider_type !== 'antigravity-cli') {
+    state.aiQuota = null;
+    renderUsagePill();
+    return;
+  }
+  try {
+    const data = await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/usage?providerId=${encodeURIComponent(p.id)}`,
+    );
+    state.aiQuota = data.quota || null;
+  } catch {
+    state.aiQuota = null;
+  }
+  renderUsagePill();
+}
+
+function quotaBar(label, win) {
+  if (!win) return '';
+  const pct = Math.max(0, Math.min(100, Math.round(win.remaining_pct)));
+  const cls = pctClass(pct);
+  const reset = fmtReset(win.resets_at);
+  return `<div class="quota-row">
+    <div class="quota-head"><span>${esc(label)}</span><span>${pct}% kvar${reset ? ` · <span class="muted">${esc(reset)}</span>` : ''}</span></div>
+    <div class="quota-bar"><i class="${cls}" style="width:${pct}%"></i></div>
+  </div>`;
+}
+
+function renderChatNote(n) {
+  if (n.type === 'cmd') {
+    return `<div class="chat-msg user"><div>${esc(n.text)}</div></div>`;
+  }
+  if (n.type === 'loading') {
+    return `<div class="chat-note"><div class="chat-live-step active"><span class="pulse-dot"></span> ${esc(n.text)}</div></div>`;
+  }
+  if (n.type === 'info') {
+    return `<div class="chat-note"><div>${esc(n.text)}</div></div>`;
+  }
+  if (n.type === 'help') {
+    return `<div class="chat-note">
+      <h5>Kommandon</h5>
+      ${SLASH_COMMANDS.map(
+        (c) => `<button type="button" class="model-option" data-run-slash="${esc(c.cmd)}"><span>${esc(c.cmd)}</span><span class="mo-label">${esc(c.hint)}</span></button>`,
+      ).join('')}
+      <div class="note-sub">/model &lt;id eller nummer&gt; byter direkt. /usage visar riktig kvot från Antigravity CLI.</div>
+    </div>`;
+  }
+  if (n.type === 'models') {
+    const d = n.data;
+    const groups = new Map();
+    d.models.forEach((m, i) => {
+      const g = m.group || 'Modeller';
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push({ ...m, num: i + 1 });
+    });
+    const body = [...groups.entries()]
+      .map(([g, list]) => {
+        const q = state.aiQuota?.groups?.find((x) => x.group === g)?.five_hour;
+        const quota = q ? ` · 5h ${Math.round(q.remaining_pct)}% kvar` : '';
+        return `<div class="model-group-title">${esc(g)}${esc(quota)}</div>${list
+          .map(
+            (m) => `<button type="button" class="model-option${m.id === d.current ? ' current' : ''}" data-set-model="${esc(m.id)}">
+              <span>${m.num}. ${esc(m.id)}${m.id === d.current ? ' ✓' : ''}</span>
+              <span class="mo-label">${esc(m.label !== m.id ? m.label : '')}</span>
+            </button>`,
+          )
+          .join('')}`;
+      })
+      .join('');
+    return `<div class="chat-note">
+      <h5>/model · ${esc(d.provider.name)}</h5>
+      <div class="note-sub">Nuvarande: <b>${esc(d.current)}</b>. Klicka för att byta, eller skriv /model &lt;nummer&gt;.</div>
+      ${body}
+      ${d.warning ? `<div class="note-sub">Kunde inte läsa hela listan: ${esc(d.warning)}</div>` : ''}
+    </div>`;
+  }
+  if (n.type === 'usage') {
+    const d = n.data;
+    const activeGroup = d.provider ? quotaGroupFor(d.provider.model) : '';
+    let quotaHtml = '';
+    if (d.quota?.groups?.length) {
+      quotaHtml = d.quota.groups
+        .map(
+          (g) => `<div class="stack xs">
+            <div class="model-group-title">${esc(g.group)}${g.group === activeGroup ? ' · aktiv' : ''}</div>
+            ${quotaBar('5 timmar', g.five_hour)}
+            ${quotaBar('Vecka', g.weekly)}
+          </div>`,
+        )
+        .join('');
+    } else if (d.provider && d.provider.type !== 'antigravity-cli') {
+      quotaHtml = '<div class="note-sub">Live-kvot finns bara för Antigravity CLI. Nedan visas förbrukning via Trail Hub.</div>';
+    } else if (d.quota_error) {
+      quotaHtml = `<div class="note-sub">Kunde inte läsa kvot: ${esc(d.quota_error)}</div>`;
+    }
+
+    const active = d.quota?.groups?.find((g) => g.group === activeGroup);
+    let warn = '';
+    if (active?.five_hour && active.five_hour.remaining_pct <= 0) {
+      const alt = activeGroup === 'Gemini Models' ? 'claude-sonnet-5-5-medium' : 'gemini-4-neon-medium';
+      warn = `<div class="chat-note" style="border-color:rgba(229,83,75,.5);background:rgba(229,83,75,.1)">
+        5-timmarskvoten är slut för ${esc(activeGroup)}${active.five_hour.resets_at ? ` (${esc(fmtReset(active.five_hour.resets_at))})` : ''}.
+        Byt modell med <b>/model ${esc(alt)}</b>.
+        <button type="button" class="model-option" data-set-model="${esc(alt)}"><span>Byt till ${esc(alt)}</span></button>
+      </div>`;
+    }
+
+    const w = (label, x) => `<tr><td>${label}</td><td>${x.calls}</td><td>${x.failed}</td><td>≈${x.tokens_in.toLocaleString('sv-SE')}</td><td>≈${x.tokens_out.toLocaleString('sv-SE')}</td></tr>`;
+    const byModel = (d.local.last_24h.by_model || [])
+      .map((m) => `<tr><td>${esc(m.model)}</td><td>${m.calls}</td><td>${m.failed}</td><td>≈${m.tokens_in.toLocaleString('sv-SE')}</td><td>${m.avg_seconds}s</td></tr>`)
+      .join('');
+    return `<div class="chat-note">
+      <h5>/usage${d.provider ? ` · ${esc(d.provider.name)} · ${esc(d.provider.model)}` : ''}</h5>
+      ${quotaHtml}
+      ${warn}
+      <div class="model-group-title">Förbrukning via Trail Hub (detta projekt)</div>
+      <table class="usage-table">
+        <tr><th></th><th>Anrop</th><th>Fel</th><th>Tokens in</th><th>Tokens ut</th></tr>
+        ${w('24 h', d.local.last_24h)}${w('7 dagar', d.local.last_7d)}
+      </table>
+      ${byModel ? `<table class="usage-table"><tr><th>Modell (24 h)</th><th>Anrop</th><th>Fel</th><th>Tokens in</th><th>Snitt</th></tr>${byModel}</table>` : ''}
+      <div class="note-sub">Tokens är uppskattningar (≈4 tecken per token).</div>
+    </div>`;
+  }
+  return '';
+}
+
+function bindChatNoteHandlers(el) {
+  el.querySelectorAll('[data-set-model]').forEach((b) => {
+    b.addEventListener('click', () => setProviderModel(b.dataset.setModel));
+  });
+  el.querySelectorAll('[data-run-slash]').forEach((b) => {
+    b.addEventListener('click', () => handleSlashCommand(b.dataset.runSlash));
+  });
+}
+
+function pushChatNote(note) {
+  note.id = `${Date.now()}-${Math.random()}`;
+  state.chatNotes.push(note);
+  renderDeckChat();
+  return note.id;
+}
+
+function replaceChatNote(id, note) {
+  const i = state.chatNotes.findIndex((n) => n.id === id);
+  note.id = id;
+  if (i === -1) state.chatNotes.push(note);
+  else state.chatNotes[i] = note;
+  renderDeckChat();
+}
+
+async function setProviderModel(modelId) {
+  const p = selectedProvider();
+  if (!p || !state.activeWorkspace) return;
+  if (p.model === modelId) {
+    pushChatNote({ type: 'info', text: `${modelId} är redan aktiv.` });
+    return;
+  }
+  try {
+    await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers/${encodeURIComponent(p.id)}`,
+      { method: 'PATCH', body: { model: modelId } },
+    );
+    const keep = p.id;
+    p.model = modelId;
+    renderAiProviderControls();
+    $('slideAiProviderSelect').value = keep;
+    renderModelPill();
+    pushChatNote({ type: 'info', text: `Bytte modell till ${modelId} (${p.name}). Nästa meddelande använder den.` });
+    refreshQuotaPill();
+  } catch (err) {
+    pushChatNote({ type: 'info', text: `Kunde inte byta modell: ${err.message}` });
+  }
+}
+
+async function loadModelsNote(filterText = '') {
+  const p = selectedProvider();
+  const id = pushChatNote({ type: 'loading', text: 'Hämtar modeller…' });
+  try {
+    const data = await api(
+      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/models?providerId=${encodeURIComponent(p.id)}`,
+    );
+    state.lastModelList = data;
+    if (filterText) {
+      const q = filterText.toLowerCase();
+      const hits = data.models.filter((m) => m.id.toLowerCase().includes(q) || String(m.label).toLowerCase().includes(q));
+      replaceChatNote(id, { type: 'models', data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? data.warning : `Ingen modell matchade "${filterText}"` } });
+      return;
+    }
+    replaceChatNote(id, { type: 'models', data });
+  } catch (err) {
+    replaceChatNote(id, { type: 'info', text: `Kunde inte hämta modeller: ${err.message}` });
+  }
+}
+
+async function handleSlashCommand(raw) {
+  const [cmdRaw, ...rest] = raw.trim().split(/\s+/);
+  const cmd = cmdRaw.toLowerCase();
+  const arg = rest.join(' ').trim();
+  pushChatNote({ type: 'cmd', text: raw.trim() });
+
+  if (cmd === '/help' || cmd === '/?') {
+    pushChatNote({ type: 'help' });
+    return;
+  }
+  if (cmd === '/clear') {
+    $('slideChatClearBtn').click();
+    return;
+  }
+
+  const p = selectedProvider();
+  if (!p) {
+    pushChatNote({ type: 'info', text: 'Ingen AI-leverantör ännu. Klicka på + Key först.' });
+    openAiProviderModal();
+    return;
+  }
+
+  if (cmd === '/usage' || cmd === '/quota') {
+    const id = pushChatNote({ type: 'loading', text: 'Läser kvot och förbrukning…' });
+    try {
+      const data = await api(
+        `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/usage?providerId=${encodeURIComponent(p.id)}${arg === 'refresh' ? '&refresh=1' : ''}`,
+      );
+      state.aiQuota = data.quota || null;
+      renderUsagePill();
+      replaceChatNote(id, { type: 'usage', data });
+    } catch (err) {
+      replaceChatNote(id, { type: 'info', text: `Kunde inte läsa usage: ${err.message}` });
+    }
+    return;
+  }
+
+  if (cmd === '/model') {
+    if (!arg) {
+      await loadModelsNote();
+      return;
+    }
+    const id = pushChatNote({ type: 'loading', text: 'Slår upp modell…' });
+    try {
+      const data = await api(
+        `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/models?providerId=${encodeURIComponent(p.id)}`,
+      );
+      state.chatNotes = state.chatNotes.filter((n) => n.id !== id);
+      let target = null;
+      if (/^\d+$/.test(arg)) target = data.models[Number(arg) - 1] || null;
+      if (!target) target = data.models.find((m) => m.id.toLowerCase() === arg.toLowerCase()) || null;
+      if (!target) {
+        const q = arg.toLowerCase();
+        const hits = data.models.filter((m) => m.id.toLowerCase().includes(q) || String(m.label).toLowerCase().includes(q));
+        if (hits.length === 1) target = hits[0];
+        else {
+          pushChatNote({
+            type: 'models',
+            data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? `${hits.length} modeller matchar "${arg}" — välj en.` : `Ingen modell matchade "${arg}".` },
+          });
+          return;
+        }
+      }
+      await setProviderModel(target.id);
+    } catch (err) {
+      replaceChatNote(id, { type: 'info', text: `Kunde inte byta modell: ${err.message}` });
+    }
+    return;
+  }
+
+  pushChatNote({ type: 'info', text: `Okänt kommando ${cmd}. Skriv /help för alla kommandon.` });
+}
+
+function updateSlashHint() {
+  const hint = $('slashHint');
+  const text = $('slideAiPrompt').value;
+  if (!text.startsWith('/') || /\s/.test(text)) {
+    hint.hidden = true;
+    return;
+  }
+  const hits = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(text.toLowerCase()));
+  if (!hits.length) {
+    hint.hidden = true;
+    return;
+  }
+  hint.innerHTML = hits
+    .map((c) => `<button type="button" class="slash-chip" data-hint-cmd="${esc(c.cmd)}">${esc(c.cmd)}<small>${esc(c.hint)}</small></button>`)
+    .join('');
+  hint.hidden = false;
+  hint.querySelectorAll('[data-hint-cmd]').forEach((b) => {
+    b.addEventListener('click', () => {
+      $('slideAiPrompt').value = '';
+      updateSlashHint();
+      handleSlashCommand(b.dataset.hintCmd);
+    });
+  });
+}
+
+$('slideAiPrompt').addEventListener('input', updateSlashHint);
+$('slideModelPill').addEventListener('click', () => handleSlashCommand('/model'));
+$('slideUsagePill').addEventListener('click', () => handleSlashCommand('/usage'));
+$('slideAiProviderSelect').addEventListener('change', () => {
+  renderModelPill();
+  refreshQuotaPill();
+});
+
 async function sendSlideChat() {
   if (!state.activeWorkspace || !state.activeDeck) return;
   const message = $('slideAiPrompt').value.trim();
   if (!message) return;
+
+  if (message.startsWith('/')) {
+    $('slideAiPrompt').value = '';
+    updateSlashHint();
+    await handleSlashCommand(message);
+    return;
+  }
 
   const providerId = $('slideAiProviderSelect').value || null;
   if (!providerId && !state.aiProviders.length) {
@@ -1729,6 +2104,7 @@ async function sendSlideChat() {
     btn.disabled = false;
     btn.textContent = 'Send';
     $('slideAiPrompt').focus();
+    refreshQuotaPill();
   }
 }
 
@@ -1797,13 +2173,19 @@ $('slideChatUndoBtn').addEventListener('click', async () => {
 
 $('slideChatClearBtn').addEventListener('click', async () => {
   if (!state.activeWorkspace || !state.activeDeck) return;
-  if (!state.deckChatMessages.length) return;
+  if (!state.deckChatMessages.length) {
+    // Only local command output (/model, /usage…) on screen — just clear that.
+    state.chatNotes = [];
+    renderDeckChat();
+    return;
+  }
   if (!confirm('Rensa chatthistoriken för denna presentation?')) return;
   await api(
     `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
     { method: 'DELETE' },
   );
   state.deckChatMessages = [];
+  state.chatNotes = [];
   renderDeckChat();
   toast('Chatten rensad');
 });

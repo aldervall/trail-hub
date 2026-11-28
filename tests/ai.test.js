@@ -21,6 +21,34 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
       const u = String(url);
       const body = opts.body ? JSON.parse(opts.body) : {};
       lastAiRequest = { url: u, headers: opts.headers || {}, body };
+      const json = (data, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+
+      // Antigravity CLI bridge: `agy models` and `/usage`
+      if (u.endsWith('/agy/v1/models')) {
+        return json({
+          object: 'list',
+          data: [
+            { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', group: 'Gemini Models' },
+            { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)', group: 'Claude and GPT models' },
+          ],
+        });
+      }
+      if (u.includes('/agy/v1/usage')) {
+        return json({
+          groups: [
+            {
+              group: 'Gemini Models',
+              five_hour: { remaining_pct: 0, resets_at: '2026-11-28T21:48:24Z' },
+              weekly: { remaining_pct: 69, resets_at: '2026-12-04T08:10:14Z' },
+            },
+          ],
+          fetched_at: '2026-11-28T21:00:00Z',
+        });
+      }
+      if (body.model === 'quota-out-model') {
+        return json({ error: { message: 'RESOURCE_EXHAUSTED: quota exceeded' } }, 429);
+      }
 
       if (u.includes('/v1/messages')) {
         const lastMsg = (body.messages || []).at(-1)?.content || '';
@@ -318,5 +346,73 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
     }
     assert.equal(job.status, 'done');
     assert.ok(job.result.reply.includes('slide 2'));
+  });
+
+  it('backs /model and /usage: real agy models + quota, usage tracking, model switch, quota-error hint', async () => {
+    const auth = { Cookie: cookie, 'Content-Type': 'application/json' };
+    const base = `${baseUrl}/api/v1/workspaces/${wsSlug}`;
+
+    const created = await fetch(`${base}/ai/providers`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        name: 'Antigravity CLI (nial)',
+        provider_type: 'antigravity-cli',
+        base_url: 'http://host.docker.internal:3411/agy/v1',
+        model: 'gemini-4-neon-medium',
+        api_key: 'brg_test_token',
+        scope: 'workspace',
+      }),
+    });
+    const agy = (await created.json()).provider;
+
+    // /model — models come from the bridge (`agy models`)
+    const models = await (await fetch(`${base}/ai/models?providerId=${agy.id}`, { headers: auth })).json();
+    assert.equal(models.current, 'gemini-4-neon-medium');
+    assert.deepEqual(
+      models.models.map((m) => m.id),
+      ['gemini-4-neon-medium', 'claude-sonnet-5-5-medium'],
+    );
+    assert.equal(models.models[1].group, 'Claude and GPT models');
+    assert.equal(lastAiRequest.headers.Authorization, 'Bearer brg_test_token');
+
+    // /usage — live quota from agy + what Trail Hub has recorded
+    const usage = await (await fetch(`${base}/ai/usage?providerId=${agy.id}`, { headers: auth })).json();
+    assert.equal(usage.quota.groups[0].five_hour.remaining_pct, 0);
+    assert.equal(usage.quota.groups[0].weekly.remaining_pct, 69);
+    assert.ok(usage.local.last_24h.calls >= 3, 'earlier chat/iterate calls must be counted');
+    assert.ok(usage.local.last_24h.tokens_in > 0);
+    assert.ok(usage.local.last_24h.by_model.some((m) => m.model === 'claude-sonnet-4-5'));
+    assert.equal(usage.local.tokens_are_estimates, true);
+
+    // Non-CLI providers have no live quota but still report tracked usage
+    const antUsage = await (
+      await fetch(`${base}/ai/usage?providerId=${(await (await fetch(`${base}/ai/providers`, { headers: auth })).json()).providers.find((p) => p.provider_type === 'anthropic').id}`, { headers: auth })
+    ).json();
+    assert.equal(antUsage.quota, null);
+
+    // Switch model like `/model <id>`
+    const patched = await fetch(`${base}/ai/providers/${agy.id}`, {
+      method: 'PATCH',
+      headers: auth,
+      body: JSON.stringify({ model: 'quota-out-model' }),
+    });
+    assert.equal((await patched.json()).provider.model, 'quota-out-model');
+
+    // A quota failure is logged and points the user at /usage and /model
+    const decks = (await (await fetch(`${base}/decks`, { headers: auth })).json()).decks;
+    const failed = await fetch(`${base}/decks/${decks[0].id}/chat`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ providerId: agy.id, message: 'Skriv om rubriken' }),
+    });
+    assert.equal(failed.status, 400);
+    const failBody = await failed.json();
+    assert.ok(failBody.error.includes('/usage'));
+    assert.ok(failBody.error.includes('/model'));
+
+    const after = await (await fetch(`${base}/ai/usage?providerId=${agy.id}`, { headers: auth })).json();
+    const outRow = after.local.last_24h.by_model.find((m) => m.model === 'quota-out-model');
+    assert.equal(outRow.failed, 1);
   });
 });
