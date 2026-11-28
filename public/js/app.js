@@ -1155,13 +1155,13 @@ function setSlideRightTab(tab) {
   $('slideEditPane').hidden = state.slideRightTab !== 'edit';
 }
 
-function renderDeckChat(pendingMsg = null) {
+function renderDeckChat(pendingState = null) {
   const el = $('slideChatMessages');
   if (!el) return;
   $('slideChatUndoBtn').hidden = !state.deckUndoSlides;
 
   const msgs = state.deckChatMessages || [];
-  if (!msgs.length && !pendingMsg) {
+  if (!msgs.length && !pendingState) {
     el.innerHTML = `<div class="chat-empty">
       <div class="bold sm">Chatta direkt med AI om denna presentation</div>
       <p class="muted xs">Be AI:n ändra rubriker, skriva om på svenska/engelska, lägga till slides eller bolla upplägg — ditt Brand Kit och projektets regler följer alltid med.</p>
@@ -1181,31 +1181,79 @@ function renderDeckChat(pendingMsg = null) {
     return;
   }
 
-  const all = pendingMsg
-    ? [
-        ...msgs,
-        { role: 'user', content: pendingMsg, created_at: new Date().toISOString() },
-        { role: 'assistant', content: 'Tänker och uppdaterar slides…', pending: true },
-      ]
-    : msgs;
+  const symMap = { added: '+', edited: '~', moved: '→', removed: '−', note: '•' };
+  const renderedMsgs = msgs.map((m) => {
+    if (m.role !== 'assistant') {
+      return `<div class="chat-msg ${esc(m.role)}"><div>${esc(m.content)}</div></div>`;
+    }
 
-  el.innerHTML = all
-    .map((m) => {
-      const badge =
-        m.slides_updated > 0
-          ? `<span class="pill skill">Uppdaterade ${m.slides_updated} slide${m.slides_updated > 1 ? 's' : ''}</span>`
-          : '';
-      const meta =
-        m.role === 'assistant' && !m.pending
-          ? `<div class="chat-meta"><span>${esc(m.provider_label || 'AI')}</span>${badge}</div>`
-          : '';
-      return `<div class="chat-msg ${esc(m.role)}${m.pending ? ' muted' : ''}">
-        <div>${esc(m.content)}</div>
-        ${meta}
-      </div>`;
-    })
-    .join('');
+    const thinkingHtml = m.thinking
+      ? `<details class="chat-thinking" open>
+          <summary>Tankegång</summary>
+          <div class="chat-thinking-body">${esc(m.thinking)}</div>
+        </details>`
+      : '';
 
+    const changes = Array.isArray(m.changes) ? m.changes : [];
+    const changesHtml = changes.length
+      ? `<div class="chat-changes">
+          ${changes
+            .map((c) => {
+              const act = c.action || 'edited';
+              const sym = symMap[act] || '•';
+              const hasTarget = Number.isInteger(c.slideIndex);
+              if (hasTarget) {
+                return `<button type="button" class="chat-change-item" data-jump-slide="${c.slideIndex}" title="Visa slide ${c.slideIndex + 1}">
+                  <span class="chg-badge ${esc(act)}">${sym}</span>
+                  <span class="flex-1">${esc(c.detail)}</span>
+                  <span class="muted xs">↗</span>
+                </button>`;
+              }
+              return `<div class="chat-change-item">
+                <span class="chg-badge ${esc(act)}">${sym}</span>
+                <span class="flex-1">${esc(c.detail)}</span>
+              </div>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+
+    const badge =
+      m.slides_updated > 0
+        ? `<span class="pill skill">${m.slides_updated} ändring${m.slides_updated > 1 ? 'ar' : ''}</span>`
+        : '';
+
+    return `<div class="chat-msg assistant">
+      ${thinkingHtml}
+      <div>${esc(m.content)}</div>
+      ${changesHtml}
+      <div class="chat-meta"><span>${esc(m.provider_label || 'AI')}</span>${badge}</div>
+    </div>`;
+  });
+
+  if (pendingState) {
+    renderedMsgs.push(
+      `<div class="chat-msg user"><div>${esc(pendingState.message)}</div></div>`,
+      `<div class="chat-msg assistant">
+        <div class="chat-live-steps">
+          <div class="chat-live-step done">✓ Läser Brand Kit, regler & projektminnen (${esc(state.activeWorkspace?.name || '')})</div>
+          <div class="chat-live-step ${pendingState.elapsed >= 1 ? 'done' : 'active'}">${pendingState.elapsed >= 1 ? '✓' : '<span class="pulse-dot"></span>'} Analyserar ${pendingState.scope === 'slide' ? `Slide ${state.activeSlideIndex + 1}` : `alla ${state.activeDeck?.slides?.length || 0} slides`}</div>
+          <div class="chat-live-step active"><span class="pulse-dot"></span> Kör ${esc(pendingState.providerLabel)}… (${pendingState.elapsed}s)</div>
+        </div>
+      </div>`,
+    );
+  }
+
+  el.innerHTML = renderedMsgs.join('');
+  el.querySelectorAll('[data-jump-slide]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const idx = Number(b.dataset.jumpSlide);
+      if (state.activeDeck && idx >= 0 && idx < state.activeDeck.slides.length) {
+        state.activeSlideIndex = idx;
+        renderSlideStudio();
+      }
+    });
+  });
   el.scrollTop = el.scrollHeight;
 }
 
@@ -1526,10 +1574,21 @@ async function sendSlideChat() {
 
   const btn = $('slideAiRunBtn');
   const prevSlides = structuredClone(state.activeDeck.slides);
+  const scope = $('slideAiScope').value;
+  const provObj = state.aiProviders.find((p) => p.id === providerId) || state.aiProviders[0];
+  const providerLabel = provObj ? `${provObj.name} (${provObj.model})` : 'AI';
+  const startedAt = Date.now();
+  const pendingState = { message, scope, providerLabel, elapsed: 0 };
+
   $('slideAiPrompt').value = '';
   btn.disabled = true;
   btn.textContent = '…';
-  renderDeckChat(message);
+  renderDeckChat(pendingState);
+
+  const timer = setInterval(() => {
+    pendingState.elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    renderDeckChat(pendingState);
+  }, 1000);
 
   try {
     const res = await api(
@@ -1539,11 +1598,12 @@ async function sendSlideChat() {
         body: {
           providerId,
           message,
-          scope: $('slideAiScope').value,
+          scope,
           slideIndex: state.activeSlideIndex,
         },
       },
     );
+    clearInterval(timer);
     state.deckChatMessages = res.messages || [];
     if (res.slides_updated > 0) {
       state.deckUndoSlides = prevSlides;
@@ -1551,11 +1611,17 @@ async function sendSlideChat() {
       if (res.deck.slug === 'prepared-overview') state.preparedDeck = res.deck;
       const idx = state.decks.findIndex((d) => d.id === res.deck.id);
       if (idx !== -1) state.decks[idx] = res.deck;
+      // Auto-jump preview to the first added/edited slide so the change is immediately visible
+      const firstJump = (res.changes || []).find(
+        (c) => (c.action === 'added' || c.action === 'edited') && Number.isInteger(c.slideIndex),
+      );
+      if (firstJump) state.activeSlideIndex = firstJump.slideIndex;
       renderSlideStudio();
-      toast(`AI uppdaterade ${res.slides_updated} slide${res.slides_updated > 1 ? 's' : ''}`);
+      toast(`AI gjorde ${res.slides_updated} ändring${res.slides_updated > 1 ? 'ar' : ''}`);
     }
     renderDeckChat();
   } catch (err) {
+    clearInterval(timer);
     state.deckChatMessages.push({
       role: 'error',
       content: `Fel: ${err.message}`,
@@ -1564,6 +1630,7 @@ async function sendSlideChat() {
     renderDeckChat();
     toast(err.message);
   } finally {
+    clearInterval(timer);
     btn.disabled = false;
     btn.textContent = 'Send';
     $('slideAiPrompt').focus();

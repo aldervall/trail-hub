@@ -485,22 +485,108 @@ Strictly obey the project's brand voice, off-brand rules, and always-follow guar
 export function listDeckChat(db, deckId) {
   return db
     .prepare(
-      'SELECT id, deck_id, role, content, slides_updated, provider_label, created_at FROM deck_chats WHERE deck_id = ? ORDER BY created_at ASC',
+      'SELECT id, deck_id, role, content, thinking, changes_json, slides_updated, provider_label, created_at FROM deck_chats WHERE deck_id = ? ORDER BY created_at ASC',
     )
     .all(deckId)
-    .map((r) => ({
-      ...r,
-      slides_updated: Number(r.slides_updated || 0),
-    }));
+    .map((r) => {
+      let changes = [];
+      try {
+        changes = JSON.parse(r.changes_json || '[]');
+      } catch {
+        changes = [];
+      }
+      return {
+        id: r.id,
+        deck_id: r.deck_id,
+        role: r.role,
+        content: r.content,
+        thinking: r.thinking || '',
+        changes: Array.isArray(changes) ? changes : [],
+        slides_updated: Number(r.slides_updated || 0),
+        provider_label: r.provider_label || '',
+        created_at: r.created_at,
+      };
+    });
 }
 
 export function clearDeckChat(db, deckId) {
   db.prepare('DELETE FROM deck_chats WHERE deck_id = ?').run(deckId);
 }
 
+function slideSignature(s) {
+  return JSON.stringify({
+    layout: s.layout || '',
+    eyebrow: s.eyebrow || '',
+    title: s.title || '',
+    subtitle: s.subtitle || '',
+    bullets: s.bullets || [],
+    rightTitle: s.rightTitle || '',
+    rightBullets: s.rightBullets || [],
+    metrics: s.metrics || [],
+    quote: s.quote || '',
+    quoteAuthor: s.quoteAuthor || '',
+    cta: s.cta || '',
+  });
+}
+
+/**
+ * Computes human-readable slide-level changes between before/after arrays
+ * so the UI shows exact edits (and lets the user click straight to any edited slide).
+ */
+export function computeSlideChanges(beforeSlides = [], afterSlides = []) {
+  const beforeById = new Map(beforeSlides.map((s, idx) => [s.id, { slide: s, idx }]));
+  const beforeSigs = new Set(beforeSlides.map(slideSignature));
+  const afterById = new Map(afterSlides.map((s, idx) => [s.id, { slide: s, idx }]));
+  const afterSigs = new Set(afterSlides.map(slideSignature));
+  const changes = [];
+
+  afterSlides.forEach((s, idx) => {
+    const sig = slideSignature(s);
+    const prev = beforeById.get(s.id);
+    if (!prev && !beforeSigs.has(sig)) {
+      changes.push({
+        action: 'added',
+        slideIndex: idx,
+        title: s.title || `Slide ${idx + 1}`,
+        detail: `Lade till Slide ${idx + 1}: "${s.title}" (${s.layout})`,
+      });
+    } else if (prev && slideSignature(prev.slide) !== sig) {
+      changes.push({
+        action: 'edited',
+        slideIndex: idx,
+        title: s.title || `Slide ${idx + 1}`,
+        detail: `Ändrade Slide ${idx + 1}: "${s.title}"`,
+      });
+    } else if (!prev && beforeSlides[idx] && slideSignature(beforeSlides[idx]) !== sig) {
+      // Same content moved to a new position
+      changes.push({
+        action: 'moved',
+        slideIndex: idx,
+        title: s.title || `Slide ${idx + 1}`,
+        detail: `Flyttade "${s.title}" till Slide ${idx + 1}`,
+      });
+    }
+  });
+
+  beforeSlides.forEach((s, idx) => {
+    const sig = slideSignature(s);
+    if (!afterById.has(s.id) && !afterSigs.has(sig)) {
+      changes.push({
+        action: 'removed',
+        slideIndex: null,
+        title: s.title || `Slide ${idx + 1}`,
+        detail: `Tog bort "${s.title}"`,
+      });
+    }
+  });
+
+  return changes;
+}
+
 /**
  * Multi-turn conversational AI slide assistant.
  * Can both answer questions/brainstorm AND directly edit the deck's slides.
+ * Returns structured `thinking` (reasoning) and `changes` (exact slide actions).
  */
 export async function chatWithDeckAi(
   db,
@@ -520,7 +606,7 @@ export async function chatWithDeckAi(
   const provider = getRawProvider(db, workspace.team_id, workspace.id, providerId);
   if (!provider) {
     throw new Error(
-      'No AI provider configured yet. Click "+ AI Key" to add Claude, Gemini, OpenAI, or local GPUStack/Ollama.',
+      'No AI provider configured yet. Click "+ Key" to add Claude, Gemini, OpenAI, or Antigravity CLI.',
     );
   }
 
@@ -536,16 +622,18 @@ Reply in the same language the user writes (e.g. Swedish if they write Swedish, 
 
 Respond with ONLY a valid JSON object matching this exact schema:
 {
-  "reply": "Short, helpful conversational reply explaining your edits or answering their question",
+  "thinking": "2-4 concise sentences showing your reasoning: what brand rules/memories you considered, why you chose this layout/placement, and what trade-offs you made",
+  "reply": "Short, clear conversational reply to the user",
+  "changes": ["Short bullet describing each concrete action you took, e.g. Lade till Slide 2 om filosofin"],
   "slides": null or [ ...updated slides array... ]
 }
 
 Rules:
-- When the user asks to change, add, rewrite, translate, shorten, reorder, or create slides, set "slides" to the updated array.
+- When the user asks to change, add, rewrite, translate, shorten, reorder, or create slides, set "slides" to the updated array. Preserve existing slide "id" fields on unchanged or edited slides so diffs stay accurate.
   - ${singleMode ? `The user selected CURRENT SLIDE ONLY (slide #${slideIndex + 1}). Return a 1-element "slides" array for that slide.` : 'Return the full updated "slides" array for the whole deck.'}
-- When the user is only asking a question or brainstorming without wanting slide edits yet, set "slides": null.
+- When the user is only asking a question or brainstorming without wanting slide edits yet, set "slides": null and "changes": [].
 - Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta".
-- Slide fields: layout, eyebrow, title, subtitle, bullets (string[]), rightTitle, rightBullets (string[]), metrics ([{value,label}]), quote, quoteAuthor, cta, speakerNotes.
+- Slide fields: id, layout, eyebrow, title, subtitle, bullets (string[]), rightTitle, rightBullets (string[]), metrics ([{value,label}]), quote, quoteAuthor, cta, speakerNotes.
 - Strictly obey the workspace Brand Kit (voice, off-brand list) and all always-follow rules.
 
 Workspace Context:
@@ -580,21 +668,31 @@ ${JSON.stringify({
   const rawText = await callAiModel(provider, apiKey, { systemPrompt, messages }, fetchImpl);
   const parsed = extractJsonObject(rawText);
   const replyText = String(parsed.reply || parsed.summary || 'Done!').trim();
+  const thinkingText = String(parsed.thinking || '').trim();
+  const aiChanges = Array.isArray(parsed.changes)
+    ? parsed.changes.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
 
   let updatedDeck = deck;
   let slidesUpdatedCount = 0;
+  let finalChanges = [];
 
   if (Array.isArray(parsed.slides) && parsed.slides.length) {
     let nextSlides;
     if (singleMode) {
       nextSlides = [...deck.slides];
       nextSlides[slideIndex] = { ...parsed.slides[0], id: deck.slides[slideIndex].id };
-      slidesUpdatedCount = 1;
     } else {
       nextSlides = parsed.slides;
-      slidesUpdatedCount = nextSlides.length;
     }
     updatedDeck = updateDeck(db, workspace.id, deck.id, user, { slides: nextSlides });
+    const diffChanges = computeSlideChanges(deck.slides, updatedDeck.slides);
+    const meaningfulDiff = diffChanges.filter((c) => c.action !== 'moved');
+    slidesUpdatedCount = meaningfulDiff.length || (diffChanges.length ? diffChanges.length : 1);
+    finalChanges = diffChanges.length
+      ? diffChanges.slice(0, 10)
+      : aiChanges.map((detail) => ({ action: 'edited', slideIndex: null, title: '', detail }));
+
     logActivity(db, {
       workspaceId: workspace.id,
       userId: user?.id || null,
@@ -602,6 +700,8 @@ ${JSON.stringify({
       targetId: deck.id,
       summary: `AI chat (${provider.name}) updated "${deck.title}": ${replyText.slice(0, 120)}`,
     });
+  } else if (aiChanges.length) {
+    finalChanges = aiChanges.map((detail) => ({ action: 'note', slideIndex: null, title: '', detail }));
   }
 
   const userTs = nowIso();
@@ -609,16 +709,28 @@ ${JSON.stringify({
   const providerLabel = `${provider.name} · ${provider.model}`;
 
   db.prepare(
-    'INSERT INTO deck_chats (id, deck_id, role, content, slides_updated, provider_label, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
-  ).run(randomUUID(), deck.id, 'user', userMessage, '', userTs);
+    'INSERT INTO deck_chats (id, deck_id, role, content, thinking, changes_json, slides_updated, provider_label, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
+  ).run(randomUUID(), deck.id, 'user', userMessage, '', '[]', '', userTs);
 
   db.prepare(
-    'INSERT INTO deck_chats (id, deck_id, role, content, slides_updated, provider_label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(randomUUID(), deck.id, 'assistant', replyText, slidesUpdatedCount, providerLabel, assistantTs);
+    'INSERT INTO deck_chats (id, deck_id, role, content, thinking, changes_json, slides_updated, provider_label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(
+    randomUUID(),
+    deck.id,
+    'assistant',
+    replyText,
+    thinkingText,
+    JSON.stringify(finalChanges),
+    slidesUpdatedCount,
+    providerLabel,
+    assistantTs,
+  );
 
   return {
     deck: updatedDeck,
     reply: replyText,
+    thinking: thinkingText,
+    changes: finalChanges,
     slides_updated: slidesUpdatedCount,
     provider: { id: provider.id, name: provider.name, model: provider.model },
     messages: listDeckChat(db, deck.id),

@@ -215,6 +215,19 @@ export function openDatabase(dbPath) {
     db.exec("ALTER TABLE learnings ADD COLUMN source TEXT NOT NULL DEFAULT 'agent';");
   }
 
+  const chatCols = new Set(
+    db
+      .prepare('PRAGMA table_info(deck_chats)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!chatCols.has('thinking')) {
+    db.exec("ALTER TABLE deck_chats ADD COLUMN thinking TEXT NOT NULL DEFAULT '';");
+  }
+  if (!chatCols.has('changes_json')) {
+    db.exec("ALTER TABLE deck_chats ADD COLUMN changes_json TEXT NOT NULL DEFAULT '[]';");
+  }
+
   return db;
 }
 

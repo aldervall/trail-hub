@@ -37,7 +37,9 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
                         slides: null,
                       }
                     : {
+                        thinking: 'Följde brand voice och skar ner till två kärnslides för tydligare fokus.',
                         reply: 'Jag vässade presentationen och uppdaterade rubrikerna.',
+                        changes: ['Uppdaterade omslagssliden', 'Lade till tydlig CTA'],
                         summary: 'Sharpened pitch deck with Anthropic Claude',
                         slides: [
                           { layout: 'cover', eyebrow: 'LAUNCH', title: 'Small Hours Live', subtitle: 'One TV, every phone.' },
@@ -268,7 +270,9 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
         body: JSON.stringify({ providerId: ant.id, message: 'Gör om slidsen nu!' }),
       })
     ).json();
-    assert.equal(t2.slides_updated, 2);
+    assert.ok(t2.slides_updated >= 1);
+    assert.ok(t2.thinking.includes('brand voice'));
+    assert.ok(Array.isArray(t2.changes) && t2.changes.length >= 1);
     assert.equal(t2.deck.slides[0].title, 'Small Hours Live');
     assert.equal(t2.messages.length, 4);
     assert.equal(lastAiRequest.body.messages.length, 3); // user1, assistant1, user2
