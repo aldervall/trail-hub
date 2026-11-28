@@ -1672,18 +1672,32 @@ async function sendSlideChat() {
   }, 1000);
 
   try {
-    const res = await api(
-      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
-      {
-        method: 'POST',
-        body: {
-          providerId,
-          message,
-          scope,
-          slideIndex: state.activeSlideIndex,
-        },
+    const baseChatUrl = `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`;
+    const started = await api(`${baseChatUrl}?async=1`, {
+      method: 'POST',
+      body: {
+        providerId,
+        message,
+        scope,
+        slideIndex: state.activeSlideIndex,
       },
-    );
+    });
+
+    let res = started;
+    if (started.jobId) {
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const job = await api(`${baseChatUrl}/jobs/${encodeURIComponent(started.jobId)}`);
+        if (job.status === 'done') {
+          res = job.result;
+          break;
+        }
+        if (job.status === 'error') {
+          throw new Error(job.error || 'AI chat failed');
+        }
+      }
+    }
+
     clearInterval(timer);
     state.deckChatMessages = res.messages || [];
     if (res.slides_updated > 0) {

@@ -43,7 +43,7 @@ export function loadBridgeConfig(env = process.env) {
     ),
     defaultAgyModel: (env.AGY_DEFAULT_MODEL || 'gemini-4-neon-medium').trim(),
     defaultClaudeModel: (env.CLAUDE_DEFAULT_MODEL || 'sonnet').trim(),
-    timeoutMs: Number.parseInt(env.CLI_BRIDGE_TIMEOUT_MS || '120000', 10),
+    timeoutMs: Number.parseInt(env.CLI_BRIDGE_TIMEOUT_MS || '240000', 10),
   };
 }
 

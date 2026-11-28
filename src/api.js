@@ -96,6 +96,15 @@ This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
   return { mcpUrl, mcpJson, agentsSnippet, trailConfig };
 }
 
+const chatJobs = new Map();
+
+function pruneChatJobs() {
+  const cutoff = Date.now() - 15 * 60_000;
+  for (const [id, job] of chatJobs.entries()) {
+    if (job.createdAt < cutoff) chatJobs.delete(id);
+  }
+}
+
 export async function handleApiRequest(db, config, req, res, url, oidcHandler = null, fetchImpl = fetch) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
@@ -711,6 +720,21 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         return sendJson(res, 200, result);
       }
 
+      const deckChatJobMatch = sub.match(/^\/decks\/([^/]+)\/chat\/jobs\/([^/]+)$/);
+      if (deckChatJobMatch && method === 'GET') {
+        const jobId = decodeURIComponent(deckChatJobMatch[2]);
+        const job = chatJobs.get(jobId);
+        if (!job || job.workspaceId !== ws.id || job.userId !== user.id) {
+          return sendJson(res, 404, { error: 'Chat job not found' });
+        }
+        return sendJson(res, 200, {
+          id: job.id,
+          status: job.status,
+          result: job.result || null,
+          error: job.error || null,
+        });
+      }
+
       const deckChatMatch = sub.match(/^\/decks\/([^/]+)\/chat$/);
       if (deckChatMatch) {
         const did = decodeURIComponent(deckChatMatch[1]);
@@ -721,6 +745,30 @@ export async function handleApiRequest(db, config, req, res, url, oidcHandler = 
         }
         if (method === 'POST') {
           const body = await readJsonBody(req, config.maxBodyBytes);
+          if (url.searchParams.get('async') === '1' || body.async === true) {
+            pruneChatJobs();
+            const jobId = randomUUID();
+            const job = {
+              id: jobId,
+              workspaceId: ws.id,
+              userId: user.id,
+              status: 'running',
+              result: null,
+              error: null,
+              createdAt: Date.now(),
+            };
+            chatJobs.set(jobId, job);
+            chatWithDeckAi(db, config, ws, deck.id, user, body, fetchImpl)
+              .then((result) => {
+                job.status = 'done';
+                job.result = result;
+              })
+              .catch((err) => {
+                job.status = 'error';
+                job.error = err.message || 'AI chat failed';
+              });
+            return sendJson(res, 202, { jobId, status: 'running' });
+          }
           const result = await chatWithDeckAi(db, config, ws, deck.id, user, body, fetchImpl);
           return sendJson(res, 200, result);
         }

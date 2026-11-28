@@ -256,14 +256,14 @@ function extractJsonObject(text) {
 export async function callAiModel(
   providerRow,
   apiKey,
-  { systemPrompt, userPrompt, messages = null },
+  { systemPrompt, userPrompt, messages = null, timeoutMs = Number.parseInt(process.env.AI_TIMEOUT_MS || '240000', 10) },
   fetchImpl = fetch,
 ) {
   const type = providerRow.provider_type;
   const baseUrl = providerRow.base_url.replace(/\/+$/, '');
   const model = providerRow.model;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const turns =
     Array.isArray(messages) && messages.length
       ? messages
@@ -349,6 +349,13 @@ export async function callAiModel(
       throw new Error(data.error?.message || data.message || `OpenAI-compatible HTTP ${r.status}`);
     }
     return data.choices?.[0]?.message?.content || '';
+  } catch (err) {
+    if (err?.name === 'AbortError' || /aborted/i.test(String(err?.message || ''))) {
+      throw new Error(
+        `AI-anropet tog för lång tid (timeout efter ${Math.round(timeoutMs / 1000)}s). Prova "Current slide" för snabbare ändringar eller en snabbare modell.`,
+      );
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -630,19 +637,21 @@ Respond with ONLY a valid JSON object matching this exact schema:
   "thinking": "2-4 concise sentences showing your reasoning: what brand rules/memories you considered, why you chose this layout/placement, and what trade-offs you made",
   "reply": "Short, clear conversational reply to the user",
   "changes": ["Short bullet describing each concrete action you took, e.g. Lade till Slide 2 om filosofin"],
-  "slides": null or [ ...updated slides array... ]
+  "slide_updates": null or [{"index": 1, "slide": { ...updated slide object... }}],
+  "slides": null or [ ...full updated slides array... ]
 }
 
 Rules:
-- When the user asks to change, add, rewrite, translate, shorten, reorder, or create slides, set "slides" to the updated array. Preserve existing slide "id" fields on unchanged or edited slides so diffs stay accurate.
-  - ${singleMode ? `The user selected CURRENT SLIDE ONLY (slide #${slideIndex + 1}). Return a 1-element "slides" array for that slide.` : 'Return the full updated "slides" array for the whole deck.'}
-- When the user is only asking a question or brainstorming without wanting slide edits yet, set "slides": null and "changes": [].
+- FAST PATCHING (preferred when modifying 1-4 specific slides without adding/removing/reordering): set "slide_updates" to an array of {"index": 0-based slide index, "slide": {...}} and leave "slides": null. This is much faster and keeps all other slides untouched!
+- FULL DECK (only when adding, deleting, reordering, or rewriting almost all slides): set "slides" to the complete updated array (preserving existing slide "id" fields) and leave "slide_updates": null.
+  - ${singleMode ? `The user selected CURRENT SLIDE ONLY (slide #${slideIndex + 1}). Return a 1-element "slides" array (or 1-element "slide_updates") for that slide.` : 'Prefer "slide_updates" when only editing specific slides; use "slides" when adding/removing/reordering.'}
+- When the user is only asking a question or brainstorming without wanting slide edits yet, set both "slides": null and "slide_updates": null and "changes": [].
 - Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta", "image-split", "image-full".
   - Use "image-split" for text/bullets on the left + a screenshot or custom SVG diagram on the right.
   - Use "image-full" for a large centered diagram or product screenshot with title and caption.
 - Images & Diagrams ARE FULLY SUPPORTED:
   - Set "imageUrl" to any uploaded workspace media URL (from workspace_media below) or an image URL, with optional "imageCaption" and "imageFit" ("contain" or "cover").
-  - For flowcharts, architecture diagrams, security flows, or concept sketches, generate clean, crisp, brand-colored inline SVG directly in "diagramSvg" (e.g. <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">...</svg> with readable text >=14px, clean rounded boxes, arrows, and the workspace Brand Kit colors — no scripts).
+  - For flowcharts, architecture diagrams, security flows, or concept sketches, generate clean, compact, brand-colored inline SVG directly in "diagramSvg" (e.g. <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">...</svg> — keep each SVG concise, clean rounded boxes, arrows, readable text >=14px, no scripts).
 - Slide fields: id, layout, eyebrow, title, subtitle, bullets (string[]), rightTitle, rightBullets (string[]), metrics ([{value,label}]), quote, quoteAuthor, cta, imageUrl, imageCaption, imageFit, diagramSvg, speakerNotes.
 - Strictly obey the workspace Brand Kit (voice, off-brand list) and all always-follow rules.
 
@@ -688,9 +697,20 @@ ${JSON.stringify({
   let slidesUpdatedCount = 0;
   let finalChanges = [];
 
-  if (Array.isArray(parsed.slides) && parsed.slides.length) {
+  const hasPatchUpdates = Array.isArray(parsed.slide_updates) && parsed.slide_updates.length > 0;
+  const hasFullSlides = Array.isArray(parsed.slides) && parsed.slides.length > 0;
+
+  if (hasPatchUpdates || hasFullSlides) {
     let nextSlides;
-    if (singleMode) {
+    if (hasPatchUpdates && !hasFullSlides) {
+      nextSlides = deck.slides.map((s) => ({ ...s }));
+      for (const patch of parsed.slide_updates) {
+        const idx = Number(patch?.index);
+        if (Number.isInteger(idx) && idx >= 0 && idx < nextSlides.length && patch.slide) {
+          nextSlides[idx] = { ...patch.slide, id: nextSlides[idx].id };
+        }
+      }
+    } else if (singleMode) {
       nextSlides = [...deck.slides];
       nextSlides[slideIndex] = { ...parsed.slides[0], id: deck.slides[slideIndex].id };
     } else {

@@ -292,5 +292,31 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
       })
     ).json();
     assert.equal(cleared.messages.length, 0);
+
+    // Async job mode (?async=1) prevents proxy timeouts on long AI generations
+    const asyncStart = await fetch(
+      `${baseUrl}/api/v1/workspaces/${wsSlug}/decks/${deckId}/chat?async=1`,
+      {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId: ant.id, message: 'Har du tips?' }),
+      },
+    );
+    assert.equal(asyncStart.status, 202);
+    const { jobId } = await asyncStart.json();
+    assert.ok(jobId);
+
+    let job;
+    for (let i = 0; i < 20; i++) {
+      job = await (
+        await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/decks/${deckId}/chat/jobs/${jobId}`, {
+          headers: { Cookie: cookie },
+        })
+      ).json();
+      if (job.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(job.status, 'done');
+    assert.ok(job.result.reply.includes('slide 2'));
   });
 });
