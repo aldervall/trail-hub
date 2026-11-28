@@ -133,6 +133,9 @@ export class MemoryGraphView {
     this.autoFollow = false;
     this.tvDisplay = false;
     this.autoFollowResetTimer = null;
+    this._textWidthCache = new Map();
+    this._dirty = true;
+    this._orbitSettled = false;
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas.parentElement);
@@ -141,15 +144,20 @@ export class MemoryGraphView {
     this.startLoop();
   }
 
+  markDirty() {
+    this._dirty = true;
+  }
+
   resize() {
     const rect = this.canvas.parentElement.getBoundingClientRect();
-    const maxDpr = this.tvDisplay ? 1.5 : 2;
+    const maxDpr = this.tvDisplay ? 1 : 2;
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     this.width = Math.max(300, rect.width);
     this.height = Math.max(240, rect.height);
     this.canvas.width = Math.floor(this.width * dpr);
     this.canvas.height = Math.floor(this.height * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.markDirty();
   }
 
   setTvDisplayMode(val) {
@@ -227,7 +235,9 @@ export class MemoryGraphView {
     }
 
     this.energy = 1;
+    this._orbitSettled = false;
     this.pendingFit = true;
+    this.markDirty();
     if (this.selectedId && !this.nodeMap.has(this.selectedId)) {
       this.selectedId = null;
       this.onSelect?.(null, []);
@@ -294,12 +304,15 @@ export class MemoryGraphView {
     this.layout = mode === 'orbit' ? 'orbit' : 'constellation';
     this.computeOrbitTargets();
     this.energy = 0.9;
+    this._orbitSettled = false;
     this.pendingFit = true;
+    this.markDirty();
   }
 
   setTypeVisible(type, visible) {
     if (visible) this.visibleTypes.add(type);
     else this.visibleTypes.delete(type);
+    this.markDirty();
   }
 
   setSearch(term) {
@@ -380,10 +393,12 @@ export class MemoryGraphView {
     const cy = (minY + maxY) / 2;
     const yOffset = this.tvDisplay ? (padTop - padBottom) / 2 : 0;
     this.targetCamera = { x: -cx * zoom, y: -cy * zoom + yOffset, zoom };
+    this.markDirty();
   }
 
   triggerLiveEvent(event) {
     if (!event) return;
+    this.markDirty();
     const now = performance.now();
     const isConflict = event.tool === 'check_diff' && Number(event.meta?.conflicts || 0) > 0;
     const color = isConflict
@@ -478,6 +493,7 @@ export class MemoryGraphView {
 
   zoomBy(factor) {
     this.targetCamera.zoom = Math.max(0.28, Math.min(2.8, this.targetCamera.zoom * factor));
+    this.markDirty();
   }
 
   fitToScreen() {
@@ -510,6 +526,7 @@ export class MemoryGraphView {
     const cy = (minY + maxY) / 2;
     const yOffset = this.tvDisplay ? (padTop - padBottom) / 2 : 0;
     this.targetCamera = { x: -cx * zoom, y: -cy * zoom + yOffset, zoom };
+    this.markDirty();
   }
 
   resetView() {
@@ -523,6 +540,7 @@ export class MemoryGraphView {
     this.selectedId = id;
     const zoom = Math.max(this.targetCamera.zoom, 1.15);
     this.targetCamera = { x: -node.x * zoom, y: -node.y * zoom, zoom };
+    this.markDirty();
     this.onSelect?.(node, this.getNeighbors(id));
   }
 
@@ -667,10 +685,11 @@ export class MemoryGraphView {
         if (n === this.draggingNode) continue;
         const dx = n.tx - n.x;
         const dy = n.ty - n.y;
-        n.x += dx * 0.12;
-        n.y += dy * 0.12;
+        n.x += dx * 0.14;
+        n.y += dy * 0.14;
         maxDelta = Math.max(maxDelta, Math.abs(dx) + Math.abs(dy));
       }
+      this._orbitSettled = maxDelta < 0.25;
       if (this.pendingFit && maxDelta < 25) {
         this.pendingFit = false;
         this.fitToScreen();
@@ -756,6 +775,7 @@ export class MemoryGraphView {
   }
 
   drawBackdrop(ctx) {
+    if (this.tvDisplay) return;
     // Subtle cartographic dot grid synced to camera
     const spacing = 36 * this.camera.zoom;
     if (spacing < 12) return;
@@ -805,14 +825,18 @@ export class MemoryGraphView {
       }
       maxR = Math.min(maxR, 380);
 
-      // Nebula gradient
-      const grad = ctx.createRadialGradient(cx, cy, 12, cx, cy, maxR);
-      grad.addColorStop(0, `rgba(${cl.tint}, 0.12)`);
-      grad.addColorStop(0.65, `rgba(${cl.tint}, 0.04)`);
-      grad.addColorStop(1, `rgba(${cl.tint}, 0)`);
+      // Nebula glow (flat translucent fill on TV to avoid per-frame radial gradient rasterization)
       ctx.beginPath();
       ctx.arc(cx, cy, maxR, 0, Math.PI * 2);
-      ctx.fillStyle = grad;
+      if (this.tvDisplay) {
+        ctx.fillStyle = `rgba(${cl.tint}, 0.055)`;
+      } else {
+        const grad = ctx.createRadialGradient(cx, cy, 12, cx, cy, maxR);
+        grad.addColorStop(0, `rgba(${cl.tint}, 0.12)`);
+        grad.addColorStop(0.65, `rgba(${cl.tint}, 0.04)`);
+        grad.addColorStop(1, `rgba(${cl.tint}, 0)`);
+        ctx.fillStyle = grad;
+      }
       ctx.fill();
 
       // Subtle cartographic contour ring
@@ -870,8 +894,17 @@ export class MemoryGraphView {
           : EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)';
       ctx.lineWidth = liveEdge ? 2.5 : highlighted ? 2 : e.explicit ? 1.5 : 1;
       if (liveEdge) {
-        ctx.shadowColor = pB.color || pA.color;
-        ctx.shadowBlur = 10;
+        if (this.tvDisplay) {
+          ctx.strokeStyle = pB.color || pA.color;
+          ctx.lineWidth = 6;
+          ctx.globalAlpha = 0.22;
+          ctx.stroke();
+          ctx.globalAlpha = dimmed ? 0.14 : 1;
+          ctx.lineWidth = 2.4;
+        } else {
+          ctx.shadowColor = pB.color || pA.color;
+          ctx.shadowBlur = 10;
+        }
       }
       if (e.type === 'shared_file' || e.type === 'tagged') {
         ctx.setLineDash([4, 4]);
@@ -940,11 +973,20 @@ export class MemoryGraphView {
       ctx.moveTo(tx, ty);
       ctx.lineTo(px, py);
       ctx.strokeStyle = p.color;
-      ctx.lineWidth = 3.2;
       ctx.lineCap = 'round';
-      ctx.shadowColor = p.color;
-      ctx.shadowBlur = 12;
-      ctx.stroke();
+      if (this.tvDisplay) {
+        ctx.globalAlpha = 0.30;
+        ctx.lineWidth = 8;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
+      } else {
+        ctx.lineWidth = 3.2;
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 12;
+        ctx.stroke();
+      }
 
       ctx.beginPath();
       ctx.arc(px, py, 4.2, 0, Math.PI * 2);
@@ -966,12 +1008,16 @@ export class MemoryGraphView {
       const pColor = pulseInfo.color;
 
       const haloR = r + 18 + Math.sin(elapsed * 5) * 4;
-      const g = ctx.createRadialGradient(n.x, n.y, r * 0.4, n.x, n.y, haloR);
-      g.addColorStop(0, `${pColor}aa`);
-      g.addColorStop(1, `${pColor}00`);
       ctx.beginPath();
       ctx.arc(n.x, n.y, haloR, 0, Math.PI * 2);
-      ctx.fillStyle = g;
+      if (this.tvDisplay) {
+        ctx.fillStyle = `${pColor}38`;
+      } else {
+        const g = ctx.createRadialGradient(n.x, n.y, r * 0.4, n.x, n.y, haloR);
+        g.addColorStop(0, `${pColor}aa`);
+        g.addColorStop(1, `${pColor}00`);
+        ctx.fillStyle = g;
+      }
       ctx.fill();
 
       for (let wave = 0; wave < 2; wave++) {
@@ -991,15 +1037,19 @@ export class MemoryGraphView {
 
     // Soft bloom glow for hubs, selected, hovered, or matched nodes
     if (isSelected || isHovered || isMatch || n.type === 'workspace' || n.type === 'rule') {
-      const pulse = n.type === 'rule' ? 2 + Math.sin(timeSec * 3) * 1.4 : 0;
+      const pulse = !this.tvDisplay && n.type === 'rule' ? 2 + Math.sin(timeSec * 3) * 1.4 : 0;
       const glowR = r + (isSelected ? 14 : isHovered ? 11 : 8) + pulse;
-      const g = ctx.createRadialGradient(n.x, n.y, r * 0.4, n.x, n.y, glowR);
       const glowColor = isMatch ? '#fde047' : color;
-      g.addColorStop(0, `${glowColor}66`);
-      g.addColorStop(1, `${glowColor}00`);
       ctx.beginPath();
       ctx.arc(n.x, n.y, glowR, 0, Math.PI * 2);
-      ctx.fillStyle = g;
+      if (this.tvDisplay) {
+        ctx.fillStyle = `${glowColor}2c`;
+      } else {
+        const g = ctx.createRadialGradient(n.x, n.y, r * 0.4, n.x, n.y, glowR);
+        g.addColorStop(0, `${glowColor}66`);
+        g.addColorStop(1, `${glowColor}00`);
+        ctx.fillStyle = g;
+      }
       ctx.fill();
     }
 
@@ -1119,10 +1169,14 @@ export class MemoryGraphView {
       // Luminous learning / tag orb with subtle highlight
       ctx.beginPath();
       ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-      const grad = ctx.createRadialGradient(n.x - r * 0.35, n.y - r * 0.35, 1, n.x, n.y, r);
-      grad.addColorStop(0, n.type === 'tag' ? '#94a3b8' : '#a5b4fc');
-      grad.addColorStop(1, color);
-      ctx.fillStyle = grad;
+      if (this.tvDisplay) {
+        ctx.fillStyle = color;
+      } else {
+        const grad = ctx.createRadialGradient(n.x - r * 0.35, n.y - r * 0.35, 1, n.x, n.y, r);
+        grad.addColorStop(0, n.type === 'tag' ? '#94a3b8' : '#a5b4fc');
+        grad.addColorStop(1, color);
+        ctx.fillStyle = grad;
+      }
       ctx.fill();
       ctx.strokeStyle = '#07111b';
       ctx.lineWidth = 1.5;
@@ -1178,9 +1232,16 @@ export class MemoryGraphView {
         : n.type === 'workspace'
           ? 12
           : 11;
-      ctx.font = `${n.type === 'workspace' || isFocused ? '650' : '500'} ${fontSize}px system-ui, sans-serif`;
+      const fontStr = `${n.type === 'workspace' || isFocused ? '650' : '500'} ${fontSize}px system-ui, sans-serif`;
+      ctx.font = fontStr;
 
-      const textW = ctx.measureText(label).width;
+      const cacheKey = `${fontStr}|${label}`;
+      let textW = this._textWidthCache.get(cacheKey);
+      if (textW === undefined) {
+        textW = ctx.measureText(label).width;
+        if (this._textWidthCache.size > 600) this._textWidthCache.clear();
+        this._textWidthCache.set(cacheKey, textW);
+      }
       const padX = 7;
       const boxW = textW + padX * 2;
       const boxH = fontSize + 8;
@@ -1261,11 +1322,39 @@ export class MemoryGraphView {
     this.drawLabels(ctx, activeId, neighborSet);
   }
 
+  needsTvFrame(nowMs) {
+    if (this._dirty || this.draggingNode || this.panning || this.hoveredId) return true;
+    if (this.livePackets.length > 0) return true;
+    if (this.nodePulses.size > 0) {
+      for (const [id, p] of this.nodePulses.entries()) {
+        if (nowMs >= p.expiresAt) {
+          this.nodePulses.delete(id);
+          this._dirty = true;
+        }
+      }
+      if (this.nodePulses.size > 0 || this._dirty) return true;
+    }
+    const camMoving =
+      Math.abs(this.targetCamera.x - this.camera.x) > 0.2 ||
+      Math.abs(this.targetCamera.y - this.camera.y) > 0.2 ||
+      Math.abs(this.targetCamera.zoom - this.camera.zoom) > 0.0015;
+    if (camMoving) return true;
+    if (!this.frozen) {
+      if (this.layout === 'orbit' && !this._orbitSettled) return true;
+      if (this.layout !== 'orbit' && this.energy >= 0.008) return true;
+    }
+    return false;
+  }
+
   startLoop() {
     const tick = () => {
       this.tickCount++;
-      this.stepPhysics();
-      this.draw();
+      const nowMs = performance.now();
+      if (!this.tvDisplay || this.needsTvFrame(nowMs)) {
+        this._dirty = false;
+        this.stepPhysics();
+        this.draw();
+      }
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);

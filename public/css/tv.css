@@ -187,12 +187,10 @@ a:focus-visible {
   align-items: center;
   gap: 12px;
   flex-wrap: nowrap;
-  background: var(--surface);
-  backdrop-filter: blur(12px);
+  background: rgba(7, 15, 29, 0.90);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 7px 14px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
 }
 
 .tv-topbar-left,
@@ -274,8 +272,6 @@ a:focus-visible {
   height: 8px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 10px currentColor;
-  animation: tvPulse 1.8s ease-in-out infinite;
 }
 
 .tv-live-pill.offline .tv-live-dot {
@@ -360,15 +356,13 @@ a:focus-visible {
 
 .tv-spotlight {
   width: min(490px, 44vw);
-  background: rgba(8, 17, 32, 0.78);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(7, 15, 29, 0.90);
+  border: 1px solid rgba(56, 189, 248, 0.30);
   border-radius: 14px;
   padding: 11px 15px;
   display: flex;
   flex-direction: column;
   gap: 5px;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
 }
 
 .tv-spotlight-head {
@@ -457,15 +451,13 @@ a:focus-visible {
   width: min(330px, 28vw);
   max-height: 22vh;
   overflow-y: auto;
-  background: rgba(8, 17, 32, 0.72);
-  backdrop-filter: blur(12px);
+  background: rgba(7, 15, 29, 0.88);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.42);
 }
 
 .tv-feed-header {

@@ -665,7 +665,7 @@ body.tv-mode .graph-canvas-wrap {
 
 .tv-hud-top {
   display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
-  background: rgba(6, 13, 24, 0.72); backdrop-filter: blur(12px);
+  background: rgba(6, 13, 24, 0.88);
   border: 1px solid rgba(148, 179, 214, 0.18); border-radius: 14px;
   padding: 10px 16px;
 }
@@ -687,11 +687,9 @@ body.tv-mode .graph-canvas-wrap {
 }
 .tv-spotlight {
   width: min(560px, 52vw);
-  background: rgba(6, 13, 24, 0.80); backdrop-filter: blur(14px);
+  background: rgba(6, 13, 24, 0.90);
   border: 1px solid rgba(56, 189, 248, 0.26); border-radius: 16px;
   padding: 14px 18px; display: flex; flex-direction: column; gap: 8px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
-  transition: border-color 0.25s ease;
 }
 .tv-spotlight-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .tv-spotlight-actor { font-size: 12px; color: #94a3b8; font-weight: 600; }
@@ -708,7 +706,7 @@ body.tv-mode .graph-canvas-wrap {
 
 .tv-feed-panel {
   width: min(360px, 34vw); max-height: 44vh; overflow-y: auto;
-  background: rgba(6, 13, 24, 0.74); backdrop-filter: blur(14px);
+  background: rgba(6, 13, 24, 0.88);
   border: 1px solid rgba(148, 179, 214, 0.18); border-radius: 16px;
   padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
 }
