@@ -625,15 +625,18 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
         workspaceId: workspace.id,
         workspaceSlug: workspace.slug || '',
         workspaceName: workspace.name || '',
-        user: { id: 'local-ai', display_name: 'Local AI', username: 'local-ai', role: 'service' },
+        // No user id: memory_events.user_id references users(id), and the
+        // service is not a user. actor_name carries "Local AI" instead.
+        user: { id: null, display_name: 'Local AI', username: 'local-ai', role: 'service' },
         tool,
         query: 'local AI',
         nodeIds,
         summary,
         meta,
       });
-    } catch {
-      /* live telemetry must not break curation */
+    } catch (err) {
+      // Live telemetry must not break curation, but it must not vanish silently either.
+      console.warn(`[local-ai] could not publish ${tool} for ${workspace.slug}: ${errorText(err)}`);
     }
   };
 
@@ -761,6 +764,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
         stats.failures += 1;
         stats.consecutiveFailures += 1;
         stats.lastError = errors.join('; ');
+        console.warn(`[local-ai] pass finished with ${errors.length} error(s): ${stats.lastError}`);
       } else {
         stats.consecutiveFailures = 0;
         stats.lastError = null;

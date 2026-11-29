@@ -411,6 +411,21 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal(again.autoApplied.length, 0);
     });
 
+    it('stores AI events through the real live hub so TVs receive them', async () => {
+      const liveWs = await makeWs('Live Lab');
+      note(liveWs, 'Lynx live note');
+      note(liveWs, 'Ocelot live note');
+      curationReply = () => ({ suggestions: [] });
+      const worker = createImprovementWorker(app.db, app.config, { fetchImpl, liveHub: app.liveHub });
+      await worker.runWorkspace(liveWs);
+      const rows = app.db
+        .prepare("SELECT tool, actor_name, user_id FROM memory_events WHERE workspace_id = ? AND tool LIKE 'ai_%'")
+        .all(liveWs.id);
+      const tools = rows.map((r) => r.tool);
+      for (const tool of ['ai_embedding', 'ai_working', 'ai_link', 'ai_improvement_done']) assert.ok(tools.includes(tool), tool);
+      assert.ok(rows.every((r) => r.actor_name === 'Local AI' && r.user_id === null));
+    });
+
     it('refuses automatic rewrites that drop a number, flag, path or code span', () => {
       const before = 'Deploy with docker compose up -d --build; codes expire after 10 minutes. See src/live.js and `npm test`.';
       assert.equal(keepsFacts(before, 'Use `docker compose up -d --build`. Codes last 10 minutes (src/live.js, npm test).'), true);
