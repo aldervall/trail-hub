@@ -2,7 +2,8 @@
  * Minimal MCP client (no dependencies) so the local AI can use tools from
  * MCP servers installed on a project. Two transports:
  *  - http: Streamable HTTP (JSON or SSE replies, Mcp-Session-Id)
- *  - stdio: `npx -y <package@version>` spawned with an isolated environment.
+ *  - stdio: a command spawned with an isolated environment. npm-style
+ *    launchers must pin an exact package version; other commands are allowed.
  * Which tools the AI may call is decided per tool (allowed_tools_json); by
  * default only tools that declare themselves read-only are allowed.
  */
@@ -13,6 +14,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { decryptSecret, encryptSecret } from './ai.js';
 import { PROTOCOL_VERSION } from './mcp.js';
+import { normalizeServerName } from './mcp-config.js';
 
 const CALL_TIMEOUT_MS = 30_000;
 const IDLE_MS = 5 * 60_000;
@@ -38,6 +40,7 @@ export function serializeMcpServer(row) {
     url: row.url,
     package: row.package,
     args: parse(row.args_json, []),
+    command: parse(row.command_json, []),
     has_headers: Boolean(row.headers_enc),
     has_env: Boolean(row.env_enc),
     enabled: Boolean(row.enabled),
@@ -127,8 +130,11 @@ function httpConnection(server, { headers = {}, fetchImpl }) {
 function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
   const home = join(config.dataDir || '/data', 'mcp', server.id);
   mkdirSync(home, { recursive: true });
-  const [cmd, ...pre] = config?.mcp?.stdioCommand || ['npx', '-y'];
-  const args = [...pre, server.package, ...parse(server.args_json, [])];
+  // Older installs only have package + args; new ones store the full argv.
+  const stored = parse(server.command_json, []);
+  const [cmd, ...args] = stored.length
+    ? stored
+    : [...(config?.mcp?.stdioCommand || ['npx', '-y']), server.package, ...parse(server.args_json, [])].filter(Boolean);
   // Never hand the hub's own environment (SESSION_SECRET, OIDC keys, tokens) to
   // third-party code: only PATH, an isolated HOME and the server's own env.
   const child = spawnImpl(cmd, args, {
@@ -339,26 +345,57 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
   };
 }
 
+/** npm-style launchers are the only ones whose package must be pinned. */
+function npmPackage(command) {
+  const start = command[0] === 'pnpm' && command[1] === 'dlx' ? 2 : ['npx', 'bunx'].includes(command[0]) ? 1 : -1;
+  return start < 0 ? null : command.slice(start).find((part) => !part.startsWith('-')) || '';
+}
+
+const asObject = (value) => (Array.isArray(value) ? Object.fromEntries(value) : value);
+
 /** Create/update helpers for the API; secrets are encrypted at rest. */
 export function saveMcpServer(db, config, workspaceId, user, payload, existing = null) {
-  const name = String(payload.name ?? existing?.name ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
+  const name = normalizeServerName(payload.name ?? existing?.name ?? '');
   if (!name) throw Object.assign(new Error('name is required'), { status: 400 });
-  const transport = payload.transport ?? existing?.transport;
+  const aliases = { 'streamable-http': 'http', remote: 'http', local: 'stdio' };
+  const transport = aliases[payload.transport] || payload.transport || existing?.transport;
   if (!['http', 'stdio'].includes(transport)) throw Object.assign(new Error('transport must be http or stdio'), { status: 400 });
   const url = String(payload.url ?? existing?.url ?? '').trim();
-  const pkg = String(payload.package ?? existing?.package ?? '').trim();
   if (transport === 'http' && !/^https?:\/\//i.test(url)) throw Object.assign(new Error('A valid http(s) URL is required'), { status: 400 });
-  if (transport === 'stdio' && !validPackage(pkg)) {
-    throw Object.assign(new Error('package must be an npm name with an exact version, e.g. @scope/server@1.2.3'), { status: 400 });
+
+  const hasCommand = Array.isArray(payload.command);
+  const command = hasCommand ? payload.command.map(String).filter(Boolean).slice(0, 50) : [];
+  const storedCommand = parse(existing?.command_json, []);
+  let pkg = String(payload.package ?? existing?.package ?? '').trim();
+  let args = Array.isArray(payload.args) ? payload.args.map(String).slice(0, 50) : parse(existing?.args_json, []);
+  // A PATCH that only toggles enabled/name must not erase a stored command.
+  let commandJson = hasCommand ? command : storedCommand;
+  if (transport === 'stdio') {
+    if (hasCommand && command.length) {
+      const npmSpec = npmPackage(command);
+      pkg = npmSpec === null ? '' : npmSpec;
+      if (npmSpec !== null && !validPackage(npmSpec)) {
+        throw Object.assign(new Error('npm MCP packages must have an exact version, e.g. @scope/server@1.2.3'), { status: 400 });
+      }
+      args = command.slice(1);
+    } else if (!hasCommand && payload.package !== undefined) {
+      // Legacy package/args updates keep using the npx fallback path.
+      commandJson = [];
+      if (!validPackage(pkg)) {
+        throw Object.assign(new Error('package must be an npm name with an exact version, e.g. @scope/server@1.2.3'), { status: 400 });
+      }
+    } else if (!commandJson.length && !validPackage(pkg)) {
+      throw Object.assign(new Error('Command or package with exact version is required, e.g. @scope/server@1.2.3'), { status: 400 });
+    }
   }
-  const args = Array.isArray(payload.args) ? payload.args.map(String).slice(0, 20) : parse(existing?.args_json, []);
-  const secret = (value, prev) =>
-    value === undefined ? prev || '' : value && Object.keys(value).length ? encryptSecret(JSON.stringify(value), config.sessionSecret) : '';
+  if (transport === 'http') {
+    pkg = '';
+    commandJson = [];
+  }
+  const secret = (value, prev) => {
+    const obj = asObject(value);
+    return obj === undefined ? prev || '' : obj && Object.keys(obj).length ? encryptSecret(JSON.stringify(obj), config.sessionSecret) : '';
+  };
   const headersEnc = secret(payload.headers, existing?.headers_enc);
   const envEnc = secret(payload.env, existing?.env_enc);
   const enabled = payload.enabled === undefined ? (existing ? existing.enabled : 1) : payload.enabled ? 1 : 0;
@@ -366,22 +403,24 @@ export function saveMcpServer(db, config, workspaceId, user, payload, existing =
     ? JSON.stringify(payload.allowed_tools.map(String))
     : existing?.allowed_tools_json || '[]';
   const ts = new Date().toISOString();
+  const commandJsonText = JSON.stringify(commandJson);
   const connectionChanged =
-    !existing || url !== existing.url || pkg !== existing.package || headersEnc !== existing.headers_enc || envEnc !== existing.env_enc;
+    !existing || url !== existing.url || pkg !== existing.package || commandJsonText !== (existing.command_json || '[]') ||
+    headersEnc !== existing.headers_enc || envEnc !== existing.env_enc;
 
   if (existing) {
     db.prepare(
       `UPDATE workspace_mcp_servers SET name = ?, transport = ?, url = ?, headers_enc = ?, package = ?, args_json = ?,
-         env_enc = ?, enabled = ?, allowed_tools_json = ?, status = ?, updated_at = ? WHERE id = ?`,
-    ).run(name, transport, url, headersEnc, pkg, JSON.stringify(args), envEnc, enabled, allowed,
+         command_json = ?, env_enc = ?, enabled = ?, allowed_tools_json = ?, status = ?, updated_at = ? WHERE id = ?`,
+    ).run(name, transport, url, headersEnc, pkg, JSON.stringify(args), commandJsonText, envEnc, enabled, allowed,
       connectionChanged ? 'untested' : existing.status, ts, existing.id);
     return existing.id;
   }
   const id = randomUUID();
   db.prepare(
-    `INSERT INTO workspace_mcp_servers (id, workspace_id, name, transport, url, headers_enc, package, args_json, env_enc,
+    `INSERT INTO workspace_mcp_servers (id, workspace_id, name, transport, url, headers_enc, package, args_json, command_json, env_enc,
        enabled, allowed_tools_json, status, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untested', ?, ?, ?)`,
-  ).run(id, workspaceId, name, transport, url, headersEnc, pkg, JSON.stringify(args), envEnc, enabled, allowed, user?.id || null, ts, ts);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untested', ?, ?, ?)`,
+  ).run(id, workspaceId, name, transport, url, headersEnc, pkg, JSON.stringify(args), commandJsonText, envEnc, enabled, allowed, user?.id || null, ts, ts);
   return id;
 }

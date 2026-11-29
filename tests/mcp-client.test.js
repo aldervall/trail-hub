@@ -31,6 +31,7 @@ describe('MCP servers for the local AI', () => {
   let http;
   let httpUrl;
   let pool;
+  let scriptPath;
   const config = {};
   const ws = { id: 'ws-1', slug: 'proj', name: 'Proj' };
   const admin = { id: null };
@@ -42,9 +43,9 @@ describe('MCP servers for the local AI', () => {
     db.prepare(
       "INSERT INTO workspaces (id, team_id, slug, name, description, repos_json, created_at, updated_at) VALUES ('ws-1', 't1', 'proj', 'Proj', '', '[]', '2026-01-01', '2026-01-01')",
     ).run();
-    const script = join(dir, 'fake-mcp.mjs');
+    scriptPath = join(dir, 'fake-mcp.mjs');
     writeFileSync(
-      script,
+      scriptPath,
       `${SERVER_SOURCE}
 import { createInterface } from 'node:readline';
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -53,7 +54,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: reply(msg) }) + '\\n');
 });`,
     );
-    Object.assign(config, { dataDir: dir, sessionSecret: 'test-secret', mcp: { stdioCommand: [process.execPath, script] } });
+    Object.assign(config, { dataDir: dir, sessionSecret: 'test-secret', mcp: { stdioCommand: [process.execPath, scriptPath] } });
 
     // The same server over Streamable HTTP, answering with SSE frames.
     const reply = new Function(`${SERVER_SOURCE}; return reply;`)();
@@ -89,6 +90,44 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(validPackage('server-fetch@latest'), false);
     assert.equal(validPackage('server-fetch'), false);
     assert.throws(() => saveMcpServer(db, config, ws.id, admin, { name: 'x', transport: 'stdio', package: 'evil' }), /exact version/);
+  });
+
+  it('still requires an exact version for npm-style launch commands', () => {
+    assert.throws(
+      () => saveMcpServer(db, config, ws.id, admin, { name: 'bad', transport: 'stdio', command: ['npx', '-y', 'server@latest'] }),
+      /exact version/,
+    );
+    assert.doesNotThrow(() =>
+      saveMcpServer(db, config, ws.id, admin, { name: 'good', transport: 'stdio', command: ['npx', '-y', 'server@1.2.3'] }),
+    );
+  });
+
+  it('runs an arbitrary stdio command from command_json without the hub environment', async () => {
+    process.env.ANOTHER_SECRET_FOR_TEST = 'must-not-leak';
+    const id = saveMcpServer(db, config, ws.id, admin, {
+      name: 'Custom Command',
+      transport: 'stdio',
+      command: [process.execPath, scriptPath],
+      env: { CUSTOM: 'from-custom' },
+    });
+    const stored = db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(id);
+    assert.deepEqual(JSON.parse(stored.command_json), [process.execPath, scriptPath]);
+    assert.equal(stored.package, '');
+    const server = await pool.test(id);
+    assert.equal(server.status, 'ok', server.last_error);
+    assert.deepEqual(server.command, [process.execPath, scriptPath]);
+    const result = JSON.parse(toolResultText(await pool.call(ws.id, id, 'echo', { text: 'custom' })));
+    assert.deepEqual(result, { echo: 'custom', leaked: [], custom: 'from-custom' });
+    delete process.env.ANOTHER_SECRET_FOR_TEST;
+  });
+
+  it('keeps a stored stdio command when patching unrelated fields', () => {
+    const row = db.prepare("SELECT * FROM workspace_mcp_servers WHERE name = 'custom-command'").get();
+    assert.ok(row);
+    saveMcpServer(db, config, ws.id, admin, { enabled: false }, row);
+    const updated = db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(row.id);
+    assert.equal(updated.enabled, 0);
+    assert.deepEqual(JSON.parse(updated.command_json), [process.execPath, scriptPath]);
   });
 
   it('runs an npx-style stdio server without the hub environment and gates tools', async () => {

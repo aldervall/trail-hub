@@ -90,15 +90,22 @@ The first Zitadel user who signs in automatically becomes an `admin` with a star
 ## Connect Your Dev Machines & Projects
 
 1. Go to **Connect & Access** in the web UI and create a named **Device API Token** for each computer (e.g. `MacBook Pro`, `Linux Desktop`, `Travel Laptop`).
-2. Add the remote MCP server once per machine (or per project via `.mcp.json` with `?workspace=<slug>`):
+2. Open **Connect & Access**, choose your client, and copy the ready-made config. The same server URL works everywhere:
+
+```
+https://trail.aldervall.se/mcp?workspace=your-project-slug
+```
+
+   Config formats: Claude Code / Antigravity / Cursor / VS Code (`.mcp.json`), OpenCode (`opencode.json`), and Codex (`.codex/config.toml`). Use a device token in the `Authorization` header; the hub never writes the token into your repo.
 
 ```json
 {
   "mcpServers": {
-    "trail": {
+    "trail-hub": {
+      "type": "http",
       "url": "https://trail.aldervall.se/mcp?workspace=your-project-slug",
       "headers": {
-        "Authorization": "Bearer trl_your_device_token"
+        "Authorization": "Bearer <YOUR_DEVICE_TOKEN>"
       }
     }
   }
@@ -183,13 +190,25 @@ GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
 
 ### MCP servers per project
 
+Press **Install MCP server** in the **GitHub & Tools** tab and either paste a
+config or fill in the manual form.
+
+- **Paste config.** Drop in a `.mcp.json` block (Claude Code, Cursor, VS Code),
+  an `opencode.json` block, a Codex `config.toml` `[mcp_servers.*]` section, a
+  bare URL, or a launch command such as `npx -y @scope/server@1.2.3`. Preview
+  shows what was found with secrets hidden; pick one server and press install.
+  `${VAR}` / `{env:VAR}` references are rejected — paste literal values, since
+  the hub cannot resolve a developer machine's environment.
+- **Copy config.** Every installed server has a **Copy config** menu for the
+  same five client formats, with secret values replaced by placeholders.
 - **Remote servers (Streamable HTTP).** Admins and project owners can add these.
   You give a URL and optional headers. The headers are stored encrypted.
-- **npx servers (stdio).** Only admins can add these, because they run
-  third-party code inside the hub container. The package must have an exact
-  version, e.g. `@scope/server@1.2.3`. The process gets only `PATH`, an isolated
-  `HOME` under `/data/mcp/<id>` and the environment you set for it, never the
-  hub's own secrets.
+- **Local commands (stdio).** Only admins can add these, because they run
+  third-party code inside the hub container. Any command is supported (`npx`,
+  `bunx`, `uvx`, `node`, `python`, …); npm-style launchers must pin an exact
+  package version, e.g. `@scope/server@1.2.3`. The process gets only `PATH`, an
+  isolated `HOME` under `/data/mcp/<id>` and the environment you set for it,
+  never the hub's own secrets.
 - **Which tools the AI may use.** Only tools that declare themselves read-only
   are allowed by default. Switch others on per tool. A *skill* memory can
   recommend tools with tags like `tool:mcp__<server>__<tool>`. When that skill

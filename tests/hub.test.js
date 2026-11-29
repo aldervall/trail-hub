@@ -369,6 +369,91 @@ describe('Trail Hub end-to-end', () => {
     assert.equal(deckPayload.deck.slides.length, 2);
   });
 
+  it('previews and installs pasted MCP configs, generates client snippets, and keeps stdio admin-only', async () => {
+    const auth = { Cookie: adminCookie };
+    const pasted = JSON.stringify({
+      mcpServers: {
+        'Pasted Remote': {
+          url: 'http://127.0.0.1:1/mcp',
+          headers: { Authorization: 'Bearer top-secret-token' },
+        },
+      },
+    });
+
+    const preview = await reqJson(`/api/v1/workspaces/${workspaceSlug}/mcp-servers/parse`, {
+      method: 'POST',
+      headers: auth,
+      body: { config: pasted },
+    });
+    assert.equal(preview.res.status, 200);
+    assert.equal(preview.json.entries[0].name, 'pasted-remote');
+    assert.equal(preview.json.entries[0].headers.Authorization, '<hidden>');
+    assert.ok(!JSON.stringify(preview.json).includes('top-secret-token'));
+
+    const installed = await reqJson(`/api/v1/workspaces/${workspaceSlug}/mcp-servers`, {
+      method: 'POST',
+      headers: auth,
+      body: { config: pasted, index: 0 },
+    });
+    assert.equal(installed.res.status, 201, installed.text);
+    assert.equal(installed.json.server.name, 'pasted-remote');
+    assert.ok(!JSON.stringify(installed.json).includes('top-secret-token'));
+
+    const generated = await reqJson(
+      `/api/v1/workspaces/${workspaceSlug}/mcp-servers/${installed.json.server.id}/config?client=codex`,
+      { headers: auth },
+    );
+    assert.equal(generated.res.status, 200);
+    assert.match(generated.json.text, /\[mcp_servers\.pasted-remote\]/);
+    assert.match(generated.json.text, /http_headers = \{ "Authorization" = "<YOUR_VALUE>" \}/);
+    assert.ok(!generated.json.text.includes('top-secret-token'));
+
+    for (const client of ['opencode', 'codex', 'cursor', 'vscode']) {
+      const snippets = await reqJson(`/api/v1/workspaces/${workspaceSlug}/snippets?client=${client}`, {
+        headers: auth,
+      });
+      assert.equal(snippets.res.status, 200);
+      assert.ok(snippets.json.mcpJson.includes('<YOUR_DEVICE_TOKEN>'));
+      assert.equal(snippets.json.client, client);
+    }
+
+    const teams = await reqJson('/api/v1/teams', { headers: auth });
+    const team = teams.json.teams.find((t) => t.name === 'Aldervall Team');
+    const newUser = await reqJson('/api/v1/users', {
+      method: 'POST',
+      headers: auth,
+      body: { username: 'mcpmember', password: 'memberpassword123', team_id: team.id },
+    });
+    assert.equal(newUser.res.status, 201);
+    const login = await reqJson('/api/v1/auth/login', {
+      method: 'POST',
+      body: { username: 'mcpmember', password: 'memberpassword123' },
+    });
+    const memberAuth = { Cookie: login.res.headers.get('set-cookie').split(';')[0] };
+
+    const localConfig = JSON.stringify({
+      mcpServers: { local: { command: 'node', args: ['server.mjs'] } },
+    });
+    const memberPreview = await reqJson(`/api/v1/workspaces/${workspaceSlug}/mcp-servers/parse`, {
+      method: 'POST',
+      headers: memberAuth,
+      body: { config: localConfig },
+    });
+    assert.equal(memberPreview.json.entries[0].requires_admin, true);
+    const memberInstall = await reqJson(`/api/v1/workspaces/${workspaceSlug}/mcp-servers`, {
+      method: 'POST',
+      headers: memberAuth,
+      body: { config: localConfig },
+    });
+    assert.equal(memberInstall.res.status, 403);
+    const memberRemote = await reqJson(`/api/v1/workspaces/${workspaceSlug}/mcp-servers`, {
+      method: 'POST',
+      headers: memberAuth,
+      body: { config: pasted },
+    });
+    assert.equal(memberRemote.res.status, 403);
+  });
+
   it('deletes a project and cascades its data, while ordinary members cannot destroy it', async () => {
     const auth = { Cookie: adminCookie };
     const teams = await reqJson('/api/v1/teams', { headers: auth });

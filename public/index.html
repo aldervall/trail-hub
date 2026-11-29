@@ -487,8 +487,17 @@
 
             <div class="snippet-block">
               <div class="row between">
-                <label class="sm bold">Remote MCP Server Config (Antigravity / Claude Code / Cursor)</label>
-                <button class="btn ghost xs copy-btn" data-copy="snippetMcp">Copy</button>
+                <label class="sm bold" for="snippetClient">Remote MCP Server Config</label>
+                <div class="row gap-xs">
+                  <select id="snippetClient" aria-label="MCP client config format">
+                    <option value="claude">Claude Code / Antigravity</option>
+                    <option value="cursor">Cursor</option>
+                    <option value="vscode">VS Code</option>
+                    <option value="opencode">OpenCode</option>
+                    <option value="codex">Codex (TOML)</option>
+                  </select>
+                  <button class="btn ghost xs copy-btn" data-copy="snippetMcp">Copy</button>
+                </div>
               </div>
               <pre id="snippetMcp" class="code-box"></pre>
             </div>

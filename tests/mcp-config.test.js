@@ -1,0 +1,147 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { formatClientConfig, parseMcpConfig } from '../src/mcp-config.js';
+
+describe('MCP client config import/export', () => {
+  it('parses a Claude/Cursor .mcp.json block, including JSONC comments', () => {
+    const { entries, warnings } = parseMcpConfig(`{
+      // shared with the team
+      "mcpServers": {
+        "Fetch Server": { "type": "streamable-http", "url": "https://mcp.example.com/mcp", "headers": { "X-Key": "abc" } },
+      }
+    }`);
+    assert.deepEqual(warnings, []);
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0], {
+      name: 'fetch-server',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      headers: { 'X-Key': 'abc' },
+      command: [],
+      env: [],
+      warnings: [],
+    });
+  });
+
+  it('parses an OpenCode local server with command array and environment', () => {
+    const { entries } = parseMcpConfig({
+      $schema: 'https://opencode.ai/config.json',
+      mcp: {
+        servers: {
+          everything: {
+            type: 'local',
+            command: ['npx', '-y', '@modelcontextprotocol/server-everything@1.0.0'],
+            environment: { LOG_LEVEL: 'info' },
+          },
+        },
+      },
+    });
+    assert.equal(entries[0].transport, 'stdio');
+    assert.deepEqual(entries[0].command, ['npx', '-y', '@modelcontextprotocol/server-everything@1.0.0']);
+    assert.deepEqual(entries[0].env, [['LOG_LEVEL', 'info']]);
+  });
+
+  it('parses a Codex config.toml server and its env table', () => {
+    const toml = `[mcp_servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp@1.0.0"]
+
+[mcp_servers.context7.env]
+MY_KEY = "value"
+
+[mcp_servers.figma]
+url = "https://mcp.figma.com/mcp"
+http_headers = { "X-Region" = "us-east-1" }
+`;
+    const { entries } = parseMcpConfig(toml);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries[0].command, ['npx', '-y', '@upstash/context7-mcp@1.0.0']);
+    assert.deepEqual(entries[0].env, [['MY_KEY', 'value']]);
+    assert.equal(entries[1].transport, 'http');
+    assert.deepEqual(entries[1].headers, { 'X-Region': 'us-east-1' });
+    const one = parseMcpConfig(toml, { index: 1 });
+    assert.equal(one.entries.length, 1);
+    assert.equal(one.entries[0].name, 'figma');
+  });
+
+  it('accepts a bare URL or command and tokenises quoted arguments', () => {
+    assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
+    assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
+  });
+
+  it('rejects unsupported environment placeholders, transports and bad shapes', () => {
+    assert.throws(() => parseMcpConfig('{"mcpServers":{"x":{"url":"https://a.test/mcp","headers":{"Authorization":"Bearer ${TOKEN}"}}}}'), /placeholders/);
+    assert.throws(() => parseMcpConfig('{"mcpServers":{"x":{"type":"sse","url":"https://a.test/sse"}}}'), /not supported/);
+    assert.throws(() => parseMcpConfig('{"mcpServers":{"x":{"url":"ftp://a.test"}}}'), /http\(s\) URL/);
+    assert.throws(() => parseMcpConfig('{ not json at all }'), /Invalid JSON/);
+  });
+
+  it('applies a single name override and warns about ignored fields', () => {
+    const { entries, warnings } = parseMcpConfig(
+      { mcpServers: { old: { url: 'https://a.test/mcp', enabled: false, cwd: '/etc' } } },
+      { name: 'New Name' },
+    );
+    assert.equal(entries[0].name, 'new-name');
+    assert.ok(warnings.some((w) => w.includes('cwd')));
+  });
+
+  it('accepts older OpenCode mcp maps and warns about mixed URL/command entries', () => {
+    const { entries } = parseMcpConfig({
+      mcp: { legacy: { type: 'local', command: ['uvx', 'server@1.0.0'] } },
+    });
+    assert.equal(entries[0].name, 'legacy');
+    assert.deepEqual(entries[0].command, ['uvx', 'server@1.0.0']);
+
+    const mixed = parseMcpConfig({
+      mcpServers: { mixed: { url: 'https://a.test/mcp', command: 'python', args: ['server.py'] } },
+    });
+    assert.equal(mixed.entries[0].transport, 'stdio');
+    assert.ok(mixed.warnings.some((w) => w.includes('Ignored URL')));
+  });
+
+  it('exports each client format with secrets redacted by default', () => {
+    const entry = {
+      name: 'My Server',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      headers: { Authorization: 'Bearer super-secret' },
+      command: [],
+      env: {},
+    };
+    assert.deepEqual(JSON.parse(formatClientConfig(entry, 'claude')).mcpServers['my-server'], {
+      type: 'http',
+      url: entry.url,
+      headers: { Authorization: '<YOUR_VALUE>' },
+    });
+    assert.ok(!formatClientConfig(entry, 'opencode').includes('super-secret'));
+    const opencode = JSON.parse(formatClientConfig(entry, 'opencode', { includeSecrets: true }));
+    assert.equal(opencode.mcp.servers['my-server'].oauth, false);
+    assert.equal(opencode.mcp.servers['my-server'].headers.Authorization, 'Bearer super-secret');
+    const cursor = JSON.parse(formatClientConfig(entry, 'cursor'));
+    assert.equal(cursor.mcpServers['my-server'].type, undefined);
+    const codex = formatClientConfig(entry, 'codex');
+    assert.match(codex, /\[mcp_servers\.my-server\]/);
+    assert.match(codex, /http_headers = \{ "Authorization" = "<YOUR_VALUE>" \}/);
+  });
+
+  it('exports stdio commands and env vars for VS Code and Codex', () => {
+    const entry = {
+      name: 'python-tools',
+      transport: 'stdio',
+      command: ['python', '-m', 'server.mjs'],
+      env: { API_KEY: 'secret' },
+    };
+    const vscode = JSON.parse(formatClientConfig(entry, 'vscode'));
+    assert.deepEqual(vscode.mcpServers['python-tools'], {
+      type: 'stdio',
+      command: 'python',
+      args: ['-m', 'server.mjs'],
+      env: { API_KEY: '<YOUR_VALUE>' },
+    });
+    const codex = formatClientConfig(entry, 'codex', { includeSecrets: true });
+    assert.match(codex, /command = "python"/);
+    assert.match(codex, /args = \["-m", "server.mjs"\]/);
+    assert.match(codex, /\[mcp_servers\.python-tools\.env\]/);
+    assert.match(codex, /API_KEY = "secret"/);
+  });
+});

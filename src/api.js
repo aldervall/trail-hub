@@ -33,6 +33,7 @@ import {
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
 import { handleGitHubSetup, handleWorkspaceIntegrations } from './integrations-api.js';
+import { CLIENT_OPTIONS, formatClientConfig } from './mcp-config.js';
 import {
   applyLearningSuggestion,
   dismissLearningSuggestion,
@@ -73,21 +74,18 @@ import {
 } from './ai.js';
 import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
 
-export function buildProjectSnippets(publicUrl, workspace) {
+export function buildProjectSnippets(publicUrl, workspace, client = 'claude') {
   const mcpUrl = `${publicUrl}/mcp?workspace=${encodeURIComponent(workspace.slug)}`;
-  const mcpJson = JSON.stringify(
+  const option = CLIENT_OPTIONS.find((c) => c.id === client) || CLIENT_OPTIONS[0];
+  const mcpJson = formatClientConfig(
     {
-      mcpServers: {
-        'trail-hub': {
-          url: mcpUrl,
-          headers: {
-            Authorization: 'Bearer <YOUR_DEVICE_TOKEN>',
-          },
-        },
-      },
+      name: 'trail-hub',
+      transport: 'http',
+      url: mcpUrl,
+      headers: { Authorization: 'Bearer <YOUR_DEVICE_TOKEN>' },
     },
-    null,
-    2,
+    option.id,
+    { includeSecrets: true },
   );
 
   const agentsSnippet = `## Project Memory & Brand (Trail Hub)
@@ -110,7 +108,15 @@ This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
     2,
   );
 
-  return { mcpUrl, mcpJson, agentsSnippet, trailConfig };
+  return {
+    mcpUrl,
+    mcpJson,
+    client: option.id,
+    filename: option.filename,
+    clients: CLIENT_OPTIONS.map(({ id, label }) => ({ id, label })),
+    agentsSnippet,
+    trailConfig,
+  };
 }
 
 const chatJobs = new Map();
@@ -880,7 +886,8 @@ export async function handleApiRequest(
       }
 
       if (sub === '/snippets' && method === 'GET') {
-        return sendJson(res, 200, buildProjectSnippets(config.publicUrl, ws));
+        const client = new URL(req.url, 'http://x').searchParams.get('client') || 'claude';
+        return sendJson(res, 200, buildProjectSnippets(config.publicUrl, ws, client));
       }
 
       if (sub === '/activity' && method === 'GET') {

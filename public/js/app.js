@@ -485,6 +485,14 @@ async function loadFindings(base) {
   });
 }
 
+const MCP_CLIENTS = [
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'cursor', label: 'Cursor' },
+  { id: 'vscode', label: 'VS Code' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'codex', label: 'Codex (TOML)' },
+];
+
 function renderMcp(base, data) {
   const el = $('mcpServers');
   $('mcpAddBtn').hidden = !data.can_manage;
@@ -500,7 +508,7 @@ function renderMcp(base, data) {
       return `<div class="int-row">
         <div class="int-row-head">
           <b>${esc(s.name)}</b>
-          <span class="xs ${s.status === 'ok' ? 'status-ok' : s.status === 'error' ? 'status-error' : 'muted'}">${esc(s.transport === 'stdio' ? `npx ${s.package}` : s.url)} · ${esc(s.status)}</span>
+          <span class="xs ${s.status === 'ok' ? 'status-ok' : s.status === 'error' ? 'status-error' : 'muted'}">${esc(s.transport === 'stdio' ? (s.command?.length ? s.command.join(' ') : `npx ${s.package}`) : s.url)} · ${esc(s.status)}</span>
         </div>
         ${s.last_error ? `<div class="xs status-error">${esc(s.last_error)}</div>` : ''}
         <div class="int-tools">
@@ -510,7 +518,12 @@ function renderMcp(base, data) {
             )
             .join('') || '<span class="muted xs">No tools listed yet. Press Test.</span>'}
         </div>
-        ${
+        <div class="row gap-xs">
+          <select data-config-client="${esc(s.id)}" aria-label="Config format for ${esc(s.name)}">
+            ${MCP_CLIENTS.map((c) => `<option value="${c.id}">${c.label}</option>`).join('')}
+          </select>
+          <button class="btn ghost xs" data-config="${esc(s.id)}">Copy config</button>
+        </div>${
           data.can_manage
             ? `<div class="row gap-xs">
                 <button class="btn ghost xs" data-test="${esc(s.id)}">Test</button>
@@ -540,12 +553,17 @@ function renderMcp(base, data) {
       }
     });
   });
-  el.querySelectorAll('[data-test],[data-toggle],[data-remove]').forEach((btn) => {
+  el.querySelectorAll('[data-config],[data-test],[data-toggle],[data-remove]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const id = btn.dataset.test || btn.dataset.toggle || btn.dataset.remove;
+      const id = btn.dataset.config || btn.dataset.test || btn.dataset.toggle || btn.dataset.remove;
       btn.disabled = true;
       try {
-        if (btn.dataset.test) {
+        if (btn.dataset.config) {
+          const client = el.querySelector(`[data-config-client="${id}"]`)?.value || 'claude';
+          const { text, filename } = await api(`${base}/mcp-servers/${encodeURIComponent(id)}/config?client=${encodeURIComponent(client)}`);
+          await navigator.clipboard.writeText(text);
+          toast(`Copied ${filename} config to clipboard`);
+        } else if (btn.dataset.test) {
           const { server } = await api(`${base}/mcp-servers/${encodeURIComponent(id)}/test`, { method: 'POST' });
           toast(server.status === 'ok' ? `${server.tools.length} tool(s) found` : server.last_error || 'Test failed');
         } else if (btn.dataset.toggle) {
@@ -557,7 +575,8 @@ function renderMcp(base, data) {
       } catch (err) {
         toast(err.message);
       }
-      await loadIntegrationsTab();
+      if (!btn.dataset.config) await loadIntegrationsTab();
+      else btn.disabled = false;
     });
   });
 }
@@ -565,24 +584,57 @@ function renderMcp(base, data) {
 function openMcpModal(base, canStdio) {
   openModal(
     `Install MCP server on ${projectName()}`,
-    `<form id="mcpForm" class="stack sm">
-      <label><span>Name</span><input name="name" required placeholder="e.g. fetch" /></label>
-      <label><span>Type</span>
-        <select name="transport">
-          <option value="http">Remote server (Streamable HTTP URL)</option>
-          ${canStdio ? '<option value="stdio">npx package (runs inside the hub)</option>' : ''}
-        </select>
-      </label>
-      <label data-for="http"><span>URL</span><input name="url" placeholder="https://mcp.example.com/mcp" /></label>
-      <label data-for="http"><span>Headers (JSON, stored encrypted)</span><input name="headers" placeholder='{"Authorization":"Bearer …"}' /></label>
-      <label data-for="stdio" hidden><span>Package with exact version</span><input name="package" placeholder="@modelcontextprotocol/server-fetch@1.2.3" /></label>
-      <label data-for="stdio" hidden><span>Arguments (one per line)</span><textarea name="args" rows="2"></textarea></label>
-      <label data-for="stdio" hidden><span>Environment (JSON, stored encrypted)</span><input name="env" placeholder='{"API_KEY":"…"}' /></label>
-      <p class="muted xs" data-for="stdio" hidden>npx servers run third-party code in the hub container. They get only PATH, an isolated HOME and the environment you set here.</p>
-      <div class="row gap-sm"><button class="btn primary sm" type="submit">Install and test</button></div>
-    </form>`,
+    `<div class="stack sm">
+      <div class="row gap-xs">
+        <button type="button" class="btn primary xs" data-mode="paste">Paste config</button>
+        <button type="button" class="btn ghost xs" data-mode="manual">Manual</button>
+      </div>
+      <div data-panel="paste" class="stack xs">
+        <p class="muted xs">Paste a <code>.mcp.json</code> block, <code>opencode.json</code>, Codex <code>config.toml</code>, a URL, or a launch command. Secrets are encrypted on the hub.</p>
+        <textarea id="mcpConfigText" rows="7" class="code-box" placeholder='{
+  "mcpServers": {
+    "fetch": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-fetch@1.2.3"] }
+  }
+}'></textarea>
+        <div class="row gap-sm"><button type="button" id="mcpPreviewBtn" class="btn sm">Preview</button></div>
+        <div id="mcpPreview" class="stack xs"></div>
+        <div class="row gap-sm"><button type="button" id="mcpPasteInstallBtn" class="btn primary sm" disabled>Install and test</button></div>
+      </div>
+      <div data-panel="manual" class="stack sm" hidden>
+        <form id="mcpForm" class="stack sm">
+          <label><span>Name</span><input name="name" required placeholder="e.g. fetch" /></label>
+          <label><span>Type</span>
+            <select name="transport">
+              <option value="http">Remote server (Streamable HTTP URL)</option>
+              ${canStdio ? '<option value="stdio">Local command (runs inside the hub)</option>' : ''}
+            </select>
+          </label>
+          <label data-for="http"><span>URL</span><input name="url" placeholder="https://mcp.example.com/mcp" /></label>
+          <label data-for="http"><span>Headers (JSON, stored encrypted)</span><input name="headers" placeholder='{"Authorization":"Bearer …"}' /></label>
+          <label data-for="stdio" hidden><span>Command (one argument per line)</span><textarea name="command" rows="3" placeholder="npx&#10;-y&#10;@modelcontextprotocol/server-fetch@1.2.3"></textarea></label>
+          <label data-for="stdio" hidden><span>Environment (JSON, stored encrypted)</span><input name="env" placeholder='{"API_KEY":"…"}' /></label>
+          <p class="muted xs" data-for="stdio" hidden>Local commands run third-party code in the hub container with only PATH, an isolated HOME and the environment you set here. npm packages need an exact version.</p>
+          <div class="row gap-sm"><button class="btn primary sm" type="submit">Install and test</button></div>
+        </form>
+      </div>
+    </div>`,
     (root) => {
       const form = root.querySelector('#mcpForm');
+      const preview = root.querySelector('#mcpPreview');
+      const installBtn = root.querySelector('#mcpPasteInstallBtn');
+      let entries = [];
+
+      root.querySelectorAll('[data-mode]').forEach((tab) => {
+        tab.onclick = () => {
+          root.querySelectorAll('[data-panel]').forEach((panel) => {
+            panel.hidden = panel.dataset.panel !== tab.dataset.mode;
+          });
+          root.querySelectorAll('[data-mode]').forEach((btn) => {
+            btn.className = `btn ${btn === tab ? 'primary' : 'ghost'} xs`;
+          });
+        };
+      });
+
       const sync = () => {
         const t = form.transport.value;
         form.querySelectorAll('[data-for]').forEach((el) => {
@@ -591,13 +643,71 @@ function openMcpModal(base, canStdio) {
       };
       form.transport.addEventListener('change', sync);
       sync();
+
+      const json = (value) => {
+        const v = String(value || '').trim();
+        if (!v) return undefined;
+        return JSON.parse(v);
+      };
+      const installed = async (server) => {
+        closeModal();
+        toast(
+          server.status === 'ok'
+            ? `Installed ${server.name} on ${projectName()}: ${server.tools.length} tool(s)`
+            : `Installed on ${projectName()}, but the test failed: ${server.last_error}`,
+        );
+        await loadIntegrationsTab();
+      };
+
+      root.querySelector('#mcpPreviewBtn').onclick = async () => {
+        const text = root.querySelector('#mcpConfigText').value.trim();
+        if (!text) return toast('Paste a config, URL or command first');
+        try {
+          const data = await api(`${base}/mcp-servers/parse`, { method: 'POST', body: { config: text } });
+          entries = data.entries;
+          preview.innerHTML =
+            data.warnings.map((w) => `<div class="xs status-error">${esc(w)}</div>`).join('') +
+            entries
+              .map(
+                (entry, i) => `<label class="int-row">
+                  <input type="radio" name="mcpEntry" value="${i}" ${i === 0 ? 'checked' : ''} />
+                  <b>${esc(entry.name)}</b>
+                  <span class="xs muted">${esc(entry.transport === 'http' ? entry.url : entry.command.join(' '))}</span>
+                  <input data-entry-name="${i}" value="${esc(entry.name)}" aria-label="Name for server ${i + 1}" />
+                  ${entry.requires_admin ? '<span class="xs status-error">Only admins can install local commands</span>' : ''}
+                </label>`,
+              )
+              .join('') || '<span class="muted xs">No servers found.</span>';
+          const selected = () => entries[Number(preview.querySelector('input[name=mcpEntry]:checked')?.value || 0)];
+          const updateInstall = () => {
+            installBtn.disabled = !selected() || Boolean(selected()?.requires_admin);
+          };
+          preview.querySelectorAll('input[name=mcpEntry]').forEach((box) => {
+            box.addEventListener('change', updateInstall);
+          });
+          updateInstall();
+          installBtn.onclick = async () => {
+            const entry = selected();
+            if (!entry) return;
+            const name = preview.querySelector(`[data-entry-name="${entries.indexOf(entry)}"]`)?.value || entry.name;
+            try {
+              const { server } = await api(`${base}/mcp-servers`, {
+                method: 'POST',
+                body: { config: text, index: entries.indexOf(entry), name },
+              });
+              await installed(server);
+            } catch (err) {
+              toast(err.message);
+            }
+          };
+          if (entries.length) toast(`${entries.length} server(s) found — review and install`);
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const json = (value) => {
-          const v = String(value || '').trim();
-          if (!v) return undefined;
-          return JSON.parse(v);
-        };
         try {
           const t = form.transport.value;
           const body = { name: form.name.value, transport: t };
@@ -605,18 +715,11 @@ function openMcpModal(base, canStdio) {
             body.url = form.url.value.trim();
             body.headers = json(form.headers.value);
           } else {
-            body.package = form.package.value.trim();
-            body.args = form.args.value.split('\n').map((a) => a.trim()).filter(Boolean);
+            body.command = form.command.value.split('\n').map((a) => a.trim()).filter(Boolean);
             body.env = json(form.env.value);
           }
           const { server } = await api(`${base}/mcp-servers`, { method: 'POST', body });
-          closeModal();
-          toast(
-            server.status === 'ok'
-              ? `Installed ${server.name} on ${projectName()}: ${server.tools.length} tool(s)`
-              : `Installed on ${projectName()}, but the test failed: ${server.last_error}`,
-          );
-          await loadIntegrationsTab();
+          await installed(server);
         } catch (err) {
           toast(err instanceof SyntaxError ? 'Headers and environment must be valid JSON' : err.message);
         }
@@ -3280,11 +3383,15 @@ async function loadConnectTab() {
   renderDevices(tokens);
 
   if (state.activeWorkspace) {
-    const snippets = await api(
-      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/snippets`,
-    );
-    $('snippetMcp').textContent = snippets.mcpJson;
-    $('snippetAgents').textContent = snippets.agentsSnippet;
+    const slug = encodeURIComponent(state.activeWorkspace.slug);
+    const loadSnippets = async () => {
+      const client = $('snippetClient').value;
+      const snippets = await api(`/api/v1/workspaces/${slug}/snippets?client=${encodeURIComponent(client)}`);
+      $('snippetMcp').textContent = snippets.mcpJson;
+      $('snippetAgents').textContent = snippets.agentsSnippet;
+    };
+    $('snippetClient').onchange = () => loadSnippets().catch((err) => toast(err.message));
+    await loadSnippets();
   }
 
   $('teamsList').innerHTML = teams

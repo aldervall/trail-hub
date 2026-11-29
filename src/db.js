@@ -439,6 +439,7 @@ export function openDatabase(dbPath) {
       headers_enc TEXT NOT NULL DEFAULT '',
       package TEXT NOT NULL DEFAULT '',
       args_json TEXT NOT NULL DEFAULT '[]',
+      command_json TEXT NOT NULL DEFAULT '[]',
       env_enc TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
       tools_json TEXT NOT NULL DEFAULT '[]',
@@ -451,6 +452,18 @@ export function openDatabase(dbPath) {
       UNIQUE (workspace_id, name)
     );
   `);
+
+  // Existing installs keep working: an empty command_json falls back to the
+  // legacy npx package + args path in mcp-client.js.
+  const mcpCols = new Set(
+    db
+      .prepare('PRAGMA table_info(workspace_mcp_servers)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!mcpCols.has('command_json')) {
+    db.exec("ALTER TABLE workspace_mcp_servers ADD COLUMN command_json TEXT NOT NULL DEFAULT '[]';");
+  }
 
   // Existing installations gain the fix toggle without losing their settings.
   const repoCols = new Set(

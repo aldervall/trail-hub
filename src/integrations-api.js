@@ -9,9 +9,18 @@ import { createGitHubClient, readState, signState, verifyWebhook } from './githu
 import { ensureRepoOnWorkspace } from './memory.js';
 import { repoShortName } from './github-review.js';
 import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
+import { decryptSecret } from './ai.js';
+import { CLIENT_OPTIONS, formatClientConfig, parseMcpConfig } from './mcp-config.js';
 import { findAccessibleWorkspace } from './auth.js';
 
 const nowIso = () => new Date().toISOString();
+const parseJson = (text, fallback) => {
+  try {
+    return JSON.parse(text || '');
+  } catch {
+    return fallback;
+  }
+};
 
 /** Admins and the project team's owners may change integrations. */
 export function canManage(db, user, ws) {
@@ -221,18 +230,77 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     return sendJson(res, 200, { servers: rows.map(serializeMcpServer), can_manage: manage, can_install_stdio: user.role === 'admin' });
   }
 
+  // Parse configs from other clients without writing anything: the UI previews
+  // this before installing, and secret values are never sent back to the page.
+  if (sub === '/mcp-servers/parse' && method === 'POST') {
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    try {
+      const { entries, warnings } = parseMcpConfig(body.config, { name: body.name || '', index: body.index ?? null });
+      return sendJson(res, 200, {
+        entries: entries.map((entry) => ({
+          name: entry.name,
+          transport: entry.transport,
+          url: entry.url,
+          command: entry.command,
+          headers: Object.fromEntries(Object.keys(entry.headers).map((key) => [key, '<hidden>'])),
+          env: entry.env.map(([key]) => [key, '<hidden>']),
+          requires_admin: entry.transport === 'stdio' && user.role !== 'admin',
+        })),
+        warnings,
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
   if (sub === '/mcp-servers' && method === 'POST') {
     if (!manage) return deny();
     const body = await readJsonBody(req, config.maxBodyBytes);
+    let input = body;
+    if (body.config !== undefined) {
+      try {
+        const { entries } = parseMcpConfig(body.config, { name: body.name || '', index: body.index ?? null });
+        if (entries.length !== 1) return sendJson(res, 400, { error: 'Choose one server from this config to install' });
+        input = entries[0];
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+    }
+    const transport = { 'streamable-http': 'http', remote: 'http', local: 'stdio' }[input.transport] || input.transport;
     // stdio servers run third-party code inside the hub container: admins only.
-    if (body.transport === 'stdio' && user.role !== 'admin') return sendJson(res, 403, { error: 'Only admins can install npx (stdio) MCP servers' });
+    if (transport === 'stdio' && user.role !== 'admin') return sendJson(res, 403, { error: 'Only admins can install local (stdio) MCP servers' });
     try {
-      const id = saveMcpServer(db, config, ws.id, user, body);
+      const id = saveMcpServer(db, config, ws.id, user, input);
       const server = mcpPool ? await mcpPool.test(id) : serializeMcpServer(db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(id));
       return sendJson(res, 201, { server });
     } catch (err) {
       const status = String(err.message).includes('UNIQUE') ? 409 : err.status || 400;
       return sendJson(res, status, { error: status === 409 ? 'A server with that name already exists' : err.message });
+    }
+  }
+
+  const configMatch = sub.match(/^\/mcp-servers\/([^/]+)\/config$/);
+  if (configMatch && method === 'GET') {
+    const row = db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ? AND workspace_id = ?').get(configMatch[1], ws.id);
+    if (!row) return sendJson(res, 404, { error: 'MCP server not found' });
+    const client = new URL(req.url, 'http://x').searchParams.get('client') || 'claude';
+    const option = CLIENT_OPTIONS.find((c) => c.id === client);
+    if (!option) return sendJson(res, 400, { error: 'Unknown MCP client' });
+    try {
+      const text = formatClientConfig(
+        {
+          name: row.name,
+          transport: row.transport,
+          url: row.url,
+          command: parseJson(row.command_json, []),
+          headers: parseJson(decryptSecret(row.headers_enc, config.sessionSecret), {}),
+          env: parseJson(decryptSecret(row.env_enc, config.sessionSecret), {}),
+        },
+        client,
+      );
+      return sendJson(res, 200, { text, filename: option.filename, client });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
     }
   }
 
@@ -242,16 +310,27 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     if (!row) return sendJson(res, 404, { error: 'MCP server not found' });
     if (!manage) return deny();
     if (row.transport === 'stdio' && user.role !== 'admin' && method !== 'GET') {
-      return sendJson(res, 403, { error: 'Only admins can change npx (stdio) MCP servers' });
+      return sendJson(res, 403, { error: 'Only admins can change local (stdio) MCP servers' });
     }
     if (mcpMatch[2] && method === 'POST') {
       return sendJson(res, 200, { server: mcpPool ? await mcpPool.test(row.id) : serializeMcpServer(row) });
     }
     if (!mcpMatch[2] && method === 'PATCH') {
       const body = await readJsonBody(req, config.maxBodyBytes);
-      if (body.transport === 'stdio' && user.role !== 'admin') return sendJson(res, 403, { error: 'Only admins can install npx (stdio) MCP servers' });
+      let input = body;
+      if (body.config !== undefined) {
+        try {
+          const { entries } = parseMcpConfig(body.config, { name: body.name || '', index: body.index ?? null });
+          if (entries.length !== 1) return sendJson(res, 400, { error: 'Choose one server from this config to install' });
+          input = entries[0];
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+      const transport = { 'streamable-http': 'http', remote: 'http', local: 'stdio' }[input.transport] || input.transport || row.transport;
+      if (transport === 'stdio' && user.role !== 'admin') return sendJson(res, 403, { error: 'Only admins can change local (stdio) MCP servers' });
       try {
-        saveMcpServer(db, config, ws.id, user, body, row);
+        saveMcpServer(db, config, ws.id, user, input, row);
       } catch (err) {
         return sendJson(res, err.status || 400, { error: err.message });
       }
