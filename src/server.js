@@ -8,6 +8,7 @@ import { handleApiRequest } from './api.js';
 import { createMcpHandler } from './mcp.js';
 import { createOidcHandler } from './oidc.js';
 import { createLiveHub } from './live.js';
+import { handleCliRequest } from './cli-api.js';
 import { sendJson, sendText, serveStaticFile } from './http-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -60,6 +61,11 @@ export function createApp(overrides = {}) {
       return handleMcp(req, res, url);
     }
 
+    // Trail CLI API (trail login / workspace add / sync)
+    if (path.startsWith('/api/cli/')) {
+      return handleCliRequest(db, config, req, res, url);
+    }
+
     // REST API
     if (path.startsWith('/api/v1/')) {
       return handleApiRequest(
@@ -83,6 +89,9 @@ export function createApp(overrides = {}) {
 
     // Static web UI
     if (req.method === 'GET') {
+      if (path === '/connect' || path === '/connect/') {
+        if (serveStaticFile(res, PUBLIC_DIR, 'connect.html')) return;
+      }
       if (path === '/tv' || path === '/tv/') {
         if (serveStaticFile(res, PUBLIC_DIR, 'tv.html')) return;
       }

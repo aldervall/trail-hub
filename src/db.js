@@ -255,6 +255,36 @@ export function openDatabase(dbPath) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_tv_pairings_exp ON tv_pairings(expires_at);
+
+    CREATE TABLE IF NOT EXISTS cli_login_codes (
+      code_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cli_handoffs (
+      state_hash TEXT PRIMARY KEY,
+      repo_json TEXT NOT NULL DEFAULT 'null',
+      repos_json TEXT NOT NULL DEFAULT '[]',
+      pair TEXT NOT NULL DEFAULT '',
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_repos (
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      key TEXT NOT NULL,
+      name TEXT NOT NULL,
+      added_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, key)
+    );
   `);
 
   // Safe idempotent column migrations for existing trail.db files
@@ -266,6 +296,10 @@ export function openDatabase(dbPath) {
   );
   if (!learningCols.has('scope')) {
     db.exec("ALTER TABLE learnings ADD COLUMN scope TEXT NOT NULL DEFAULT 'team';");
+  }
+  if (!learningCols.has('cli_path')) {
+    db.exec("ALTER TABLE learnings ADD COLUMN cli_path TEXT NOT NULL DEFAULT '';");
+    db.exec("ALTER TABLE learnings ADD COLUMN cli_hash TEXT NOT NULL DEFAULT '';");
   }
   if (!learningCols.has('source')) {
     db.exec("ALTER TABLE learnings ADD COLUMN source TEXT NOT NULL DEFAULT 'agent';");

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sign in the Trail CLI</title>
+<style>
+  :root { color-scheme: light dark; --bg:#fff; --fg:#14161a; --muted:#6b7280; --line:#d8dce3; --accent:#2f6df6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12141a; --fg:#eceef2; --muted:#9aa3b2; --line:#2a2f3a; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,sans-serif; display:grid; place-items:center; min-height:100vh; }
+  main { width:min(420px,100% - 32px); }
+  h1 { font-size:1.3rem; margin:0 0 .25rem; }
+  p { color:var(--muted); margin:.25rem 0 1rem; }
+  label { display:block; font-size:.85rem; margin:.75rem 0 .25rem; }
+  input, select, button { width:100%; box-sizing:border-box; padding:.6rem .7rem; font:inherit; border:1px solid var(--line); border-radius:8px; background:transparent; color:inherit; }
+  button { background:var(--accent); color:#fff; border:0; margin-top:1rem; cursor:pointer; }
+  .err { color:#d33; margin-top:.75rem; } .ok { color:#1a9d4b; }
+  [hidden] { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sign in the Trail CLI</h1>
+  <p id="msg">Checking link…</p>
+  <form id="login" hidden>
+    <label>Username<input id="u" autocomplete="username" required /></label>
+    <label>Password<input id="p" type="password" autocomplete="current-password" required /></label>
+    <button>Sign in</button>
+  </form>
+  <form id="pick" hidden>
+    <label>Workspace<select id="ws"></select></label>
+    <button>Approve this laptop</button>
+  </form>
+  <div id="err" class="err"></div>
+</main>
+<script>
+const state = new URLSearchParams(location.search).get('state') || '';
+const $ = (id) => document.getElementById(id);
+const j = async (path, opts = {}) => {
+  const r = await fetch(path, { credentials: 'same-origin', headers: { 'content-type': 'application/json' }, ...opts });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(b.error || r.status), { status: r.status });
+  return b;
+};
+async function start() {
+  $('err').textContent = '';
+  if (!state) { $('msg').textContent = ''; $('err').textContent = 'This link has no sign-in state.'; return; }
+  try {
+    const info = await j('/api/cli/web/handoffs/info?state=' + encodeURIComponent(state));
+    const { workspaces } = await j('/api/v1/workspaces');
+    $('msg').textContent = info.repo ? `Connect this laptop (repo ${info.repo.name}) to a workspace as ${info.user.name}.` : `Connect this laptop to a workspace as ${info.user.name}.`;
+    $('ws').replaceChildren(...workspaces.map((w) => Object.assign(document.createElement('option'), { value: w.slug, textContent: w.name })));
+    $('login').hidden = true; $('pick').hidden = false;
+  } catch (e) {
+    if (e.status === 401) { $('msg').textContent = 'Sign in to the hub to continue.'; $('login').hidden = false; }
+    else { $('msg').textContent = ''; $('err').textContent = e.message; }
+  }
+}
+$('login').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try { await j('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ username: $('u').value, password: $('p').value }) }); await start(); }
+  catch (e) { $('err').textContent = e.message; }
+});
+$('pick').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try {
+    await j('/api/cli/web/handoffs/approve', { method: 'POST', body: JSON.stringify({ state, workspace: $('ws').value }) });
+    $('pick').hidden = true; $('msg').innerHTML = '<span class="ok">Done.</span> You can close this tab; the CLI signs in on its own.';
+  } catch (e) { $('err').textContent = e.message; }
+});
+start();
+</script>
+</body>
+</html>

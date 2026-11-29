@@ -2770,6 +2770,17 @@ $('createTokenBtn').addEventListener('click', async () => {
   toast(`Token created for ${name}`);
 });
 
+$('createCliCodeBtn').addEventListener('click', async () => {
+  if (!state.activeWorkspace) return toast('Select a workspace first');
+  const r = await api('/api/cli/web/login-codes', {
+    method: 'POST',
+    body: { workspace: state.activeWorkspace.slug },
+  });
+  const box = $('cliCodeBox');
+  box.hidden = false;
+  box.innerHTML = `<b>One-time code (10 min):</b> <code>${esc(r.code)}</code><br/><b>Run on your laptop:</b><br/><code>${esc(r.command)}</code>`;
+});
+
 $('createTeamBtn').addEventListener('click', async () => {
   const name = $('newTeamName').value.trim();
   if (!name) return;
