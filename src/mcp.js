@@ -11,10 +11,10 @@ import {
   getTeamOverview,
   incrementReuse,
   listLearnings,
-  rankLearnings,
   updateLearning,
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
+import { rankLearningsSemantic } from './embeddings.js';
 import { createDeck, ensurePreparedDeck, getBrand, getDeck, listDecks, listMediaAssets, updateDeck } from './slides.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
@@ -230,7 +230,7 @@ const TOOLS = [
   },
 ];
 
-export function createMcpHandler(db, config, liveHub = null) {
+export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) {
   function collectRepoNodes(wsId, items = [], explicitRepo = '') {
     const repos = new Set();
     if (explicitRepo) repos.add(String(explicitRepo).trim());
@@ -347,7 +347,7 @@ export function createMcpHandler(db, config, liveHub = null) {
     };
   }
 
-  function executeTool(name, args, { user, auth, urlWorkspace, sessionId }) {
+  async function executeTool(name, args, { user, auth, urlWorkspace, sessionId }) {
     const a = args || {};
     const ws = resolveWorkspace(user, auth, urlWorkspace, a.workspace, sessionId);
 
@@ -392,10 +392,14 @@ export function createMcpHandler(db, config, liveHub = null) {
 
     if (name === 'get_context') {
       const all = listLearnings(db, ws.id, { status: 'active', viewerUserId: user.id });
-      const matches = rankLearnings(all, a.query || '', {
+      const matches = await rankLearningsSemantic(all, a.query || '', {
+        db,
+        config,
+        workspaceId: ws.id,
         repo: a.repo || '',
         files: a.files || [],
         limit: 15,
+        fetchImpl,
       });
       const alwaysFollow = all.filter((l) => l.always_follow);
       const skills = matches.filter((l) => l.kind === 'skill');
@@ -462,8 +466,7 @@ export function createMcpHandler(db, config, liveHub = null) {
     }
 
     if (name === 'search_learnings') {
-      const results = listLearnings(db, ws.id, {
-        q: a.query || '',
+      const candidates = listLearnings(db, ws.id, {
         repo: a.repo || undefined,
         tag: a.tag || undefined,
         scope: a.scope || undefined,
@@ -471,6 +474,16 @@ export function createMcpHandler(db, config, liveHub = null) {
         status: 'active',
         viewerUserId: user.id,
       });
+      const results = a.query
+        ? await rankLearningsSemantic(candidates, a.query, {
+            db,
+            config,
+            workspaceId: ws.id,
+            repo: a.repo || '',
+            limit: candidates.length,
+            fetchImpl,
+          })
+        : candidates;
       emitLive(ws, user, {
         tool: 'search_learnings',
         query: a.query || a.tag || '',
@@ -809,7 +822,7 @@ export function createMcpHandler(db, config, liveHub = null) {
     const sessionId = incomingSessionId || randomUUID();
     const extraHeaders = { 'Mcp-Session-Id': sessionId };
 
-    const handleSingle = (msg) => {
+    const handleSingle = async (msg) => {
       if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
         return {
           jsonrpc: '2.0',
@@ -854,7 +867,7 @@ export function createMcpHandler(db, config, liveHub = null) {
         if (method === 'tools/call') {
           const toolName = params?.name;
           const toolArgs = params?.arguments || {};
-          const result = executeTool(toolName, toolArgs, {
+          const result = await executeTool(toolName, toolArgs, {
             user: auth.user,
             auth,
             urlWorkspace,
@@ -921,7 +934,7 @@ export function createMcpHandler(db, config, liveHub = null) {
     };
 
     if (Array.isArray(body)) {
-      const replies = body.map(handleSingle).filter(Boolean);
+      const replies = (await Promise.all(body.map(handleSingle))).filter(Boolean);
       if (!replies.length) {
         res.writeHead(202, extraHeaders);
         return res.end();
@@ -929,7 +942,7 @@ export function createMcpHandler(db, config, liveHub = null) {
       return sendJson(res, 200, replies, extraHeaders);
     }
 
-    const reply = handleSingle(body);
+    const reply = await handleSingle(body);
     if (!reply) {
       res.writeHead(202, extraHeaders);
       return res.end();

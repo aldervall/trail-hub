@@ -52,6 +52,16 @@ const TOOL_COLORS = {
   file_edit: '#f59e0b',
   test_pulse: '#22d3ee',
   live_activity: '#38bdf8',
+  ai_embedding: '#22c55e',
+  ai_curation: '#a78bfa',
+  ai_improvement_start: '#60a5fa',
+  ai_improvement_done: '#22c55e',
+  ai_improvement_error: '#ef4444',
+  ai_working: '#8b5cf6',
+  ai_link: '#c084fc',
+  ai_sharpen: '#a78bfa',
+  ai_merge: '#e879f9',
+  ai_stale: '#94a3b8',
 };
 
 function roundRectPath(ctx, x, y, w, h, r) {
@@ -132,6 +142,7 @@ export class MemoryGraphView {
     this.livePackets = [];
     this.autoFollow = false;
     this.tvDisplay = false;
+    this.compactClusters = false;
     this.autoFollowResetTimer = null;
     this._textWidthCache = new Map();
     this._dirty = true;
@@ -170,19 +181,40 @@ export class MemoryGraphView {
     this.rawNodes = graph.nodes || [];
     this.rawEdges = graph.edges || [];
 
-    // Build per-workspace constellation centers
+    // Build per-workspace constellation centers. On the TV "All Projects" view the
+    // projects need to stay within one glance, so pack the centers much closer.
     const wsNodes = this.rawNodes.filter((n) => n.type === 'workspace');
     this.clusters.clear();
     const wsCount = Math.max(1, wsNodes.length);
+    const compact = this.tvDisplay && wsNodes.length > 1;
+    const reposition = this.compactClusters !== compact;
+    this.compactClusters = compact;
     const spread = wsCount === 1 ? 0 : Math.max(260, 175 * wsCount);
+    const cols = Math.ceil(Math.sqrt(wsCount));
+    const rows = Math.ceil(wsCount / cols);
 
     wsNodes.forEach((ws, idx) => {
-      const angle = (idx / wsCount) * Math.PI * 2 - Math.PI / 2;
+      let cx = 0;
+      let cy = 0;
+      if (wsCount > 1) {
+        if (compact) {
+          // A slightly irregular grid reads as a constellation instead of an orbit,
+          // and keeps every cluster halo clear of its neighbors.
+          const gx = (idx % cols) - (cols - 1) / 2;
+          const gy = Math.floor(idx / cols) - (rows - 1) / 2;
+          cx = gx * 360 + (hashUnit(`${ws.id}:x`) - 0.5) * 40;
+          cy = gy * 360 + (hashUnit(`${ws.id}:y`) - 0.5) * 40;
+        } else {
+          const angle = (idx / wsCount) * Math.PI * 2 - Math.PI / 2;
+          cx = Math.cos(angle) * spread;
+          cy = Math.sin(angle) * spread;
+        }
+      }
       this.clusters.set(ws.workspaceId, {
         id: ws.workspaceId,
         label: ws.label,
-        cx: wsCount === 1 ? 0 : Math.cos(angle) * spread,
-        cy: wsCount === 1 ? 0 : Math.sin(angle) * spread,
+        cx,
+        cy,
         tint: CLUSTER_TINTS[idx % CLUSTER_TINTS.length],
         orbitRadii: [92, 162, 232],
       });
@@ -196,12 +228,14 @@ export class MemoryGraphView {
         n.type === 'workspace'
           ? 0
           : n.type === 'repo' || n.type === 'brand' || n.type === 'deck'
-            ? 85
-            : 145 + (i % 4) * 28;
+            ? (compact ? 52 : 85)
+            : compact
+              ? 76 + (i % 4) * 14
+              : 145 + (i % 4) * 28;
       return {
         ...n,
-        x: old ? old.x : cl.cx + Math.cos(angle) * dist,
-        y: old ? old.y : cl.cy + Math.sin(angle) * dist,
+        x: old && !reposition ? old.x : cl.cx + Math.cos(angle) * dist,
+        y: old && !reposition ? old.y : cl.cy + Math.sin(angle) * dist,
         tx: cl.cx,
         ty: cl.cy,
         vx: 0,
@@ -265,9 +299,11 @@ export class MemoryGraphView {
         else ring3.push(n);
       }
 
-      const r1 = Math.max(82, ring1.length * 18);
-      const r2 = Math.max(r1 + 66, ring2.length * 16);
-      const r3 = Math.max(r2 + 72, ring3.length * 13);
+      const compact = this.compactClusters;
+      const maxOrbit = compact ? 84 : Infinity;
+      const r1 = Math.min(maxOrbit, Math.max(compact ? 52 : 82, ring1.length * (compact ? 12 : 18)));
+      const r2 = Math.min(maxOrbit, Math.max(r1 + (compact ? 28 : 66), ring2.length * (compact ? 9 : 16)));
+      const r3 = Math.min(maxOrbit, Math.max(r2 + (compact ? 24 : 72), ring3.length * (compact ? 8 : 13)));
       if (cl) cl.orbitRadii = [r1, r2, r3];
 
       const placeRing = (arr, radius, offset = 0) => {
@@ -706,7 +742,7 @@ export class MemoryGraphView {
     }
 
     const vis = this.nodes.filter((n) => this.isVisible(n));
-    const repulsion = 3400;
+    const repulsion = this.compactClusters ? 1900 : 3400;
 
     for (let i = 0; i < vis.length; i++) {
       const a = vis[i];
@@ -716,7 +752,7 @@ export class MemoryGraphView {
         const dy = b.y - a.y;
         const dist2 = dx * dx + dy * dy + 24;
         const dist = Math.sqrt(dist2);
-        const minSep = a.radius + b.radius + 26;
+        const minSep = a.radius + b.radius + (this.compactClusters ? 13 : 26);
         let force = (repulsion / dist2) * this.energy;
         if (dist < minSep) {
           force += (minSep - dist) * 0.18;
@@ -734,14 +770,15 @@ export class MemoryGraphView {
       const a = e.sourceNode;
       const b = e.targetNode;
       if (!this.isVisible(a) || !this.isVisible(b)) continue;
+      const idealScale = this.compactClusters ? 0.74 : 1;
       const ideal =
-        e.type === 'contains'
+        (e.type === 'contains'
           ? 120
           : e.type === 'in_repo'
             ? 105
             : e.type === 'tagged'
               ? 88
-              : 100;
+              : 100) * idealScale;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy) || 1;
@@ -758,13 +795,38 @@ export class MemoryGraphView {
     for (const n of vis) {
       if (n === this.draggingNode) continue;
       const cl = this.clusters.get(n.workspaceId) || { cx: 0, cy: 0 };
-      const g = n.type === 'workspace' ? 0.08 : 0.022;
+      const g = n.type === 'workspace' ? 0.08 : this.compactClusters ? 0.05 : 0.022;
       n.vx += (cl.cx - n.x) * g * this.energy;
       n.vy += (cl.cy - n.y) * g * this.energy;
       n.vx *= 0.82;
       n.vy *= 0.82;
       n.x += n.vx;
       n.y += n.vy;
+
+      // Keep compact TV clusters inside their own circle so neighboring halos
+      // never merge into one blob. The project hub itself stays at the center.
+      // Keep compact TV clusters inside their own circle so neighboring halos
+      // never merge into one blob. The project hub itself stays at the center.
+      if (this.compactClusters) {
+        if (n.type === 'workspace') {
+          n.x = cl.cx;
+          n.y = cl.cy;
+          n.vx = 0;
+          n.vy = 0;
+        } else {
+          const dx = n.x - cl.cx;
+          const dy = n.y - cl.cy;
+          const dist = Math.hypot(dx, dy);
+          const maxR = 84;
+          if (dist > maxR) {
+            const scale = maxR / dist;
+            n.x = cl.cx + dx * scale;
+            n.y = cl.cy + dy * scale;
+            n.vx *= 0.35;
+            n.vy *= 0.35;
+          }
+        }
+      }
     }
 
     this.energy *= 0.988;
@@ -819,11 +881,11 @@ export class MemoryGraphView {
         cy /= list.length;
       }
 
-      let maxR = 110;
+      let maxR = this.compactClusters ? 100 : 110;
       for (const n of list) {
         maxR = Math.max(maxR, Math.hypot(n.x - cx, n.y - cy) + n.radius + 42);
       }
-      maxR = Math.min(maxR, 380);
+      maxR = Math.min(maxR, this.compactClusters ? 145 : 380);
 
       // Nebula glow (flat translucent fill on TV to avoid per-frame radial gradient rasterization)
       ctx.beginPath();

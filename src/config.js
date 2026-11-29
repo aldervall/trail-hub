@@ -28,6 +28,45 @@ export function loadConfig(env = process.env) {
   const oidcDisableLocalLogin =
     env.OIDC_DISABLE_LOCAL_LOGIN === '1' || env.OIDC_DISABLE_LOCAL_LOGIN === 'true';
 
+  const trimUrl = (value) => String(value || '').trim().replace(/\/+$/, '');
+  const clamp01 = (value, fallback) => {
+    const n = Number.parseFloat(value);
+    return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback;
+  };
+  const localChat = {
+    primary: {
+      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.7:11434/v1'),
+      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b').trim(),
+    },
+    fallback: {
+      baseUrl: trimUrl(env.LOCAL_LLM_FALLBACK_URL || 'http://10.10.0.14:13305/v1'),
+      model: (env.LOCAL_LLM_FALLBACK_MODEL || 'Gemma-4-E2B-it-GGUF').trim(),
+    },
+    timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
+  };
+  const embeddings = {
+    enabled: env.EMBEDDINGS_ENABLED !== '0' && env.EMBEDDINGS_ENABLED !== 'false',
+    baseUrl: trimUrl(env.EMBEDDING_BASE_URL || 'http://10.10.0.5:11434/v1'),
+    model: (env.EMBEDDING_MODEL || 'snowflake-arctic-embed2:latest').trim(),
+    timeoutMs: Number.parseInt(env.EMBEDDING_TIMEOUT_MS || '60000', 10),
+    batchSize: Math.max(1, Number.parseInt(env.EMBEDDING_BATCH_SIZE || '16', 10) || 16),
+    intervalMs: Math.max(60_000, Number.parseInt(env.EMBEDDINGS_INTERVAL_MS || '300000', 10) || 300000),
+    indexLimit: Math.max(1, Number.parseInt(env.EMBEDDING_INDEX_LIMIT || '500', 10) || 500),
+  };
+  const curation = {
+    enabled: env.CURATION_ENABLED !== '0' && env.CURATION_ENABLED !== 'false',
+    intervalMs: Math.max(60_000, Number.parseInt(env.CURATION_INTERVAL_MS || '3600000', 10) || 3600000),
+    batchSize: Math.max(1, Number.parseInt(env.CURATION_BATCH_SIZE || '20', 10) || 20),
+    retryMs: Math.max(60_000, Number.parseInt(env.CURATION_RETRY_MS || '300000', 10) || 300000),
+    // High-confidence changes are applied automatically (and can be undone).
+    autoApply: env.CURATION_AUTO_APPLY !== '0' && env.CURATION_AUTO_APPLY !== 'false',
+    autoConfidence: clamp01(env.CURATION_AUTO_CONFIDENCE, 0.9),
+    linkThreshold: clamp01(env.CURATION_LINK_THRESHOLD, 0.82),
+    mergeThreshold: clamp01(env.CURATION_MERGE_THRESHOLD, 0.95),
+    maxAutoPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_AUTO_PER_PASS || '5', 10) || 0),
+    maxLinksPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_LINKS_PER_PASS || '10', 10) || 0),
+  };
+
   return {
     port,
     host,
@@ -57,6 +96,7 @@ export function loadConfig(env = process.env) {
       disableLocalLogin: oidcDisableLocalLogin && Boolean(oidcIssuer && oidcClientId),
       redirectUri: `${publicUrl}/api/v1/auth/oidc/callback`,
     },
+    ai: { localChat, embeddings, curation },
   };
 }
 

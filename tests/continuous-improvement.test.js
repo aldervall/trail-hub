@@ -1,0 +1,449 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../src/server.js';
+import { createLearning, listLearnings } from '../src/memory.js';
+import { callLocalChat, parseJsonObject } from '../src/local-llm.js';
+import { embedTexts, indexLearnings, rankLearningsSemantic } from '../src/embeddings.js';
+import {
+  applyLearningSuggestion,
+  createImprovementWorker,
+  dismissLearningSuggestion,
+  listSuggestions,
+  keepsFacts,
+  revertLearningSuggestion,
+  runCurationForWorkspace,
+  runSemanticPass,
+} from '../src/curation.js';
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+
+function embeddingVector(text) {
+  const t = String(text || '').toLowerCase();
+  if (/zebra/.test(t)) return [1, 0, 0];
+  if (/lynx/.test(t)) return [0, 1, 0];
+  if (/ocelot/.test(t)) return [0, 0.85, 0.53];
+  if (/coffee/.test(t)) return [0, 1, 1];
+  if (/deploy|guide/.test(t)) return [1, 0, 1];
+  return [0, 0, 1];
+}
+
+describe('Continuous improvement with self-hosted local AI', () => {
+  let app;
+  let base;
+  let dir;
+  let cookie;
+  let token;
+  let ws;
+  let user;
+  let deploy;
+  let coffee;
+  let curationReply = () => ({});
+
+  const fetchImpl = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('/embeddings')) {
+      const body = JSON.parse(init.body || '{}');
+      const input = Array.isArray(body.input) ? body.input : [body.input];
+      return json({
+        data: input.map((text, index) => ({ index, embedding: embeddingVector(text) })),
+      });
+    }
+    if (target.includes('/chat/completions')) {
+      const body = JSON.parse(init.body || '{}');
+      const combined = (body.messages || []).map((m) => m.content).join('\n');
+      const content = combined.includes('You improve the memory notes')
+        ? JSON.stringify(curationReply(combined))
+        : 'local answer';
+      return json({
+        choices: [{ message: { content } }],
+        usage: { prompt_tokens: 4, completion_tokens: 2 },
+      });
+    }
+    throw new Error(`Unexpected fetch to ${target}`);
+  };
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'trail-local-ai-test-'));
+    app = createApp({
+      dataDir: dir,
+      uploadsDir: join(dir, 'uploads'),
+      dbPath: join(dir, 'trail.db'),
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'http://localhost:3400',
+      cookieSecure: false,
+      fetchImpl,
+      llm: {
+        settings: {
+          enabled: true,
+          backend: 'local',
+          models: ['gemma4:e2b'],
+          concurrency: 2,
+          timeoutMs: 5000,
+        },
+      },
+      ai: {
+        localChat: {
+          primary: { baseUrl: 'http://primary.test/v1', model: 'gemma4:e2b' },
+          fallback: { baseUrl: 'http://fallback.test/v1', model: 'Gemma-4-E2B-it-GGUF' },
+          timeoutMs: 2000,
+        },
+        embeddings: {
+          enabled: true,
+          baseUrl: 'http://embed.test/v1',
+          model: 'snowflake-arctic-embed2:latest',
+          timeoutMs: 2000,
+          batchSize: 8,
+          intervalMs: 600000,
+        },
+        curation: { enabled: true, intervalMs: 3_600_000, batchSize: 20 },
+      },
+    });
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${app.server.address().port}`;
+
+    const setup = await fetch(`${base}/api/v1/auth/setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        username: 'niklas',
+        password: 'supersecretpassword',
+        workspace_name: 'Local AI Test',
+      }),
+    });
+    cookie = setup.headers.get('set-cookie').split(';')[0];
+    const { workspace } = await setup.json();
+    ws = app.db.prepare('SELECT * FROM workspaces WHERE id = ?').get(workspace.id);
+    user = app.db.prepare('SELECT * FROM users LIMIT 1').get();
+
+    const code = await (
+      await fetch(`${base}/api/cli/web/login-codes`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ workspace: workspace.slug }),
+      })
+    ).json();
+    token = (
+      await (
+        await fetch(`${base}/api/cli/login-codes/claim`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: code.code }),
+        })
+      ).json()
+    ).token;
+  });
+
+  after(async () => {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('falls back to Lemonade when Ollama fails', async () => {
+    const seen = [];
+    const chainFetch = async (url, init) => {
+      const target = String(url);
+      seen.push(target);
+      if (target.includes('primary.test')) return json({ error: { message: 'offline' } }, 503);
+      return json({
+        choices: [{ message: { content: '```json\n{"ok":true}\n```' } }],
+        usage: { prompt_tokens: 3, completion_tokens: 1 },
+      });
+    };
+    const result = await callLocalChat({
+      prompt: 'hello',
+      jsonSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+      config: app.config,
+      fetchImpl: chainFetch,
+    });
+    assert.equal(seen.length, 2);
+    assert.match(seen[0], /primary\.test\/v1\/chat\/completions/);
+    assert.match(seen[1], /fallback\.test\/v1\/chat\/completions/);
+    assert.deepEqual(result.structured_output, { ok: true });
+    assert.equal(result.provider.model, 'Gemma-4-E2B-it-GGUF');
+    assert.deepEqual(parseJsonObject('```json\n{"a":1}\n```'), { a: 1 });
+  });
+
+  it('indexes learnings locally and re-ranks by meaning', async () => {
+    deploy = createLearning(app.db, ws.id, user, {
+      title: 'Deployment guide',
+      body: 'notes',
+      source: 'test',
+    });
+    coffee = createLearning(app.db, ws.id, user, {
+      title: 'Coffee guide',
+      body: 'notes',
+      source: 'test',
+    });
+    app.db.prepare('UPDATE learnings SET reuse_count = 100 WHERE id = ?').run(coffee.id);
+
+    const vectors = await embedTexts(['guide'], { config: app.config, fetchImpl });
+    assert.deepEqual(vectors, [[1, 0, 1]]);
+    const indexed = await indexLearnings(app.db, app.config, { workspaceId: ws.id, fetchImpl });
+    assert.equal(indexed.indexed, 2);
+
+    const items = listLearnings(app.db, ws.id, { status: 'active' });
+    const lexicalFirst = items[0].id;
+    assert.equal(lexicalFirst, coffee.id);
+    const ranked = await rankLearningsSemantic(items, 'guide', {
+      db: app.db,
+      config: app.config,
+      workspaceId: ws.id,
+      limit: 10,
+      fetchImpl,
+    });
+    assert.equal(ranked[0].id, deploy.id);
+  });
+
+  it('exposes local settings and semantic search through the API', async () => {
+    const status = await (
+      await fetch(`${base}/api/v1/workspaces/${ws.slug}/curation/status`, { headers: { cookie } })
+    ).json();
+    assert.equal(status.embeddings.model, 'snowflake-arctic-embed2:latest');
+    assert.equal(status.chat.primary.model, 'gemma4:e2b');
+    assert.equal(status.chat.fallback.model, 'Gemma-4-E2B-it-GGUF');
+
+    const search = await (
+      await fetch(`${base}/api/v1/workspaces/${ws.slug}/learnings?q=guide`, { headers: { cookie } })
+    ).json();
+    assert.equal(search.learnings[0].id, deploy.id);
+  });
+
+  it('serves trail build --deep from the local chain', async () => {
+    const res = await fetch(`${base}/api/llm/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: 'whatever', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const result = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(result));
+    assert.equal(result.model, 'gemma4:e2b');
+    assert.equal(result.choices[0].message.content, 'local answer');
+  });
+
+  it('proposes only reviewable suggestions and applies them explicitly', async () => {
+    let run = 0;
+    curationReply = (prompt) => {
+      run += 1;
+      const id = prompt.match(/id=([0-9a-f-]+)/)?.[1] || '';
+      return {
+        suggestions: [
+          {
+            kind: 'sharpen',
+            learning_id: id,
+            title: 'Clear deployment guide',
+            body: 'A sharper body with the same facts.',
+            rationale: `Clearer wording (pass ${run})`,
+          },
+        ],
+      };
+    };
+
+    const first = await runCurationForWorkspace(app.db, app.config, ws, { fetchImpl });
+    assert.equal(first.suggested, 1);
+    const pending = listSuggestions(app.db, ws.id, { status: 'pending' });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].learning_id, deploy.id);
+
+    const applied = applyLearningSuggestion(app.db, ws.id, pending[0].id, user);
+    assert.equal(applied.status, 'applied');
+    const updated = app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(deploy.id);
+    assert.equal(updated.title, 'Clear deployment guide');
+
+    const second = await runCurationForWorkspace(app.db, app.config, ws, { fetchImpl });
+    assert.equal(second.suggested, 1);
+    const next = listSuggestions(app.db, ws.id, { status: 'pending' })[0];
+    assert.ok(next);
+    assert.equal(dismissLearningSuggestion(app.db, ws.id, next.id), true);
+    assert.equal(listSuggestions(app.db, ws.id, { status: 'pending' }).length, 0);
+  });
+
+  it('runs a full improvement pass from the API', async () => {
+    const res = await fetch(`${base}/api/v1/workspaces/${ws.slug}/curation/run`, {
+      method: 'POST',
+      headers: { cookie },
+    });
+    assert.equal(res.status, 200);
+    const result = await res.json();
+    assert.ok(result.curation.inspected >= 2);
+    assert.ok(result.embeddings.indexed >= 0);
+  });
+
+  it('runs one guarded pass across every project and exposes worker status', async () => {
+    curationReply = () => ({ suggestions: [] });
+    const worker = createImprovementWorker(app.db, app.config, { fetchImpl });
+    const result = await worker.runOnce();
+    assert.deepEqual(result.errors, []);
+    assert.ok(result.embeddings.workspaces >= 1);
+    assert.ok(result.curation.workspaces >= 1);
+
+    const status = worker.status();
+    assert.equal(status.runs, 1);
+    assert.equal(status.consecutiveFailures, 0);
+    assert.ok(status.lastRunAt);
+
+    const res = await fetch(`${base}/api/v1/workspaces/${ws.slug}/curation/status`, {
+      headers: { cookie },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(body.worker);
+    assert.equal(body.worker.runs, app.improvements.status().runs);
+  });
+  describe('self-improving loop', () => {
+    let lab;
+    const makeWs = async (name) => {
+      const res = await fetch(`${base}/api/v1/workspaces`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ name }),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 201, JSON.stringify(body));
+      return app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(body.workspace.id);
+    };
+    const note = (wsRow, title, extra = {}) =>
+      createLearning(app.db, wsRow.id, user, { title, body: `${title} body text`, source: 'test', ...extra });
+    const statusOf = (id) => app.db.prepare('SELECT status FROM learnings WHERE id = ?').get(id).status;
+
+    it('rotates through every note instead of re-reading the same batch', async () => {
+      const rot = await makeWs('Rotation Lab');
+      const ids = ['apple', 'birch', 'cedar', 'delta', 'ember'].map((w) => note(rot, `${w} rotation`, { body: `Only about ${w}` }).id);
+      const config = { ...app.config, ai: { ...app.config.ai, curation: { ...app.config.ai.curation, batchSize: 2 } } };
+      curationReply = () => ({ suggestions: [] });
+      const seen = new Set();
+      for (let pass = 0; pass < 3; pass += 1) {
+        const result = await runCurationForWorkspace(app.db, config, rot, { fetchImpl });
+        result.inspectedIds.forEach((id) => seen.add(id));
+      }
+      assert.deepEqual([...seen].sort(), [...ids].sort());
+    });
+
+    it('links related memories automatically and can undo the link', async () => {
+      lab = await makeWs('Semantic Lab');
+      const lynx = note(lab, 'Lynx cache rules');
+      const ocelot = note(lab, 'Ocelot cache warmup');
+      await indexLearnings(app.db, app.config, { workspaceId: lab.id, fetchImpl });
+      const semantic = runSemanticPass(app.db, app.config, lab);
+      assert.equal(semantic.links.length, 1);
+      const link = app.db
+        .prepare('SELECT * FROM learning_links WHERE workspace_id = ? AND relation = ?')
+        .get(lab.id, 'relates_to');
+      assert.ok(link);
+      assert.deepEqual([link.from_id, link.to_id].sort(), [lynx.id, ocelot.id].sort());
+
+      const row = listSuggestions(app.db, lab.id, { status: 'auto_applied' }).find((x) => x.kind === 'link');
+      assert.ok(revertLearningSuggestion(app.db, lab.id, row.id, user));
+      assert.equal(app.db.prepare('SELECT COUNT(*) AS c FROM learning_links WHERE id = ?').get(link.id).c, 0);
+      // A reverted link is never proposed again.
+      assert.equal(runSemanticPass(app.db, app.config, lab).links.length, 0);
+    });
+
+    it('auto-merges confirmed near-duplicates and reverts exactly', async () => {
+      const keep = note(lab, 'Zebra deploy checklist');
+      const drop = note(lab, 'Zebra deploy steps');
+      app.db.prepare('UPDATE learnings SET reuse_count = 5 WHERE id = ?').run(keep.id);
+      await indexLearnings(app.db, app.config, { workspaceId: lab.id, fetchImpl });
+      const semantic = runSemanticPass(app.db, app.config, lab);
+      assert.deepEqual(semantic.mergeHints.map((h) => [h.learning_id, h.duplicate_of]), [[drop.id, keep.id]]);
+
+      let prompt = '';
+      curationReply = (text) => {
+        prompt = text;
+        return {
+          suggestions: [
+            { kind: 'merge', learning_id: drop.id, duplicate_of: keep.id, rationale: 'Same checklist', confidence: 0.96 },
+          ],
+        };
+      };
+      const result = await runCurationForWorkspace(app.db, app.config, lab, {
+        fetchImpl,
+        mergeHints: semantic.mergeHints,
+        vectors: semantic.vectors,
+      });
+      assert.match(prompt, /near-duplicates/);
+      assert.equal(result.autoApplied.length, 1);
+      assert.equal(statusOf(drop.id), 'superseded');
+
+      const row = listSuggestions(app.db, lab.id, { status: 'auto_applied' }).find((x) => x.kind === 'merge');
+      assert.ok(revertLearningSuggestion(app.db, lab.id, row.id, user));
+      assert.equal(statusOf(drop.id), 'active');
+      assert.equal(
+        app.db.prepare("SELECT COUNT(*) AS c FROM learning_links WHERE to_id = ? AND relation = 'replaces'").get(drop.id).c,
+        0,
+      );
+    });
+
+    it('auto-sharpens only behind the confidence gate and never touches always-follow notes', async () => {
+      const gate = await makeWs('Gate Lab');
+      const plain = note(gate, 'Plain note');
+      const guarded = note(gate, 'Guarded note', { always_follow: true });
+      const shaky = note(gate, 'Shaky note');
+      curationReply = () => ({
+        suggestions: [
+          { kind: 'sharpen', learning_id: plain.id, title: 'Plain note, sharper', body: 'Plain note body, clearer', rationale: 'clearer', confidence: 0.95 },
+          { kind: 'sharpen', learning_id: guarded.id, title: 'Guarded, sharper', body: 'Guarded note body, clearer', rationale: 'clearer', confidence: 0.99 },
+          { kind: 'sharpen', learning_id: shaky.id, title: 'Shaky, sharper', body: 'Shaky note body, clearer', rationale: 'maybe', confidence: 0.4 },
+        ],
+      });
+      const result = await runCurationForWorkspace(app.db, app.config, gate, { fetchImpl });
+      assert.deepEqual(result.autoApplied.map((a) => a.learning_id), [plain.id]);
+      assert.equal(result.suggested, 2);
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(plain.id).title, 'Plain note, sharper');
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(guarded.id).title, 'Guarded note');
+
+      const row = listSuggestions(app.db, gate.id, { status: 'auto_applied' })[0];
+      const res = await fetch(`${base}/api/v1/workspaces/${gate.slug}/curation/suggestions/${row.id}/revert`, {
+        method: 'POST',
+        headers: { cookie },
+      });
+      assert.equal(res.status, 200);
+      const restored = app.db.prepare('SELECT title, body FROM learnings WHERE id = ?').get(plain.id);
+      assert.equal(restored.title, 'Plain note');
+      assert.equal(restored.body, 'Plain note body text');
+
+      // A reverted change is not re-proposed during the cooldown.
+      const again = await runCurationForWorkspace(app.db, app.config, gate, { fetchImpl });
+      assert.equal(again.autoApplied.length, 0);
+    });
+
+    it('refuses automatic rewrites that drop a number, flag, path or code span', () => {
+      const before = 'Deploy with docker compose up -d --build; codes expire after 10 minutes. See src/live.js and `npm test`.';
+      assert.equal(keepsFacts(before, 'Use `docker compose up -d --build`. Codes last 10 minutes (src/live.js, npm test).'), true);
+      assert.equal(keepsFacts(before, 'Use docker compose up --build. Codes last 10 minutes (src/live.js, npm test).'), false);
+      assert.equal(keepsFacts(before, 'Use docker compose up -d --build. Codes expire quickly (src/live.js, npm test).'), false);
+      assert.equal(keepsFacts(before, 'Use docker compose up -d --build. Codes last 10 minutes, npm test.'), false);
+    });
+
+    it('publishes AI work to the right project with memory node ids for the TV', async () => {
+      const events = [];
+      const liveHub = { recordEvent: (e) => events.push(e) };
+      const tvWs = await makeWs('TV Lab');
+      const a = note(tvWs, 'Lynx metrics');
+      const b = note(tvWs, 'Ocelot metrics');
+      curationReply = () => ({ suggestions: [] });
+      const worker = createImprovementWorker(app.db, app.config, { fetchImpl, liveHub });
+      const result = await worker.runWorkspace(tvWs);
+      assert.equal(result.semantic.links, 1);
+      assert.ok(events.length >= 3);
+      assert.ok(events.every((e) => e.workspaceId === tvWs.id));
+      const tools = events.map((e) => e.tool);
+      for (const tool of ['ai_embedding', 'ai_working', 'ai_link', 'ai_improvement_done']) assert.ok(tools.includes(tool), tool);
+      const linkEvent = events.find((e) => e.tool === 'ai_link');
+      assert.ok(linkEvent.nodeIds.includes(`mem:${a.id}`) && linkEvent.nodeIds.includes(`mem:${b.id}`));
+      const status = worker.status();
+      assert.equal(status.today.links, 1);
+      assert.ok(status.recent.length >= 1);
+
+      const ai = await (await fetch(`${base}/api/v1/ai/status`, { headers: { cookie } })).json();
+      assert.equal(ai.models.embeddings, 'snowflake-arctic-embed2:latest');
+      assert.ok(ai.embedded >= 2);
+      assert.ok(ai.worker);
+      assert.equal(typeof ai.suggestions.pending, 'number');
+    });
+  });
+});

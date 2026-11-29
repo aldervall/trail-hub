@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js';
+import { MemoryGraphView } from './graph.js?v=20261129i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -37,7 +37,96 @@ function formatTimeAgo(iso) {
 
 function toolLabel(ev) {
   if (ev.tool === 'check_diff' && Number(ev.meta?.conflicts || 0) > 0) return 'CONFLICT';
-  return String(ev.tool || 'event').replace(/_/g, ' ').toUpperCase();
+  const labels = {
+    ai_embedding: 'AI EMBED',
+    ai_curation: 'AI CURATE',
+    ai_improvement_start: 'AI PASS',
+    ai_improvement_done: 'AI DONE',
+    ai_improvement_error: 'AI ERROR',
+    ai_working: 'AI WORKING',
+    ai_link: 'AI LINK',
+    ai_sharpen: 'AI SHARPEN',
+    ai_merge: 'AI MERGE',
+    ai_stale: 'AI ARCHIVE',
+  };
+  return labels[ev.tool] || String(ev.tool || 'event').replace(/_/g, ' ').toUpperCase();
+}
+
+// ── Local AI panel ───────────────────────────────────────────
+const AI_KIND_LABEL = { link: 'link', sharpen: 'sharpen', merge: 'merge', stale: 'archive' };
+
+function formatUntil(iso) {
+  const ms = Date.parse(iso || '') - Date.now();
+  if (!Number.isFinite(ms)) return '';
+  if (ms <= 0) return 'any moment';
+  const mins = Math.round(ms / 60000);
+  if (mins < 1) return 'in <1 min';
+  if (mins < 60) return `in ${mins} min`;
+  return `in ${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
+function renderAiPanel(data) {
+  const panel = $('tvAiPanel');
+  if (!data || (!data.enabled?.embeddings && !data.enabled?.curation)) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const w = data.worker || {};
+  const working = Boolean(w.running || w.current);
+  const failing = !working && Number(w.consecutiveFailures || 0) > 0;
+  panel.classList.toggle('working', working);
+  panel.classList.toggle('error', failing);
+  panel.classList.toggle('idle', !working && !failing);
+  $('tvAiState').textContent = working ? 'WORKING' : failing ? 'RETRYING' : 'IDLE';
+
+  const answered = w.lastProvider?.model;
+  $('tvAiModels').textContent = [
+    answered ? `${answered} answering` : data.models?.chat,
+    data.models?.embeddings ? `embed ${data.models.embeddings.replace(/:latest$/, '')}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const phase = { embedding: 'Embedding', linking: 'Linking', curating: 'Reviewing' }[w.current?.phase] || 'Working on';
+  $('tvAiNow').innerHTML = working
+    ? `${esc(phase)} <strong>${esc(w.current?.workspace || 'projects')}</strong>`
+    : failing
+      ? `Endpoint trouble · next try ${esc(formatUntil(w.nextRunAt))}`
+      : `Next pass ${esc(formatUntil(w.nextRunAt) || 'scheduled')} · ${esc(String(data.embedded || 0))} notes embedded`;
+
+  const t = w.today || {};
+  const stat = (n, label) => `<div class="tv-ai-stat"><b>${esc(String(n || 0))}</b><span>${esc(label)}</span></div>`;
+  $('tvAiCounters').innerHTML = [
+    stat(t.embedded, 'embedded'),
+    stat(t.links, 'linked'),
+    stat(t.autoApplied, 'improved'),
+    stat(data.suggestions?.pending, 'to review'),
+  ].join('');
+
+  const recent = (w.recent || []).slice(0, 3);
+  $('tvAiRecent').innerHTML = recent
+    .map(
+      (r) => `<div class="tv-ai-change"><em>${esc(AI_KIND_LABEL[r.kind] || r.kind)}</em><span>${esc(r.title)} · ${esc(formatTimeAgo(r.at))}</span></div>`,
+    )
+    .join('');
+}
+
+async function refreshAiPanel() {
+  try {
+    renderAiPanel(await api('/api/v1/ai/status'));
+  } catch {
+    /* panel is optional; keep the last state on a network blip */
+  }
+}
+
+let aiRefreshQueued = null;
+function queueAiRefresh() {
+  if (aiRefreshQueued) return;
+  aiRefreshQueued = setTimeout(() => {
+    aiRefreshQueued = null;
+    refreshAiPanel();
+  }, 600);
 }
 
 function toolClass(ev) {
@@ -209,6 +298,9 @@ async function loadGraph() {
   const data = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws)}&tags=1`);
   $('tvStats').textContent = `${data.stats.nodeCount} nodes · ${data.stats.edgeCount} links`;
   state.graphView.setData(data);
+  // Constellation is the TV standard; keep it on project switches/reloads.
+  state.graphView.setLayout('constellation');
+  $('tvLayoutBtn').textContent = 'Layout: Constellation';
   state.graphView.resize();
 }
 
@@ -321,6 +413,7 @@ function connectStream() {
       const ev = JSON.parse(msg.data);
       state.events = [ev, ...state.events.filter((x) => x.id !== ev.id)].slice(0, 40);
       renderFeed();
+      if (String(ev.tool || '').startsWith('ai_')) queueAiRefresh();
       if (ev.meta?.graphChanged) {
         await loadGraph();
       }
@@ -361,11 +454,12 @@ async function startLiveMap() {
     state.graphView.setAutoFollow(true);
     $('tvAutoFollowBtn').classList.add('active');
     $('tvAutoFollowBtn').textContent = 'Auto-Follow: ON';
-    $('tvLayoutBtn').textContent = 'Orbit';
+    $('tvLayoutBtn').textContent = 'Layout: Constellation';
   }
 
   await loadGraph();
   connectStream();
+  refreshAiPanel();
   setTimeout(() => state.graphView.fitToScreen(), 240);
 
   // Keep clock & relative timestamps fresh on long-running TV displays
@@ -376,6 +470,7 @@ async function startLiveMap() {
     setInterval(() => {
       if (state.events.length) renderFeed();
     }, 15000);
+    setInterval(refreshAiPanel, 15000);
   }
 }
 
@@ -409,7 +504,7 @@ $('tvLayoutBtn').addEventListener('click', () => {
   if (!state.graphView) return;
   const next = state.graphView.layout === 'constellation' ? 'orbit' : 'constellation';
   state.graphView.setLayout(next);
-  $('tvLayoutBtn').textContent = next === 'orbit' ? 'Constellation' : 'Orbit';
+  $('tvLayoutBtn').textContent = `Layout: ${next === 'orbit' ? 'Orbit' : 'Constellation'}`;
 });
 
 $('tvFitBtn').addEventListener('click', () => state.graphView?.fitToScreen());

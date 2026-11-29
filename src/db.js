@@ -229,6 +229,37 @@ export function openDatabase(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_ai_usage_ws ON ai_usage(workspace_id, created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS learning_embeddings (
+      learning_id TEXT PRIMARY KEY REFERENCES learnings(id) ON DELETE CASCADE,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      model TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      vector_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_embeddings_ws ON learning_embeddings(workspace_id, model);
+
+    CREATE TABLE IF NOT EXISTS learning_suggestions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      learning_id TEXT REFERENCES learnings(id) ON DELETE CASCADE,
+      duplicate_of TEXT REFERENCES learnings(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      rationale TEXT NOT NULL DEFAULT '',
+      source_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_by TEXT NOT NULL DEFAULT 'local-curation',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_id, learning_id, kind, source_hash)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learning_suggestions_ws ON learning_suggestions(workspace_id, status, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS memory_events (
       id TEXT PRIMARY KEY,
       workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -315,6 +346,27 @@ export function openDatabase(dbPath) {
   }
   if (!learningCols.has('source')) {
     db.exec("ALTER TABLE learnings ADD COLUMN source TEXT NOT NULL DEFAULT 'agent';");
+  }
+  if (!learningCols.has('last_curated_at')) {
+    // Rotation cursor for the local-AI curation pass (NULL = never reviewed).
+    db.exec('ALTER TABLE learnings ADD COLUMN last_curated_at TEXT;');
+  }
+
+  const suggestionCols = new Set(
+    db
+      .prepare('PRAGMA table_info(learning_suggestions)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!suggestionCols.has('previous_json')) {
+    // What the learning looked like before an (auto-)apply, so it can be reverted.
+    db.exec("ALTER TABLE learning_suggestions ADD COLUMN previous_json TEXT NOT NULL DEFAULT '';");
+  }
+  if (!suggestionCols.has('confidence')) {
+    db.exec('ALTER TABLE learning_suggestions ADD COLUMN confidence REAL;');
+  }
+  if (!suggestionCols.has('link_id')) {
+    db.exec("ALTER TABLE learning_suggestions ADD COLUMN link_id TEXT NOT NULL DEFAULT '';");
   }
 
   const chatCols = new Set(

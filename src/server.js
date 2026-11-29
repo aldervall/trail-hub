@@ -10,6 +10,7 @@ import { createOidcHandler } from './oidc.js';
 import { createLiveHub } from './live.js';
 import { handleCliRequest } from './cli-api.js';
 import { createLlmHandler } from './llm-api.js';
+import { createImprovementWorker } from './curation.js';
 import { sendJson, sendText, serveStaticFile } from './http-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -21,15 +22,23 @@ export function createApp(overrides = {}) {
     ...base,
     ...overrides,
     oidc: { ...base.oidc, ...(overrides.oidc || {}) },
+    ai: {
+      localChat: { ...(base.ai?.localChat || {}), ...(overrides.ai?.localChat || {}) },
+      embeddings: { ...(base.ai?.embeddings || {}), ...(overrides.ai?.embeddings || {}) },
+      curation: { ...(base.ai?.curation || {}), ...(overrides.ai?.curation || {}) },
+    },
   };
   ensureDataDirs(config);
   const db = openDatabase(config.dbPath);
   bootstrapInitialAdmin(db, config);
 
   const liveHub = createLiveHub(db);
-  const handleMcp = createMcpHandler(db, config, liveHub);
-  const oidcHandler = createOidcHandler(db, config, overrides.fetchImpl || fetch);
-  const handleLlm = createLlmHandler(db, config, overrides.llm || {});
+  const fetchImpl = overrides.fetchImpl || fetch;
+  const handleMcp = createMcpHandler(db, config, liveHub, fetchImpl);
+  const oidcHandler = createOidcHandler(db, config, fetchImpl);
+  const handleLlm = createLlmHandler(db, config, { fetchImpl, ...(overrides.llm || {}) });
+  const improvements = createImprovementWorker(db, config, { fetchImpl, liveHub });
+  improvements.start();
   const startedAt = Date.now();
 
   const server = createServer(async (req, res) => {
@@ -46,6 +55,7 @@ export function createApp(overrides = {}) {
       const memCount = db
         .prepare("SELECT COUNT(*) AS c FROM learnings WHERE status = 'active'")
         .get().c;
+      const improvementStatus = improvements.status?.() || {};
       return sendJson(res, 200, {
         status: 'ok',
         service: 'trail-hub',
@@ -55,6 +65,13 @@ export function createApp(overrides = {}) {
         workspaces: Number(wsCount),
         memories: Number(memCount),
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
+        local_ai: {
+          running: Boolean(improvementStatus.running),
+          last_run_at: improvementStatus.lastRunAt || null,
+          last_success_at: improvementStatus.lastSuccessAt || null,
+          consecutive_failures: improvementStatus.consecutiveFailures || 0,
+          next_run_at: improvementStatus.nextRunAt || null,
+        },
       });
     }
 
@@ -68,7 +85,7 @@ export function createApp(overrides = {}) {
       return handleCliRequest(db, config, req, res, url);
     }
 
-    // Shared OpenAI-compatible LLM (Claude Code in this container) for trail build --deep
+    // Shared OpenAI-compatible LLM (local Ollama → Lemonade chain) for trail build --deep
     if (path.startsWith('/api/llm/')) {
       return handleLlm(req, res, url);
     }
@@ -82,8 +99,9 @@ export function createApp(overrides = {}) {
         res,
         url,
         oidcHandler,
-        overrides.fetchImpl || fetch,
+        fetchImpl,
         liveHub,
+        improvements,
       );
     }
 
@@ -118,7 +136,9 @@ export function createApp(overrides = {}) {
     db,
     config,
     liveHub,
+    improvements,
     close() {
+      improvements.stop();
       liveHub.close();
       return new Promise((resolve) => {
         server.close(() => {

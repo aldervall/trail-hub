@@ -1,32 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { authenticateRequest } from './auth.js';
 import { recordAiUsage, runLocalClaude } from './ai.js';
+import { callLocalChat } from './local-llm.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 /**
- * Shared LLM endpoint: an OpenAI-compatible `/api/llm/v1` served by the Claude
- * Code CLI in this container, on the hub's one `claude setup-token` login. Lets
- * every signed-in trail CLI run `trail build --deep` without its own key:
+ * Shared LLM endpoint: an OpenAI-compatible `/api/llm/v1` for every signed-in
+ * trail CLI to run `trail build --deep` without its own key:
  *
  *   GRAFT_PROVIDER=openai GRAFT_BASE_URL=https://<hub>/api/llm/v1
- *   GRAFT_API_KEY=<trl_ workspace token> GRAFT_MODEL=haiku
+ *   GRAFT_API_KEY=<trl_ workspace token> GRAFT_MODEL=gemma4:e2b
  *
- * Auth: a hub Bearer token (`trail login` or an MCP token). Only the models in
- * HUB_LLM_MODELS (default `haiku`) run; any other id is served by the first.
- * At most HUB_LLM_CONCURRENCY (default 4) claude processes run at once; the rest wait.
- * A forced tool call or a json_schema response_format becomes `--json-schema`.
+ * HUB_LLM_BACKEND=local (default) uses the self-hosted Ollama → Lemonade chain;
+ * `claude` uses the bundled Claude Code CLI login. Auth is a hub Bearer token
+ * (`trail login` or an MCP token). Only models in HUB_LLM_MODELS run; any other
+ * id is served by the first. At most HUB_LLM_CONCURRENCY calls run at once.
+ * A forced tool call or a json_schema response_format asks for structured JSON.
  */
 
 const MAX_BODY = 16 * 1024 * 1024;
 
 export function llmSettings(env = process.env) {
-  const models = String(env.HUB_LLM_MODELS || 'haiku')
+  const backend = String(env.HUB_LLM_BACKEND || 'local').toLowerCase() === 'claude' ? 'claude' : 'local';
+  const defaults = backend === 'local' ? ['gemma4:e2b', 'Gemma-4-E2B-it-GGUF'] : ['haiku'];
+  const models = String(env.HUB_LLM_MODELS || defaults.join(','))
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
   return {
     enabled: env.HUB_LLM_ENABLED !== '0',
-    models: models.length ? models : ['haiku'],
+    backend,
+    models: models.length ? models : defaults,
     concurrency: Math.max(1, Number.parseInt(env.HUB_LLM_CONCURRENCY || '4', 10) || 4),
     timeoutMs: Number.parseInt(env.AI_TIMEOUT_MS || '240000', 10),
   };
@@ -114,8 +118,14 @@ export function structuredTarget(body) {
   return null;
 }
 
-export function createLlmHandler(db, config, { runner = runLocalClaude, settings = llmSettings() } = {}) {
+export function createLlmHandler(
+  db,
+  config,
+  { runner = null, settings = llmSettings(), fetchImpl = fetch } = {},
+) {
   const limit = createLimiter(settings.concurrency);
+  const localRunner = (opts) => callLocalChat({ ...opts, config, fetchImpl });
+  const activeRunner = runner || (settings.backend === 'local' ? localRunner : runLocalClaude);
 
   return async function handleLlm(req, res, url) {
     const path = url.pathname.replace(/\/+$/, '');
@@ -159,11 +169,11 @@ export function createLlmHandler(db, config, { runner = runLocalClaude, settings
     const { systemPrompt, prompt } = toClaudePrompt(body.messages);
     const target = structuredTarget(body);
     const started = Date.now();
-    const usageRow = { id: null, name: 'Shared LLM (claude)', model };
+    const usageRow = { id: null, name: `Shared LLM (${settings.backend})`, model };
 
     try {
       const result = await limit(() =>
-        runner({
+        activeRunner({
           systemPrompt,
           prompt,
           model,
@@ -183,7 +193,7 @@ export function createLlmHandler(db, config, { runner = runLocalClaude, settings
       let finish = 'stop';
       if (target?.kind === 'tool') {
         const args = result.structured_output ?? null;
-        if (args === null) throw new Error('Claude returned no structured output for the tool call');
+        if (args === null) throw new Error('Model returned no structured output for the tool call');
         message = {
           role: 'assistant',
           content: null,
@@ -231,7 +241,7 @@ export function createLlmHandler(db, config, { runner = runLocalClaude, settings
         },
       });
     } catch (err) {
-      const msg = err?.name === 'AbortError' ? 'Claude took too long to answer' : String(err?.message || 'Claude call failed');
+      const msg = err?.name === 'AbortError' ? 'Model took too long to answer' : String(err?.message || 'Model call failed');
       try {
         recordAiUsage(db, {
           workspaceId: auth.defaultWorkspaceId,

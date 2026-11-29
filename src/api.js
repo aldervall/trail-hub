@@ -29,6 +29,14 @@ import {
   updateLearning,
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
+import { rankLearningsSemantic } from './embeddings.js';
+import {
+  applyLearningSuggestion,
+  dismissLearningSuggestion,
+  listSuggestions,
+  revertLearningSuggestion,
+  runWorkspaceImprovements,
+} from './curation.js';
 import {
   createDeck,
   createMediaAsset,
@@ -121,6 +129,7 @@ export async function handleApiRequest(
   oidcHandler = null,
   fetchImpl = fetch,
   liveHub = null,
+  improvements = null,
 ) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
@@ -547,6 +556,61 @@ export async function handleApiRequest(
       return sendJson(res, 201, { workspace: serialized });
     }
 
+    // Local AI status for the TV panel: what the worker is doing across the user's projects
+    if (path === '/api/v1/ai/status' && method === 'GET') {
+      const accessible = getAccessibleWorkspaces(db, user);
+      const ids = new Set(accessible.map((w) => w.id));
+      const slugs = new Set(accessible.map((w) => w.slug));
+      const counts = { pending: 0, auto_applied: 0 };
+      if (ids.size) {
+        const placeholders = [...ids].map(() => '?').join(',');
+        const rows = db
+          .prepare(
+            `SELECT status, COUNT(*) AS c FROM learning_suggestions
+              WHERE workspace_id IN (${placeholders}) AND status IN ('pending', 'auto_applied')
+              GROUP BY status`,
+          )
+          .all(...ids);
+        for (const row of rows) counts[row.status] = Number(row.c);
+      }
+      const embedded = ids.size
+        ? Number(
+            db
+              .prepare(
+                `SELECT COUNT(*) AS c FROM learning_embeddings WHERE workspace_id IN (${[...ids].map(() => '?').join(',')})`,
+              )
+              .get(...ids).c,
+          )
+        : 0;
+      const worker = improvements?.status?.() || null;
+      // Never leak other teams' project names through the shared worker state.
+      const visible = (slug) => !slug || slugs.has(slug);
+      const safeWorker = worker
+        ? {
+            ...worker,
+            last: undefined,
+            lastError: worker.lastError ? 'One or more projects failed in the last pass' : null,
+            current: worker.current && visible(worker.current.workspaceSlug) ? worker.current : worker.current ? { phase: worker.current.phase } : null,
+            recent: (worker.recent || []).filter((r) => visible(r.workspaceSlug)),
+          }
+        : null;
+      return sendJson(res, 200, {
+        enabled: {
+          embeddings: Boolean(config.ai?.embeddings?.enabled),
+          curation: Boolean(config.ai?.curation?.enabled),
+          autoApply: config.ai?.curation?.autoApply !== false,
+        },
+        models: {
+          chat: config.ai?.localChat?.primary?.model || '',
+          fallback: config.ai?.localChat?.fallback?.model || '',
+          embeddings: config.ai?.embeddings?.model || '',
+        },
+        suggestions: counts,
+        embedded,
+        worker: safeWorker,
+      });
+    }
+
     // Global memory graph across all accessible workspaces
     if (path === '/api/v1/graph' && method === 'GET') {
       const wsParam = url.searchParams.get('workspace');
@@ -795,16 +859,27 @@ export async function handleApiRequest(
 
       // Learnings
       if (sub === '/learnings' && method === 'GET') {
+        const repo = url.searchParams.get('repo') || '';
+        const q = url.searchParams.get('q') || '';
         const learnings = listLearnings(db, ws.id, {
           kind: url.searchParams.get('kind') || undefined,
           scope: url.searchParams.get('scope') || undefined,
-          repo: url.searchParams.get('repo') || undefined,
+          repo: repo || undefined,
           tag: url.searchParams.get('tag') || undefined,
           status: url.searchParams.get('status') || 'active',
-          q: url.searchParams.get('q') || undefined,
           viewerUserId: user.id,
         });
-        return sendJson(res, 200, { learnings });
+        const ranked = q
+          ? await rankLearningsSemantic(learnings, q, {
+              db,
+              config,
+              workspaceId: ws.id,
+              repo,
+              limit: learnings.length,
+              fetchImpl,
+            })
+          : learnings;
+        return sendJson(res, 200, { learnings: ranked });
       }
 
       if (sub === '/learnings' && method === 'POST') {
@@ -840,6 +915,89 @@ export async function handleApiRequest(
           });
         }
         return sendJson(res, 201, { learning });
+      }
+
+      // Continuous improvement: local AI proposes, a person applies or dismisses.
+      if (sub === '/curation/status' && method === 'GET') {
+        return sendJson(res, 200, {
+          embeddings: {
+            enabled: Boolean(config.ai?.embeddings?.enabled),
+            baseUrl: config.ai?.embeddings?.baseUrl || '',
+            model: config.ai?.embeddings?.model || '',
+            intervalMs: Number(config.ai?.embeddings?.intervalMs || 0),
+            indexLimit: Number(config.ai?.embeddings?.indexLimit || 500),
+          },
+          curation: {
+            enabled: Boolean(config.ai?.curation?.enabled),
+            intervalMs: Number(config.ai?.curation?.intervalMs || 0),
+            retryMs: Number(config.ai?.curation?.retryMs || 300000),
+          },
+          worker: improvements?.status?.() || null,
+          chat: {
+            primary: {
+              baseUrl: config.ai?.localChat?.primary?.baseUrl || '',
+              model: config.ai?.localChat?.primary?.model || '',
+            },
+            fallback: {
+              baseUrl: config.ai?.localChat?.fallback?.baseUrl || '',
+              model: config.ai?.localChat?.fallback?.model || '',
+            },
+          },
+        });
+      }
+
+      if (sub === '/curation/run' && method === 'POST') {
+        const result = improvements?.runWorkspace
+          ? await improvements.runWorkspace(ws)
+          : await runWorkspaceImprovements(db, config, ws, { fetchImpl });
+        if (liveHub) {
+          liveHub.recordEvent({
+            workspaceId: ws.id,
+            workspaceSlug: ws.slug,
+            workspaceName: ws.name,
+            user,
+            tool: 'curation_run',
+            query: 'local AI improvement pass',
+            nodeIds: [`ws:${ws.id}`],
+            summary: `Local AI indexed ${result.embeddings?.indexed || 0} notes, linked ${result.semantic?.links || 0}, auto-applied ${result.curation?.autoApplied?.length || 0} and suggested ${result.curation?.suggested || 0}`,
+            meta: {
+              indexed: result.embeddings?.indexed || 0,
+              links: result.semantic?.links || 0,
+              autoApplied: result.curation?.autoApplied?.length || 0,
+              suggested: result.curation?.suggested || 0,
+            },
+          });
+        }
+        return sendJson(res, 200, result);
+      }
+
+      if (sub === '/curation/suggestions' && method === 'GET') {
+        const status = url.searchParams.get('status') || 'pending';
+        const limit = Math.min(200, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '100', 10) || 100));
+        return sendJson(res, 200, { suggestions: listSuggestions(db, ws.id, { status, limit }) });
+      }
+
+      const curationMatch = sub.match(/^\/curation\/suggestions\/([^/]+)\/(apply|dismiss|revert)$/);
+      if (curationMatch && method === 'POST') {
+        const sid = decodeURIComponent(curationMatch[1]);
+        const action = curationMatch[2];
+        let result;
+        try {
+          result =
+            action === 'apply'
+              ? applyLearningSuggestion(db, ws.id, sid, user)
+              : action === 'revert'
+                ? revertLearningSuggestion(db, ws.id, sid, user)
+                : dismissLearningSuggestion(db, ws.id, sid);
+        } catch (err) {
+          return sendJson(res, err.status || 400, { error: err.message || 'Could not change the learning' });
+        }
+        if (!result) {
+          return sendJson(res, 404, {
+            error: action === 'revert' ? 'Nothing to revert for this suggestion' : 'Suggestion not found or no longer pending',
+          });
+        }
+        return sendJson(res, 200, { ok: true, suggestion: result });
       }
 
       const learnIdMatch = sub.match(/^\/learnings\/([^/]+)$/);

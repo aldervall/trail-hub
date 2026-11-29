@@ -1,0 +1,98 @@
+/**
+ * Local OpenAI-compatible chat chain. The primary (NVIDIA Ollama) answers
+ * ordinary requests; the Lemonade box takes over when it is unreachable or
+ * returns a bad structured answer. Both are self-hosted, so no API key is sent.
+ */
+
+const DEFAULT_CHAT = {
+  primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b' },
+  fallback: { baseUrl: 'http://10.10.0.14:13305/v1', model: 'Gemma-4-E2B-it-GGUF' },
+  timeoutMs: 120_000,
+};
+
+export function parseJsonObject(text) {
+  const raw = String(text || '').trim();
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1] : raw).trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('Local model did not return a JSON object');
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => (typeof part === 'string' ? part : part?.text || '')).join('');
+  }
+  return String(content || '');
+}
+
+function targetsFor(config) {
+  const cfg = config?.ai?.localChat || DEFAULT_CHAT;
+  return [cfg.primary, cfg.fallback].filter((t) => t?.baseUrl && t?.model);
+}
+
+/**
+ * Returns the same shape as runLocalClaude so the shared /api/llm/v1 handler
+ * and the curation worker can use one runner contract.
+ */
+export async function callLocalChat({
+  systemPrompt = '',
+  prompt = '',
+  timeoutMs,
+  jsonSchema = null,
+  temperature = 0.2,
+  config,
+  fetchImpl = fetch,
+} = {}) {
+  const targets = targetsFor(config);
+  if (!targets.length) throw new Error('No local chat endpoint is configured');
+  const limit = Number.parseInt(timeoutMs || config?.ai?.localChat?.timeoutMs || DEFAULT_CHAT.timeoutMs, 10);
+  const failed = [];
+
+  for (const target of targets) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), limit);
+    try {
+      const endpoint = target.baseUrl.endsWith('/chat/completions')
+        ? target.baseUrl
+        : `${target.baseUrl}/chat/completions`;
+      const userPrompt = jsonSchema
+        ? `${prompt}\n\nRespond with JSON only, matching this schema:\n${JSON.stringify(jsonSchema)}`
+        : prompt;
+      const messages = [];
+      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+      messages.push({ role: 'user', content: userPrompt });
+
+      const r = await fetchImpl(endpoint, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: target.model, temperature, messages }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
+      const result = messageText(data?.choices?.[0]?.message?.content);
+      if (!result) throw new Error('Empty chat completion');
+      const structured_output = jsonSchema ? parseJsonObject(result) : null;
+      const usage = data?.usage || {};
+      return {
+        result,
+        structured_output,
+        usage: {
+          input_tokens: Number(usage.prompt_tokens || 0),
+          output_tokens: Number(usage.completion_tokens || 0),
+        },
+        provider: { name: 'local', baseUrl: target.baseUrl, model: target.model },
+      };
+    } catch (err) {
+      const reason = err?.name === 'AbortError' ? `timeout after ${limit}ms` : String(err?.message || err);
+      failed.push(`${target.baseUrl} (${target.model}): ${reason}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw new Error(`Both local chat endpoints failed — ${failed.join('; ')}`);
+}

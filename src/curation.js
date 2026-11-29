@@ -1,0 +1,872 @@
+/**
+ * Continuous improvement for stored learnings. A local model and the embedder
+ * keep every project's memory sharp:
+ *  - a semantic pass (no LLM) links related notes and spots near-duplicates,
+ *  - a rotating curation pass asks the local model for sharper wording,
+ *    merges and stale notes.
+ * High-confidence changes are applied automatically behind strict gates and
+ * can always be reverted; everything else waits for a person as a suggestion.
+ */
+
+import { createHash, randomUUID } from 'node:crypto';
+import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
+import { callLocalChat, parseJsonObject } from './local-llm.js';
+import { cosine, indexLearnings } from './embeddings.js';
+
+const KINDS = ['sharpen', 'merge', 'stale'];
+const DAY_MS = 86_400_000;
+const DISMISS_COOLDOWN_DAYS = 14;
+const STALE_MIN_AGE_DAYS = 90;
+const MAX_SEMANTIC_NOTES = 600;
+
+const SUGGESTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    suggestions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: KINDS },
+          learning_id: { type: 'string' },
+          title: { type: 'string' },
+          body: { type: 'string' },
+          duplicate_of: { type: 'string' },
+          rationale: { type: 'string' },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
+        },
+        required: ['kind', 'learning_id', 'rationale', 'confidence'],
+      },
+    },
+  },
+  required: ['suggestions'],
+};
+
+export function curationSettings(config) {
+  const c = config?.ai?.curation || {};
+  const unit = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback;
+  };
+  const count = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+  return {
+    enabled: Boolean(c.enabled),
+    batchSize: Math.max(1, count(c.batchSize, 20)),
+    autoApply: c.autoApply !== false,
+    autoConfidence: unit(c.autoConfidence, 0.9),
+    staleConfidence: Math.max(unit(c.autoConfidence, 0.9), 0.95),
+    linkThreshold: unit(c.linkThreshold, 0.82),
+    mergeThreshold: unit(c.mergeThreshold, 0.95),
+    maxAutoPerPass: count(c.maxAutoPerPass, 5),
+    maxLinksPerPass: count(c.maxLinksPerPass, 10),
+  };
+}
+
+function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [] } = {}) {
+  const notes = learnings
+    .map(
+      (item, index) =>
+        `${index + 1}. id=${item.id}\n   title: ${item.title}\n   body: ${String(item.body).slice(0, 1400)}`,
+    )
+    .join('\n');
+  const systemPrompt = [
+    `You improve the memory notes of the "${workspace.name}" workspace.`,
+    'Propose only small, reviewable improvements. Never invent facts or remove safety rules.',
+    'Return JSON only. Use at most 5 suggestions.',
+    'Give every suggestion an honest confidence between 0 and 1; only use 0.9 or more when you are certain.',
+  ].join(' ');
+  const prompt = [
+    'Review these learnings for: sharper title/body wording, near-duplicates to merge, and clearly stale notes.',
+    'For "sharpen", include the complete replacement title and body. Keep every fact, command and path.',
+    'For "merge", include duplicate_of with the id of the canonical note to keep.',
+    'For "stale", give a rationale; do not include new text.',
+    'Only use learning ids from the list below.',
+    mergeHints.length
+      ? `The embedder flags these pairs as near-duplicates (check them first):\n${mergeHints
+          .map((h) => `- ${h.learning_id} looks like ${h.duplicate_of} (similarity ${h.score.toFixed(2)})`)
+          .join('\n')}`
+      : '',
+    avoid.length
+      ? `People rejected these earlier proposals; do not propose anything like them again:\n${avoid
+          .map((r) => `- ${r.kind}: ${r.rationale}`)
+          .join('\n')}`
+      : '',
+    `Schema: ${JSON.stringify(SUGGESTION_SCHEMA)}`,
+    '',
+    notes,
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
+  return { systemPrompt, prompt };
+}
+
+function sourceHash(suggestion) {
+  return createHash('sha256')
+    .update(
+      [
+        suggestion.kind,
+        suggestion.learning_id || '',
+        suggestion.title || '',
+        suggestion.body || '',
+        suggestion.duplicate_of || '',
+        suggestion.rationale || '',
+      ].join('\u0000'),
+    )
+    .digest('hex');
+}
+
+function logActivity(db, workspaceId, userId, kind, targetId, summary) {
+  db.prepare(
+    'INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  ).run(randomUUID(), workspaceId, userId || null, kind, targetId || '', summary, new Date().toISOString());
+}
+
+function insertSuggestion(db, workspaceId, s) {
+  const id = randomUUID();
+  const ts = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT OR IGNORE INTO learning_suggestions
+         (id, workspace_id, learning_id, duplicate_of, kind, title, body, rationale, source_hash, status,
+          created_by, created_at, updated_at, confidence)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+    )
+    .run(
+      id,
+      workspaceId,
+      s.learning_id,
+      s.duplicate_of || null,
+      s.kind,
+      s.title || '',
+      s.body || '',
+      s.rationale,
+      sourceHash(s),
+      s.created_by || 'local-curation',
+      ts,
+      ts,
+      Number.isFinite(s.confidence) ? s.confidence : null,
+    );
+  if (!info.changes) return null;
+  return db.prepare('SELECT * FROM learning_suggestions WHERE id = ?').get(id);
+}
+
+/** Learning ids (per kind) that people dismissed or reverted recently: do not re-propose. */
+function rejectedRecently(db, workspaceId) {
+  const since = new Date(Date.now() - DISMISS_COOLDOWN_DAYS * DAY_MS).toISOString();
+  const rows = db
+    .prepare(
+      `SELECT learning_id, kind FROM learning_suggestions
+        WHERE workspace_id = ? AND status IN ('dismissed', 'reverted') AND updated_at >= ?`,
+    )
+    .all(workspaceId, since);
+  return new Set(rows.map((r) => `${r.kind}:${r.learning_id}`));
+}
+
+/**
+ * Executes one suggestion against the learning. `status` is 'applied' for a
+ * person's click and 'auto_applied' for the worker. Stores the previous state
+ * so revertLearningSuggestion can undo it exactly.
+ */
+function applyRow(db, workspaceId, row, user, status = 'applied') {
+  const learning = db
+    .prepare('SELECT id, title, body, status FROM learnings WHERE id = ? AND workspace_id = ?')
+    .get(row.learning_id, workspaceId);
+  if (!learning) return null;
+  const previous = JSON.stringify({ title: learning.title, body: learning.body, status: learning.status });
+
+  let updated = null;
+  let linkId = '';
+  if (row.kind === 'sharpen') {
+    updated = updateLearning(db, workspaceId, row.learning_id, user, { title: row.title, body: row.body });
+  } else if (row.kind === 'merge') {
+    if (!row.duplicate_of) return null;
+    updated = updateLearning(db, workspaceId, row.learning_id, user, { status: 'superseded' });
+    if (updated) {
+      try {
+        const link = createLearningLink(db, workspaceId, {
+          from_id: row.duplicate_of,
+          to_id: row.learning_id,
+          relation: 'replaces',
+        });
+        linkId = link?.id || '';
+      } catch {
+        /* the link is a bonus; the status change is the actual improvement */
+      }
+    }
+  } else if (row.kind === 'stale') {
+    updated = updateLearning(db, workspaceId, row.learning_id, user, { status: 'archived' });
+  } else if (row.kind === 'link') {
+    if (!row.duplicate_of) return null;
+    try {
+      const link = createLearningLink(db, workspaceId, {
+        from_id: row.learning_id,
+        to_id: row.duplicate_of,
+        relation: 'relates_to',
+      });
+      linkId = link?.id || '';
+      updated = link ? learning : null;
+    } catch {
+      updated = null;
+    }
+  }
+  if (!updated) return null;
+
+  db.prepare(
+    'UPDATE learning_suggestions SET status = ?, previous_json = ?, link_id = ?, updated_at = ? WHERE id = ?',
+  ).run(status, previous, linkId, new Date().toISOString(), row.id);
+  logActivity(
+    db,
+    workspaceId,
+    user?.id,
+    status === 'auto_applied' ? 'curation_auto_applied' : 'curation_applied',
+    row.learning_id,
+    `${status === 'auto_applied' ? 'Local AI auto-applied' : 'Applied local-AI suggestion'}: ${row.kind}`,
+  );
+  return { ...row, status, previous_json: previous, link_id: linkId };
+}
+
+// Small models report inflated confidence, so an automatic rewrite must also
+// keep every hard fact: numbers, CLI flags, paths and `code` from the original.
+const FACT_RE = /`[^`]+`|(?<![\w-])--?[a-z][\w-]*|\b\d+(?:[.:]\d+)*\b|[\w.~-]*\/[\w./-]+/gi;
+
+export function keepsFacts(before, after) {
+  const target = String(after || '').toLowerCase();
+  const facts = String(before || '').match(FACT_RE) || [];
+  return facts.every((fact) => target.includes(fact.toLowerCase().replace(/^`|`$/g, '')));
+}
+
+/** The strict gates for applying a model proposal without a person. */
+function passesAutoGate(settings, row, { learning, other, similarity }) {
+  if (!settings.autoApply || !learning) return false;
+  const confidence = Number(row.confidence);
+  if (learning.always_follow || learning.kind === 'skill' || learning.kind === 'rule') return false;
+  if (row.kind === 'sharpen') {
+    if (!(confidence >= settings.autoConfidence) || !row.title) return false;
+    const before = String(learning.body || '').length || 1;
+    const ratio = String(row.body || '').length / before;
+    if (ratio < 0.6 || ratio > 1.6) return false;
+    return keepsFacts(`${learning.title}\n${learning.body}`, `${row.title}\n${row.body}`);
+  }
+  if (row.kind === 'merge') {
+    if (!other || other.always_follow || other.kind === 'skill' || other.kind === 'rule') return false;
+    return confidence >= settings.autoConfidence && similarity >= settings.mergeThreshold;
+  }
+  if (row.kind === 'stale') {
+    const age = Date.now() - Date.parse(learning.updated_at || learning.created_at || 0);
+    return confidence >= settings.staleConfidence && learning.reuse_count === 0 && age >= STALE_MIN_AGE_DAYS * DAY_MS;
+  }
+  return false;
+}
+
+function loadVectors(db, config, workspaceId) {
+  const model = config?.ai?.embeddings?.model || '';
+  const rows = db
+    .prepare(
+      `SELECT e.learning_id, e.vector_json
+         FROM learning_embeddings e
+         JOIN learnings l ON l.id = e.learning_id
+        WHERE e.workspace_id = ? AND (? = '' OR e.model = ?)
+          AND l.status = 'active' AND l.scope != 'personal'
+        ORDER BY l.updated_at DESC
+        LIMIT ?`,
+    )
+    .all(workspaceId, model, model, MAX_SEMANTIC_NOTES);
+  const vectors = new Map();
+  for (const row of rows) {
+    try {
+      const v = JSON.parse(row.vector_json);
+      if (Array.isArray(v) && v.length) vectors.set(row.learning_id, v);
+    } catch {
+      /* skip a corrupt row; the next embedding pass rewrites it */
+    }
+  }
+  return vectors;
+}
+
+/**
+ * Embedding-only pass: auto-links related notes and returns near-duplicate
+ * pairs for the curation model to confirm. No LLM call.
+ */
+export function runSemanticPass(db, config, workspace) {
+  const settings = curationSettings(config);
+  const vectors = loadVectors(db, config, workspace.id);
+  const ids = [...vectors.keys()];
+  const meta = new Map(
+    listLearnings(db, workspace.id, { status: 'active', excludePersonal: true }).map((l) => [l.id, l]),
+  );
+  const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const linked = new Set(
+    db
+      .prepare('SELECT from_id, to_id FROM learning_links WHERE workspace_id = ?')
+      .all(workspace.id)
+      .map((r) => pairKey(r.from_id, r.to_id)),
+  );
+  const rejected = new Set(
+    db
+      .prepare(
+        `SELECT learning_id, duplicate_of FROM learning_suggestions
+          WHERE workspace_id = ? AND kind = 'link' AND duplicate_of IS NOT NULL`,
+      )
+      .all(workspace.id)
+      .map((r) => pairKey(r.learning_id, r.duplicate_of)),
+  );
+
+  const candidates = [];
+  for (let i = 0; i < ids.length; i += 1) {
+    for (let j = i + 1; j < ids.length; j += 1) {
+      const score = cosine(vectors.get(ids[i]), vectors.get(ids[j]));
+      if (score >= settings.linkThreshold) candidates.push({ a: ids[i], b: ids[j], score });
+    }
+  }
+  candidates.sort((x, y) => y.score - x.score);
+
+  const mergeHints = [];
+  const links = [];
+  const pending = [];
+  for (const c of candidates) {
+    const A = meta.get(c.a);
+    const B = meta.get(c.b);
+    if (!A || !B) continue;
+    if (c.score >= settings.mergeThreshold) {
+      if (mergeHints.length < 5) {
+        // Keep the more reused (then older) note; the other becomes the duplicate.
+        const keepA = A.reuse_count !== B.reuse_count ? A.reuse_count > B.reuse_count : A.created_at <= B.created_at;
+        const keep = keepA ? A : B;
+        const drop = keepA ? B : A;
+        mergeHints.push({ learning_id: drop.id, duplicate_of: keep.id, score: c.score });
+      }
+      continue;
+    }
+    const key = pairKey(c.a, c.b);
+    if (linked.has(key) || rejected.has(key)) continue;
+    if (links.length + pending.length >= settings.maxLinksPerPass) break;
+    const row = insertSuggestion(db, workspace.id, {
+      kind: 'link',
+      learning_id: c.a,
+      duplicate_of: c.b,
+      rationale: `Related by meaning (similarity ${c.score.toFixed(2)})`,
+      confidence: c.score,
+      created_by: 'local-embedder',
+    });
+    if (!row) continue;
+    linked.add(key);
+    if (settings.autoApply) {
+      const applied = applyRow(db, workspace.id, row, null, 'auto_applied');
+      if (applied) links.push({ from: c.a, to: c.b, score: c.score, from_title: A.title, to_title: B.title });
+    } else {
+      pending.push(row.id);
+    }
+  }
+  return { links, mergeHints, vectors, suggested: pending.length, compared: ids.length };
+}
+
+export async function runCurationForWorkspace(
+  db,
+  config,
+  workspace,
+  { fetchImpl = fetch, mergeHints = [], vectors = null } = {},
+) {
+  const settings = curationSettings(config);
+  if (!settings.enabled) return { enabled: false, suggested: 0, inspected: 0, autoApplied: [], inspectedIds: [] };
+  const all = listLearnings(db, workspace.id, { status: 'active', excludePersonal: true });
+  const byId = new Map(all.map((item) => [item.id, item]));
+  const cursor = new Map(
+    db
+      .prepare('SELECT id, last_curated_at FROM learnings WHERE workspace_id = ?')
+      .all(workspace.id)
+      .map((r) => [r.id, r.last_curated_at || '']),
+  );
+
+  // Rotation: never-reviewed notes first, then the longest-unreviewed. Notes in
+  // a near-duplicate pair always join the batch so the model can confirm them.
+  const hints = mergeHints.filter((h) => byId.has(h.learning_id) && byId.has(h.duplicate_of));
+  const hinted = new Set(hints.flatMap((h) => [h.learning_id, h.duplicate_of]));
+  const rotated = [...all]
+    .filter((item) => !hinted.has(item.id))
+    .sort(
+      (a, b) =>
+        (cursor.get(a.id) || '').localeCompare(cursor.get(b.id) || '') || a.updated_at.localeCompare(b.updated_at),
+    );
+  const batch = [...all.filter((item) => hinted.has(item.id)), ...rotated].slice(
+    0,
+    Math.max(settings.batchSize, hinted.size),
+  );
+  if (!batch.length) return { enabled: true, suggested: 0, inspected: 0, autoApplied: [], inspectedIds: [] };
+
+  const avoid = db
+    .prepare(
+      `SELECT kind, rationale FROM learning_suggestions
+        WHERE workspace_id = ? AND status IN ('dismissed', 'reverted') AND kind != 'link'
+        ORDER BY updated_at DESC LIMIT 5`,
+    )
+    .all(workspace.id);
+  const { systemPrompt, prompt } = buildPrompt(workspace, batch, { mergeHints: hints, avoid });
+  const result = await callLocalChat({ systemPrompt, prompt, jsonSchema: SUGGESTION_SCHEMA, config, fetchImpl });
+  const parsed = result.structured_output || parseJsonObject(result.result);
+  const suggestions = Array.isArray(parsed?.suggestions) ? parsed.suggestions : [];
+  const inBatch = new Map(batch.map((item) => [item.id, item]));
+  const rejected = rejectedRecently(db, workspace.id);
+  const vectorsById = vectors || (hints.length ? loadVectors(db, config, workspace.id) : new Map());
+
+  let suggested = 0;
+  const autoApplied = [];
+  for (const raw of suggestions) {
+    const kind = KINDS.includes(raw?.kind) ? raw.kind : null;
+    const learning = inBatch.get(String(raw?.learning_id || ''));
+    const rationale = String(raw?.rationale || '').trim().slice(0, 500);
+    if (!kind || !learning || !rationale) continue;
+    if (rejected.has(`${kind}:${learning.id}`)) continue;
+    const title = kind === 'sharpen' ? String(raw.title || '').trim().slice(0, 300) : '';
+    const body = kind === 'sharpen' ? String(raw.body || '').trim() : '';
+    const duplicateOf = kind === 'merge' ? String(raw.duplicate_of || '').trim() : '';
+    if (kind === 'sharpen' && (!title || !body)) continue;
+    if (kind === 'sharpen' && title === learning.title && body === learning.body) continue;
+    if (kind === 'merge' && (!duplicateOf || duplicateOf === learning.id || !inBatch.has(duplicateOf))) continue;
+    const confidence = Math.min(1, Math.max(0, Number(raw.confidence)));
+    const row = insertSuggestion(db, workspace.id, {
+      kind,
+      learning_id: learning.id,
+      duplicate_of: duplicateOf,
+      title,
+      body,
+      rationale,
+      confidence: Number.isFinite(confidence) ? confidence : null,
+    });
+    if (!row) continue;
+
+    const other = duplicateOf ? inBatch.get(duplicateOf) : null;
+    const a = vectorsById.get(learning.id);
+    const b = other ? vectorsById.get(other.id) : null;
+    const similarity = a && b ? cosine(a, b) : 0;
+    if (
+      autoApplied.length < settings.maxAutoPerPass &&
+      passesAutoGate(settings, row, { learning, other, similarity })
+    ) {
+      try {
+        const applied = applyRow(db, workspace.id, row, null, 'auto_applied');
+        if (applied) {
+          autoApplied.push({
+            id: row.id,
+            kind,
+            learning_id: learning.id,
+            duplicate_of: duplicateOf || null,
+            title: title || learning.title,
+          });
+          continue;
+        }
+      } catch {
+        /* a rejected update (e.g. secret guard) leaves the suggestion pending */
+      }
+    }
+    suggested += 1;
+  }
+
+  const ts = new Date().toISOString();
+  const mark = db.prepare('UPDATE learnings SET last_curated_at = ? WHERE id = ? AND workspace_id = ?');
+  for (const item of batch) mark.run(ts, item.id, workspace.id);
+
+  if (suggested || autoApplied.length) {
+    const parts = [];
+    if (autoApplied.length) parts.push(`auto-applied ${autoApplied.length}`);
+    if (suggested) parts.push(`suggested ${suggested}`);
+    logActivity(db, workspace.id, null, 'curation_suggestions', '', `Local AI ${parts.join(' and ')} improvement(s) for ${workspace.name}`);
+  }
+  return {
+    enabled: true,
+    suggested,
+    inspected: batch.length,
+    inspectedIds: batch.map((item) => item.id),
+    autoApplied,
+    provider: result.provider,
+  };
+}
+
+export function listSuggestions(db, workspaceId, { status = 'pending', limit = 100 } = {}) {
+  const common = `SELECT s.*, l.title AS learning_title, d.title AS duplicate_title
+    FROM learning_suggestions s
+    LEFT JOIN learnings l ON l.id = s.learning_id
+    LEFT JOIN learnings d ON d.id = s.duplicate_of`;
+  const rows = status && status !== 'all'
+    ? db
+        .prepare(`${common} WHERE s.workspace_id = ? AND s.status = ? ORDER BY s.updated_at DESC LIMIT ?`)
+        .all(workspaceId, status, limit)
+    : db
+        .prepare(`${common} WHERE s.workspace_id = ? ORDER BY s.updated_at DESC LIMIT ?`)
+        .all(workspaceId, limit);
+  return rows.map((row) => ({ ...row }));
+}
+
+export function applyLearningSuggestion(db, workspaceId, suggestionId, user) {
+  const row = db
+    .prepare("SELECT * FROM learning_suggestions WHERE id = ? AND workspace_id = ? AND status = 'pending'")
+    .get(suggestionId, workspaceId);
+  if (!row) return null;
+  return applyRow(db, workspaceId, row, user, 'applied');
+}
+
+export function dismissLearningSuggestion(db, workspaceId, suggestionId) {
+  const info = db
+    .prepare("UPDATE learning_suggestions SET status = 'dismissed', updated_at = ? WHERE id = ? AND workspace_id = ? AND status = 'pending'")
+    .run(new Date().toISOString(), suggestionId, workspaceId);
+  return info.changes > 0;
+}
+
+/** Undo an applied or auto-applied change, restoring the exact previous state. */
+export function revertLearningSuggestion(db, workspaceId, suggestionId, user) {
+  const row = db
+    .prepare(
+      "SELECT * FROM learning_suggestions WHERE id = ? AND workspace_id = ? AND status IN ('applied', 'auto_applied')",
+    )
+    .get(suggestionId, workspaceId);
+  if (!row) return null;
+  let previous = null;
+  try {
+    previous = row.previous_json ? JSON.parse(row.previous_json) : null;
+  } catch {
+    previous = null;
+  }
+  if (row.link_id) deleteLearningLink(db, workspaceId, row.link_id);
+  if (previous && row.kind !== 'link') {
+    const restored = updateLearning(db, workspaceId, row.learning_id, user, {
+      title: previous.title,
+      body: previous.body,
+      status: previous.status,
+    });
+    if (!restored) return null;
+  } else if (!previous && row.kind !== 'link') {
+    return null;
+  }
+  db.prepare("UPDATE learning_suggestions SET status = 'reverted', updated_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    row.id,
+  );
+  logActivity(db, workspaceId, user?.id, 'curation_reverted', row.learning_id, `Reverted local-AI change: ${row.kind}`);
+  return { ...row, status: 'reverted' };
+}
+
+/** On-demand pass for a single workspace (used without a worker, e.g. in scripts). */
+export async function runWorkspaceImprovements(db, config, workspace, { fetchImpl = fetch } = {}) {
+  const embeddings = config?.ai?.embeddings?.enabled
+    ? await indexLearnings(db, config, { workspaceId: workspace.id, fetchImpl })
+    : { enabled: false, indexed: 0 };
+  const semantic = config?.ai?.curation?.enabled ? runSemanticPass(db, config, workspace) : { links: [], mergeHints: [] };
+  const curation = config?.ai?.curation?.enabled
+    ? await runCurationForWorkspace(db, config, workspace, {
+        fetchImpl,
+        mergeHints: semantic.mergeHints,
+        vectors: semantic.vectors,
+      })
+    : { enabled: false, suggested: 0 };
+  return { embeddings, semantic: publicSemantic(semantic), curation };
+}
+
+function publicSemantic(semantic) {
+  return {
+    links: semantic.links?.length || 0,
+    mergeHints: semantic.mergeHints?.length || 0,
+    suggested: semantic.suggested || 0,
+    compared: semantic.compared || 0,
+  };
+}
+
+const AUTO_TOOL = { sharpen: 'ai_sharpen', merge: 'ai_merge', stale: 'ai_stale' };
+const today = () => new Date().toISOString().slice(0, 10);
+const memNodes = (ws, ids = []) => [`ws:${ws.id}`, ...ids.filter(Boolean).map((id) => `mem:${id}`)];
+
+/** One background service for embedding refresh, semantic linking and curation across every project. */
+export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub = null } = {}) {
+  let timer = null;
+  let running = false;
+  let stopped = true;
+  let nextEmbeddingsAt = Infinity;
+  let nextCurationAt = Infinity;
+
+  const embeddingIntervalMs = Math.max(60_000, Number(config?.ai?.embeddings?.intervalMs) || 300_000);
+  const curationIntervalMs = Math.max(60_000, Number(config?.ai?.curation?.intervalMs) || 3_600_000);
+  const retryMs = Math.max(60_000, Number(config?.ai?.curation?.retryMs) || 300_000);
+  const indexLimit = Math.max(1, Number(config?.ai?.embeddings?.indexLimit) || 500);
+  const stats = {
+    runs: 0,
+    failures: 0,
+    consecutiveFailures: 0,
+    lastRunAt: null,
+    lastSuccessAt: null,
+    lastError: null,
+    nextRunAt: null,
+    last: null,
+    current: null,
+    lastProvider: null,
+    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0 },
+    recent: [],
+  };
+
+  const workspaces = () => db.prepare('SELECT id, slug, name FROM workspaces').all();
+  const errorText = (err) => String(err?.message || err);
+
+  function bump(field, n) {
+    if (stats.today.date !== today()) {
+      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0 };
+    }
+    stats.today[field] += n || 0;
+  }
+
+  function remember(ws, kind, title) {
+    stats.recent.unshift({ at: new Date().toISOString(), kind, workspace: ws.name, workspaceSlug: ws.slug, title });
+    stats.recent.length = Math.min(stats.recent.length, 12);
+  }
+
+  const publish = (workspace, tool, summary, { nodeIds = [], meta = {} } = {}) => {
+    if (!liveHub || !workspace?.id) return;
+    try {
+      liveHub.recordEvent({
+        workspaceId: workspace.id,
+        workspaceSlug: workspace.slug || '',
+        workspaceName: workspace.name || '',
+        user: { id: 'local-ai', display_name: 'Local AI', username: 'local-ai', role: 'service' },
+        tool,
+        query: 'local AI',
+        nodeIds,
+        summary,
+        meta,
+      });
+    } catch {
+      /* live telemetry must not break curation */
+    }
+  };
+
+  async function embedWorkspace(ws) {
+    const result = await indexLearnings(db, config, { workspaceId: ws.id, fetchImpl, limit: indexLimit });
+    if ((result.indexed || 0) > 0) {
+      bump('embedded', result.indexed);
+      publish(ws, 'ai_embedding', `Embedded ${result.indexed} memory note(s) in ${ws.name}`, {
+        nodeIds: memNodes(ws, (result.ids || []).slice(0, 40)),
+        meta: { indexed: result.indexed, model: config?.ai?.embeddings?.model },
+      });
+    }
+    return result;
+  }
+
+  async function curateWorkspace(ws) {
+    stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'linking', since: new Date().toISOString() };
+    publish(ws, 'ai_working', `Local AI is reviewing ${ws.name}`, {
+      nodeIds: memNodes(ws),
+      meta: { phase: 'start' },
+    });
+
+    const semantic = runSemanticPass(db, config, ws);
+    if (semantic.links.length) {
+      bump('links', semantic.links.length);
+      for (const link of semantic.links.slice(0, 3)) remember(ws, 'link', `${link.from_title} ↔ ${link.to_title}`);
+      publish(ws, 'ai_link', `Linked ${semantic.links.length} related memor${semantic.links.length === 1 ? 'y' : 'ies'} in ${ws.name}`, {
+        nodeIds: memNodes(ws, semantic.links.flatMap((l) => [l.from, l.to]).slice(0, 40)),
+        meta: { links: semantic.links.length, graphChanged: true },
+      });
+    }
+
+    stats.current.phase = 'curating';
+    const curation = await runCurationForWorkspace(db, config, ws, {
+      fetchImpl,
+      mergeHints: semantic.mergeHints,
+      vectors: semantic.vectors,
+    });
+    if (curation.provider) stats.lastProvider = { ...curation.provider, at: new Date().toISOString() };
+    bump('inspected', curation.inspected);
+    bump('suggested', curation.suggested + (semantic.suggested || 0));
+    bump('autoApplied', curation.autoApplied?.length || 0);
+
+    for (const change of curation.autoApplied || []) {
+      remember(ws, change.kind, change.title);
+      publish(ws, AUTO_TOOL[change.kind] || 'ai_curation', `Local AI ${change.kind === 'stale' ? 'archived' : change.kind === 'merge' ? 'merged' : 'sharpened'} "${change.title}"`, {
+        nodeIds: memNodes(ws, [change.learning_id, change.duplicate_of]),
+        meta: { kind: change.kind, suggestion_id: change.id, graphChanged: true },
+      });
+    }
+    if (curation.suggested > 0) {
+      publish(ws, 'ai_curation', `Suggested ${curation.suggested} improvement(s) for ${ws.name}`, {
+        nodeIds: memNodes(ws),
+        meta: { suggested: curation.suggested, inspected: curation.inspected || 0 },
+      });
+    }
+    publish(
+      ws,
+      'ai_improvement_done',
+      `Reviewed ${curation.inspected || 0} notes · ${semantic.links.length} links · ${curation.autoApplied?.length || 0} auto · ${curation.suggested || 0} suggested`,
+      {
+        nodeIds: memNodes(ws, (curation.inspectedIds || []).slice(0, 40)),
+        meta: { semantic: publicSemantic(semantic), suggested: curation.suggested, autoApplied: curation.autoApplied?.length || 0 },
+      },
+    );
+    return { semantic: publicSemantic(semantic), curation };
+  }
+
+  async function indexAll() {
+    if (!config?.ai?.embeddings?.enabled) return { indexed: 0, workspaces: 0, errors: [] };
+    let indexed = 0;
+    const errors = [];
+    const rows = workspaces();
+    for (const ws of rows) {
+      stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'embedding', since: new Date().toISOString() };
+      try {
+        const result = await embedWorkspace(ws);
+        indexed += result.indexed || 0;
+        if (result.error) errors.push(`${ws.slug}: ${result.error}`);
+      } catch (err) {
+        errors.push(`${ws.slug}: ${errorText(err)}`);
+      }
+    }
+    return { indexed, workspaces: rows.length, errors };
+  }
+
+  async function curateAll() {
+    if (!config?.ai?.curation?.enabled) return { suggested: 0, autoApplied: 0, links: 0, workspaces: 0, errors: [] };
+    let suggested = 0;
+    let autoApplied = 0;
+    let links = 0;
+    const errors = [];
+    const rows = workspaces();
+    for (const ws of rows) {
+      try {
+        const result = await curateWorkspace(ws);
+        suggested += result.curation.suggested || 0;
+        autoApplied += result.curation.autoApplied?.length || 0;
+        links += result.semantic.links || 0;
+      } catch (err) {
+        // One broken project must not stop the others.
+        errors.push(`${ws.slug}: ${errorText(err)}`);
+        publish(ws, 'ai_improvement_error', `Local AI could not review ${ws.name}: ${errorText(err)}`, {
+          nodeIds: memNodes(ws),
+          meta: { error: errorText(err) },
+        });
+      }
+    }
+    return { suggested, autoApplied, links, workspaces: rows.length, errors };
+  }
+
+  async function runOnce(options = {}) {
+    if (running) return { skipped: true, reason: 'running' };
+    running = true;
+    stats.lastRunAt = new Date().toISOString();
+    try {
+      const embeddings = options.embeddings === false ? { skipped: true, errors: [] } : await indexAll();
+      const curation = options.curation === false ? { skipped: true, errors: [] } : await curateAll();
+      const errors = [...(embeddings.errors || []), ...(curation.errors || [])];
+      const result = { embeddings, curation, errors };
+      stats.runs += 1;
+      stats.lastRunAt = new Date().toISOString();
+      stats.last = result;
+      if (errors.length) {
+        stats.failures += 1;
+        stats.consecutiveFailures += 1;
+        stats.lastError = errors.join('; ');
+      } else {
+        stats.consecutiveFailures = 0;
+        stats.lastError = null;
+        stats.lastSuccessAt = stats.lastRunAt;
+      }
+      return result;
+    } catch (err) {
+      stats.runs += 1;
+      stats.failures += 1;
+      stats.consecutiveFailures += 1;
+      stats.lastRunAt = new Date().toISOString();
+      stats.lastError = errorText(err);
+      return { embeddings: { indexed: 0, errors: [] }, curation: { suggested: 0, errors: [] }, errors: [stats.lastError] };
+    } finally {
+      stats.current = null;
+      running = false;
+    }
+  }
+
+  function backoffMs() {
+    if (!stats.consecutiveFailures) return 0;
+    return Math.min(curationIntervalMs, retryMs * 2 ** Math.min(stats.consecutiveFailures - 1, 4));
+  }
+
+  function scheduleNext() {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    const now = Date.now();
+    const delay = Math.max(1000, Math.min(nextEmbeddingsAt, nextCurationAt) - now);
+    stats.nextRunAt = new Date(now + delay).toISOString();
+    timer = setTimeout(async () => {
+      timer = null;
+      if (stopped) return;
+      const tick = Date.now();
+      const doEmbeddings = config?.ai?.embeddings?.enabled && tick >= nextEmbeddingsAt;
+      const doCuration = config?.ai?.curation?.enabled && tick >= nextCurationAt;
+      if (!doEmbeddings && !doCuration) {
+        scheduleNext();
+        return;
+      }
+      await runOnce({ embeddings: doEmbeddings, curation: doCuration });
+      const backoff = backoffMs();
+      if (doEmbeddings) nextEmbeddingsAt = tick + embeddingIntervalMs + backoff;
+      if (doCuration) nextCurationAt = tick + curationIntervalMs + backoff;
+      if (backoff) nextEmbeddingsAt = Math.min(nextEmbeddingsAt, tick + backoff);
+      scheduleNext();
+    }, delay);
+    timer.unref?.();
+  }
+
+  /** "Run now" for one project: embed, link and curate, with live TV events. */
+  async function runWorkspace(workspace) {
+    const embeddings = config?.ai?.embeddings?.enabled
+      ? await embedWorkspace(workspace)
+      : { enabled: false, indexed: 0 };
+    if (!config?.ai?.curation?.enabled) {
+      return { embeddings, semantic: { links: 0 }, curation: { enabled: false, suggested: 0 } };
+    }
+    try {
+      const { semantic, curation } = await curateWorkspace(workspace);
+      return { embeddings, semantic, curation };
+    } finally {
+      if (!running) stats.current = null;
+    }
+  }
+
+  function start() {
+    if (!stopped) return;
+    stopped = false;
+    const now = Date.now();
+    nextEmbeddingsAt = config?.ai?.embeddings?.enabled ? now : Infinity;
+    nextCurationAt = config?.ai?.curation?.enabled ? now : Infinity;
+    // First pass happens on boot, so new memories are indexed and reviewed at once.
+    setImmediate(async () => {
+      if (stopped) return;
+      await runOnce();
+      const backoff = backoffMs();
+      const bootedAt = Date.now();
+      nextEmbeddingsAt = bootedAt + embeddingIntervalMs + backoff;
+      nextCurationAt = bootedAt + curationIntervalMs + backoff;
+      if (backoff) nextEmbeddingsAt = Math.min(nextEmbeddingsAt, bootedAt + backoff);
+      scheduleNext();
+    });
+  }
+
+  function stop() {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+  }
+
+  function status() {
+    const iso = (value) => (Number.isFinite(value) ? new Date(value).toISOString() : null);
+    if (stats.today.date !== today()) bump('embedded', 0);
+    return {
+      running: running || Boolean(stats.current),
+      embeddingIntervalMs,
+      curationIntervalMs,
+      retryMs,
+      nextEmbeddingsAt: iso(nextEmbeddingsAt),
+      nextCurationAt: iso(nextCurationAt),
+      ...stats,
+      today: { ...stats.today },
+      recent: [...stats.recent],
+    };
+  }
+
+  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, status };
+}

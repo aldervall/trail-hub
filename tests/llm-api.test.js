@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLimiter, structuredTarget, toClaudePrompt } from '../src/llm-api.js';
 
-describe('Shared LLM endpoint (/api/llm/v1, Claude Code in the hub)', () => {
+describe('Shared LLM endpoint (/api/llm/v1)', () => {
   let app, base, dir, token;
   const calls = [];
 

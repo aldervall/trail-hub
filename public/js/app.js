@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js';
+import { MemoryGraphView } from './graph.js?v=20261129i';
 import { renderSlideCanvas } from './slides-ui.js';
 
 const state = {
@@ -428,11 +428,12 @@ function initGraphView() {
     $('tvAutoFollowBtn').textContent = `Auto-Follow: ${state.liveAutoFollow ? 'ON' : 'OFF'}`;
   });
   $('tvLayoutBtn').addEventListener('click', () => {
+    if (!state.graphView) return;
     const next = state.graphView.layout === 'constellation' ? 'orbit' : 'constellation';
     state.graphView.setLayout(next);
     $('layoutConstellationBtn').classList.toggle('active', next === 'constellation');
     $('layoutOrbitBtn').classList.toggle('active', next === 'orbit');
-    $('tvLayoutBtn').textContent = next === 'orbit' ? 'Constellation' : 'Orbit';
+    $('tvLayoutBtn').textContent = `Layout: ${next === 'orbit' ? 'Orbit' : 'Constellation'}`;
   });
   $('tvFullscreenBtn').addEventListener('click', () => {
     if (!document.fullscreenElement) {
@@ -478,7 +479,14 @@ async function loadGraph() {
     $('tvAllWsBtn').classList.toggle('active', allWs);
     $('tvAllWsBtn').textContent = allWs ? 'All Projects: ON' : 'All Projects';
   }
+  state.graphView.setTvDisplayMode(state.tvMode);
   state.graphView.setData(data);
+  if (state.tvMode) {
+    state.graphView.setLayout('constellation');
+    $('layoutConstellationBtn')?.classList.add('active');
+    $('layoutOrbitBtn')?.classList.remove('active');
+    if ($('tvLayoutBtn')) $('tvLayoutBtn').textContent = 'Layout: Constellation';
+  }
   state.graphView.resize();
 }
 
@@ -496,7 +504,19 @@ function formatTimeAgo(iso) {
 
 function toolLabel(event) {
   if (event.tool === 'check_diff' && Number(event.meta?.conflicts || 0) > 0) return 'CONFLICT';
-  return String(event.tool || 'event').replace(/_/g, ' ').toUpperCase();
+  const labels = {
+    ai_embedding: 'AI EMBED',
+    ai_curation: 'AI CURATE',
+    ai_improvement_start: 'AI PASS',
+    ai_improvement_done: 'AI DONE',
+    ai_improvement_error: 'AI ERROR',
+    ai_working: 'AI WORKING',
+    ai_link: 'AI LINK',
+    ai_sharpen: 'AI SHARPEN',
+    ai_merge: 'AI MERGE',
+    ai_stale: 'AI ARCHIVE',
+  };
+  return labels[event.tool] || String(event.tool || 'event').replace(/_/g, ' ').toUpperCase();
 }
 
 function toolBadgeClass(event) {
@@ -645,7 +665,14 @@ function setTvMode(enabled) {
   document.body.classList.toggle('tv-mode', state.tvMode);
   $('tvHud').hidden = !state.tvMode;
   if (state.graphView) {
+    state.graphView.setTvDisplayMode(state.tvMode);
     state.graphView.setAutoFollow(state.tvMode && state.liveAutoFollow);
+    if (state.tvMode) {
+      state.graphView.setLayout('constellation');
+      $('layoutConstellationBtn')?.classList.add('active');
+      $('layoutOrbitBtn')?.classList.remove('active');
+      if ($('tvLayoutBtn')) $('tvLayoutBtn').textContent = 'Layout: Constellation';
+    }
     requestAnimationFrame(() => {
       state.graphView.resize();
       setTimeout(() => state.graphView.fitToScreen(), 90);
@@ -985,6 +1012,174 @@ async function loadMemories() {
 $('memSearch').addEventListener('input', loadMemories);
 $('memKindFilter').addEventListener('change', loadMemories);
 $('newMemBtn').addEventListener('click', () => openMemoryModal());
+$('aiSuggestionsBtn').addEventListener('click', () => openAiSuggestionsModal());
+
+const AI_SUGGESTION_LABELS = {
+  sharpen: 'Sharpen',
+  merge: 'Merge duplicate',
+  stale: 'Possibly stale',
+  link: 'Link related',
+};
+
+function openAiSuggestionsModal() {
+  const slug = state.activeWorkspace?.slug;
+  if (!slug) return;
+  const base = `/api/v1/workspaces/${encodeURIComponent(slug)}/curation`;
+
+  openModal(
+    'Local AI improvements',
+    `<div class="stack">
+       <div id="aiStatus" class="muted sm">Loading configuration…</div>
+       <div class="row gap-sm">
+         <button id="runAiBtn" class="btn primary sm">Run improvement pass</button>
+         <span class="muted xs">Ollama first, Lemonade as backup. Only high-confidence changes apply on their own, and every one can be undone.</span>
+       </div>
+       <h4 class="sm">To review</h4>
+       <div id="aiSuggestions" class="stack sm"></div>
+       <h4 class="sm">Applied by the local AI</h4>
+       <div id="aiAutoApplied" class="stack sm"></div>
+     </div>`,
+    (root) => {
+      const statusEl = root.querySelector('#aiStatus');
+      const listEl = root.querySelector('#aiSuggestions');
+      const autoEl = root.querySelector('#aiAutoApplied');
+      const runBtn = root.querySelector('#runAiBtn');
+
+      async function render() {
+        const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
+          api(`${base}/suggestions`),
+          api(`${base}/suggestions?status=auto_applied&limit=30`),
+          api(`${base}/status`),
+        ]);
+        renderAutoApplied(autoApplied);
+        const worker = status.worker || {};
+        const lastPass = worker.lastRunAt
+          ? ` · last pass ${new Date(worker.lastRunAt).toLocaleString()}`
+          : '';
+        const failures = worker.consecutiveFailures
+          ? ` · retrying (${worker.consecutiveFailures} failed)`
+          : '';
+        statusEl.textContent =
+          `Embeddings: ${status.embeddings.enabled ? status.embeddings.model : 'off'} · ` +
+          `Curation: ${status.curation.enabled ? `every ${Math.round(status.curation.intervalMs / 60000)} min` : 'off'} · ` +
+          `Chat: ${status.chat.primary.model} → ${status.chat.fallback.model}` +
+          lastPass + failures;
+
+        if (!suggestions.length) {
+          listEl.innerHTML = '<div class="card muted">No pending suggestions. Run a pass to let the local model review your learnings.</div>';
+          return;
+        }
+        listEl.innerHTML = suggestions
+          .map((s) => {
+            const detail =
+              s.kind === 'sharpen'
+                ? `<p class="sm"><b>Proposed title:</b> ${esc(s.title)}</p><div class="mem-body sm">${esc(s.body)}</div>`
+                : s.kind === 'merge'
+                  ? `<p class="sm">Merge into: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
+                  : s.kind === 'link'
+                    ? `<p class="sm">Link to: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
+                    : '';
+            return `<article class="card">
+              <div class="row between">
+                <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
+                <span class="muted xs">${esc(s.created_at)}</span>
+              </div>
+              <h4>${esc(s.learning_title || s.learning_id)}</h4>
+              ${detail}
+              <p class="muted sm">${esc(s.rationale)}</p>
+              <div class="row gap-xs">
+                <button class="btn primary xs" data-apply="${esc(s.id)}">Apply</button>
+                <button class="btn ghost xs" data-dismiss="${esc(s.id)}">Dismiss</button>
+              </div>
+            </article>`;
+          })
+          .join('');
+
+        listEl.querySelectorAll('[data-apply]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.apply)}/apply`, { method: 'POST' });
+            toast('Suggestion applied');
+            await render();
+            await loadMemories();
+          });
+        });
+        listEl.querySelectorAll('[data-dismiss]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.dismiss)}/dismiss`, { method: 'POST' });
+            toast('Suggestion dismissed');
+            await render();
+          });
+        });
+      }
+
+      function renderAutoApplied(rows) {
+        if (!rows.length) {
+          autoEl.innerHTML = '<div class="card muted">Nothing applied automatically yet.</div>';
+          return;
+        }
+        autoEl.innerHTML = rows
+          .map((s) => {
+            const target =
+              s.kind === 'link' || s.kind === 'merge'
+                ? ` → ${esc(s.duplicate_title || s.duplicate_of || '')}`
+                : '';
+            const confidence = Number.isFinite(Number(s.confidence)) && s.confidence !== null
+              ? ` · ${Math.round(Number(s.confidence) * 100)}%`
+              : '';
+            return `<article class="card">
+              <div class="row between">
+                <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
+                <span class="muted xs">${esc(new Date(s.updated_at).toLocaleString())}${confidence}</span>
+              </div>
+              <h4>${esc(s.learning_title || s.learning_id)}${target}</h4>
+              <p class="muted sm">${esc(s.rationale)}</p>
+              <div class="row gap-xs">
+                <button class="btn ghost xs" data-revert="${esc(s.id)}">Undo</button>
+              </div>
+            </article>`;
+          })
+          .join('');
+        autoEl.querySelectorAll('[data-revert]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+              await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.revert)}/revert`, { method: 'POST' });
+              toast('Change undone. The local AI will not repeat it for a while.');
+              await render();
+              await loadMemories();
+            } catch (err) {
+              toast(err.message || 'Could not undo');
+              btn.disabled = false;
+            }
+          });
+        });
+      }
+
+      runBtn.addEventListener('click', async () => {
+        runBtn.disabled = true;
+        runBtn.textContent = 'Running…';
+        try {
+          const result = await api(`${base}/run`, { method: 'POST' });
+          toast(
+            `Indexed ${result.embeddings?.indexed || 0} · linked ${result.semantic?.links || 0} · ` +
+              `auto-applied ${result.curation?.autoApplied?.length || 0} · ${result.curation?.suggested || 0} to review`,
+          );
+          await render();
+          await loadMemories();
+        } catch (err) {
+          toast(err.message || 'Improvement pass failed');
+        } finally {
+          runBtn.disabled = false;
+          runBtn.textContent = 'Run improvement pass';
+        }
+      });
+
+      render().catch((err) => {
+        statusEl.textContent = err.message || 'Could not load AI settings';
+      });
+    },
+  );
+}
 
 function openMemoryModal(existing = null) {
   const wsSlug = existing?.workspaceSlug || state.activeWorkspace?.slug;

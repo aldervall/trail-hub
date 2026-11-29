@@ -69,7 +69,7 @@
         <span id="tvStats" class="tv-stats">0 nodes</span>
         <span id="tvClock" class="tv-clock">--:--</span>
         <button id="tvAutoFollowBtn" class="tv-btn active" type="button">Auto-Follow: ON</button>
-        <button id="tvLayoutBtn" class="tv-btn" type="button">Orbit</button>
+        <button id="tvLayoutBtn" class="tv-btn" type="button">Layout: Constellation</button>
         <button id="tvFitBtn" class="tv-btn" type="button">Fit</button>
         <button id="tvPulseBtn" class="tv-btn" type="button" title="Trigger a lightweight test pulse">Test Pulse</button>
       </div>
@@ -83,16 +83,29 @@
         </div>
       </div>
 
-      <aside class="tv-feed-panel">
-        <div class="tv-feed-header">
-          <span>LIVE MEMORY TRAIL</span>
-          <span id="tvEventCounter" class="tv-feed-count">0 events</span>
-        </div>
-        <div id="tvFeedList" class="tv-feed-list"></div>
-      </aside>
+      <div class="tv-hud-right">
+        <aside id="tvAiPanel" class="tv-ai-panel idle" hidden aria-live="polite">
+          <div class="tv-ai-head">
+            <span class="tv-ai-title"><span class="tv-ai-orb" aria-hidden="true"></span>LOCAL AI</span>
+            <span id="tvAiState" class="tv-ai-state">IDLE</span>
+          </div>
+          <div id="tvAiModels" class="tv-ai-models"></div>
+          <div id="tvAiNow" class="tv-ai-now"></div>
+          <div id="tvAiCounters" class="tv-ai-counters"></div>
+          <div id="tvAiRecent" class="tv-ai-recent"></div>
+        </aside>
+
+        <aside class="tv-feed-panel">
+          <div class="tv-feed-header">
+            <span>LIVE MEMORY TRAIL</span>
+            <span id="tvEventCounter" class="tv-feed-count">0 events</span>
+          </div>
+          <div id="tvFeedList" class="tv-feed-list"></div>
+        </aside>
+      </div>
     </section>
   </div>
 
-  <script type="module" src="/js/tv.js"></script>
+  <script type="module" src="/js/tv.js?v=20261129i"></script>
 </body>
 </html>
