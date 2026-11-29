@@ -8,7 +8,7 @@ const state = {
   graphView: null,
   liveSource: null,
   events: [],
-  autoFollow: false,
+  autoFollow: true,
   pairTimer: null,
   pairCode: '',
   pairSecret: '',
@@ -357,7 +357,11 @@ async function startLiveMap() {
       },
     });
     state.graphView.setTvDisplayMode(true);
-    state.graphView.setAutoFollow(state.autoFollow);
+    state.graphView.setLayout('constellation');
+    state.graphView.setAutoFollow(true);
+    $('tvAutoFollowBtn').classList.add('active');
+    $('tvAutoFollowBtn').textContent = 'Auto-Follow: ON';
+    $('tvLayoutBtn').textContent = 'Orbit';
   }
 
   await loadGraph();
