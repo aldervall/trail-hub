@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129o';
+import { MemoryGraphView } from './graph.js?v=20261129p';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -319,7 +319,7 @@ function renderLog() {
     .join('');
 }
 
-/** The log is a quiet column along the right edge when the project grid is shown. */
+/** With the project grid, the log text flows freely over the projects along the right edge. */
 function placeLog() {
   const el = $('tvLog');
   const slot = state.graphView?.getLogSlotRect?.();

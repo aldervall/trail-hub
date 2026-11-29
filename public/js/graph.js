@@ -206,7 +206,7 @@ export class MemoryGraphView {
     return this.tvDisplay && this.layout === 'constellation' && this.clusters.size > 1;
   }
 
-  /** Width of the activity-log column along the right edge (0 on narrow screens). */
+  /** Width of the free-floating activity-log text along the right edge (0 on narrow screens). */
   get logColumnWidth() {
     if (!this.cellMode || this.width < 900) return 0;
     return Math.round(Math.max(340, Math.min(460, this.width * 0.22)));
@@ -216,7 +216,7 @@ export class MemoryGraphView {
     const list = [...this.clusters.values()];
     const n = list.length;
     if (!n) return;
-    const W = this.width - this.logColumnWidth;
+    const W = this.width; // the log floats over the grid; it reserves no space
     const H = Math.max(200, this.height - TV_TOP);
     const now = Date.now();
     const order = [...list].sort(
@@ -258,7 +258,7 @@ export class MemoryGraphView {
     this.cellSlots = [];
     for (const cl of list) {
       const g = cells.get(cl.id) || { c: 0, r: 0, cs: 1, rs: 1 };
-      const x = -this.width / 2 + g.c * cw; // grid starts at the left edge; the log column is on the right
+      const x = -W / 2 + g.c * cw;
       const y = -H / 2 + g.r * ch;
       const w = cw * g.cs;
       const h = ch * g.rs;
@@ -326,18 +326,16 @@ export class MemoryGraphView {
     if (!cl?.cell) return false;
     const { x, y, w, h } = cl.cell;
     const H = this.height - TV_TOP;
-    const col = this.logColumnWidth;
-    const zoom = Math.max(0.6, Math.min(2.2, Math.min((this.width - col) / (w * 1.3), H / (h * 1.3))));
+    const zoom = Math.max(0.6, Math.min(2.2, Math.min(this.width / (w * 1.3), H / (h * 1.3))));
     const cx = x + w / 2;
     const cy = y + h / 2;
     this.focusedWs = wsId;
-    // Center the cell in the area left of the log column.
-    this.targetCamera = { x: -col / 2 - cx * zoom, y: TV_TOP / 2 - cy * zoom, zoom };
+    this.targetCamera = { x: -cx * zoom, y: TV_TOP / 2 - cy * zoom, zoom };
     this.markDirty();
     return true;
   }
 
-  /** Screen rect of the activity-log column along the right edge. */
+  /** Screen rect along the right edge where the log text floats over the projects. */
   getLogSlotRect() {
     const col = this.logColumnWidth;
     if (!col) return null;
@@ -1642,15 +1640,6 @@ export class MemoryGraphView {
     const timeSec = performance.now() / 1000;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // Keep the activity-log column clean: nothing is drawn under it, even when zoomed in.
-    const logCol = this.logColumnWidth;
-    if (logCol) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, this.width - logCol, this.height);
-      ctx.clip();
-    }
-
     this.drawBackdrop(ctx);
 
     const activeId = this.hoveredId || this.selectedId;
@@ -1691,7 +1680,6 @@ export class MemoryGraphView {
 
     // Draw crisp screen-space pill labels on top
     this.drawLabels(ctx, activeId, neighborSet);
-    if (logCol) ctx.restore();
   }
 
   needsTvFrame(nowMs) {

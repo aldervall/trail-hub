@@ -371,14 +371,16 @@ a:focus-visible {
   padding: 0;
 }
 
-/* Column mode: full height along the right edge, newest entries at the bottom. */
+/* Column mode: text floats over the projects along the right edge, no pane or divider. */
 .tv-log.column {
   top: 72px;
   bottom: 18px;
   right: 0;
   padding: 10px 26px 0 22px;
-  border-left: 1px solid rgba(148, 179, 214, 0.06);
   justify-content: flex-start;
+  text-shadow:
+    0 0 3px rgba(2, 5, 11, 0.95),
+    0 1px 10px rgba(2, 5, 11, 0.9);
 }
 
 .tv-log.column .tv-log-status {
