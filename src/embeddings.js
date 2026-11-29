@@ -182,3 +182,71 @@ export async function rankLearningsSemantic(
     return lexical.slice(0, limit);
   }
 }
+
+const normTitle = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/**
+ * Is this proposed memory already (nearly) known? Compares against the team's
+ * active and held memories by embedding similarity, with an exact-title check
+ * as the fallback when the embedder is off. Returns { learning, score } or null.
+ */
+export async function findNearDuplicate(
+  db,
+  config,
+  workspaceId,
+  candidate,
+  { threshold = Number(config?.ai?.curation?.dedupThreshold ?? 0.9), fetchImpl = fetch } = {},
+) {
+  const pool = db
+    .prepare(
+      `SELECT id, title FROM learnings
+        WHERE workspace_id = ? AND status IN ('active','held') AND scope != 'personal'
+        ORDER BY updated_at DESC LIMIT 300`,
+    )
+    .all(workspaceId);
+  if (!pool.length) return null;
+  const sameTitle = pool.find((l) => normTitle(l.title) === normTitle(candidate.title));
+  if (sameTitle) return { learning: sameTitle, score: 1 };
+
+  const cfg = embedConfig(config);
+  if (!cfg.enabled) return null;
+  try {
+    const [vector] = await embedTexts([learningText(candidate)], { config, fetchImpl });
+    if (!vector) return null;
+    const placeholders = pool.map(() => '?').join(',');
+    const stored = new Map(
+      db
+        .prepare(`SELECT learning_id, vector_json FROM learning_embeddings WHERE workspace_id = ? AND model = ? AND learning_id IN (${placeholders})`)
+        .all(workspaceId, cfg.model, ...pool.map((l) => l.id))
+        .map((r) => [r.learning_id, JSON.parse(r.vector_json)]),
+    );
+    // Held proposals are not indexed yet: embed a few on the fly.
+    const missing = pool.filter((l) => !stored.has(l.id)).slice(0, 30);
+    if (missing.length) {
+      const rows = db
+        .prepare(`SELECT * FROM learnings WHERE id IN (${missing.map(() => '?').join(',')})`)
+        .all(...missing.map((l) => l.id))
+        .map((r) => ({ ...r, files: safeArray(r.files_json), tags: safeArray(r.tags_json) }));
+      const vectors = await embedTexts(rows.map(learningText), { config, fetchImpl });
+      rows.forEach((r, i) => vectors[i] && stored.set(r.id, vectors[i]));
+    }
+    let best = null;
+    for (const l of pool) {
+      const v = stored.get(l.id);
+      const score = v ? cosine(vector, v) : 0;
+      if (!best || score > best.score) best = { learning: l, score };
+    }
+    return best && best.score >= threshold ? best : null;
+  } catch {
+    return null; // never block a proposal because the embedder hiccuped
+  }
+}
+
+function safeArray(text) {
+  try {
+    const v = JSON.parse(text || '[]');
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}

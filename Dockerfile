@@ -12,6 +12,17 @@ RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
 ENV DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
+# Semgrep: deterministic static analysis run before the local AI reviews a PR.
+# Pinned; installed in its own venv. Disable with SEMGREP_ENABLED=0.
+ARG SEMGREP_VERSION=1.187.0
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+  && python3 -m venv /opt/semgrep \
+  && /opt/semgrep/bin/pip install --no-cache-dir semgrep==${SEMGREP_VERSION} \
+  && ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep \
+  && rm -rf /var/lib/apt/lists/* \
+  && semgrep --version
+
 # Create non-root runtime user and data mount point
 RUN mkdir -p /data/uploads && chown -R node:node /app /data
 

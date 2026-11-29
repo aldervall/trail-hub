@@ -614,7 +614,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     last: null,
     current: null,
     lastProvider: null,
-    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, toolCalls: 0 },
+    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, toolCalls: 0, deduped: 0 },
     recent: [],
   };
 
@@ -623,7 +623,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   function bump(field, n) {
     if (stats.today.date !== today()) {
-      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, toolCalls: 0 };
+      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, toolCalls: 0, deduped: 0 };
     }
     stats.today[field] += n || 0;
   }

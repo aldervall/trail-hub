@@ -9,7 +9,9 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { checkDiffAgainstMemories } from './memory-guard.js';
+import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
+import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
 
 const SEVERITIES = ['low', 'medium', 'high'];
@@ -20,6 +22,7 @@ const DEFAULT_MAX_PRS_PER_PASS = 3;
 const DEFAULT_MAX_FIXES_PER_PASS = 3;
 const DEFAULT_MAX_AUTO_ISSUES_PER_PR = 2;
 const MAX_PATCH_FILES = 2;
+const LEARN_DIFF_BUDGET = 5000;
 const FIX_FILE_BUDGET = 7000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60 * 60_000;
 const ISSUE_LABEL = 'trail-local-ai';
@@ -118,6 +121,23 @@ function cleanFinding(raw, allowedPaths) {
   return { path, line, severity, title, body, confidence };
 }
 
+/** Budgeted unified diff of a PR's files plus, per file, the lines a comment can attach to. */
+function buildDiff(files, total = DIFF_BUDGET) {
+  const patches = new Map();
+  let budget = total;
+  const parts = [];
+  for (const f of files) {
+    if (!f.patch || SKIP_RE.test(f.filename)) continue;
+    const room = Math.min(budget, 3000);
+    if (room < 300) break;
+    const patch = f.patch.length > room ? `${f.patch.slice(0, room)}\n…(truncated)` : f.patch;
+    patches.set(f.filename, commentableLines(f.patch));
+    parts.push(`diff --git a/${f.filename} b/${f.filename}\n--- a/${f.filename}\n+++ b/${f.filename}\n${patch}`);
+    budget -= patch.length;
+  }
+  return { diff: parts.join('\n'), patches };
+}
+
 const clipText = (text, n) => {
   const s = String(text ?? '');
   return s.length > n ? `${s.slice(0, n)} …(truncated)` : s;
@@ -160,8 +180,31 @@ function replacementDiff(path, before, after) {
   ].join('\n');
 }
 
-export function createGitHubReviewer(db, config, { client, mcpPool = null, fetchImpl = fetch, publish = () => {}, count = () => {} } = {}) {
+export function createGitHubReviewer(
+  db,
+  config,
+  { client, mcpPool = null, fetchImpl = fetch, publish = () => {}, count = () => {}, semgrep = createSemgrep(config) } = {},
+) {
   const gh = config.github || {};
+
+  /** Semgrep findings on the lines this PR added, as prompt text ('' if none/unavailable). */
+  async function staticFindings(repoRow, files, patches, headSha) {
+    const candidates = files
+      .filter((f) => f.status !== 'removed' && patches.has(f.filename) && CODE_RE.test(f.filename))
+      .slice(0, config.semgrep?.maxFiles || 12);
+    const loaded = (
+      await Promise.all(
+        candidates.map(async (f) => {
+          const file = await client.getFile(repoRow.installation_id, repoRow.full_name, f.filename, headSha).catch(() => null);
+          return file?.text && file.text.length <= MAX_FILE_BYTES ? { path: f.filename, text: file.text } : null;
+        }),
+      )
+    ).filter(Boolean);
+    if (!loaded.length) return '';
+    const { findings } = await semgrep.scan(loaded);
+    const mine = findings.filter((f) => patches.get(f.path)?.has(f.line)).slice(0, 8);
+    return mine.map((f) => `- ${f.path}:${f.line} [${f.severity}] ${f.rule}: ${f.message}`).join('\n');
+  }
   const queue = new Map(); // `${workspaceId}|${repo}|${number}` -> { workspaceId, repo, number }
 
   const reposFor = (workspaceId) =>
@@ -236,24 +279,15 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
     if (db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(summaryHash)) return { skipped: true };
 
     const files = (await client.getPullFiles(repoRow.installation_id, repo, number)) || [];
-    const patches = new Map();
-    let budget = DIFF_BUDGET;
-    const diffParts = [];
-    for (const f of files) {
-      if (!f.patch || SKIP_RE.test(f.filename)) continue;
-      const room = Math.min(budget, 3000);
-      if (room < 300) break;
-      const patch = f.patch.length > room ? `${f.patch.slice(0, room)}\n…(truncated)` : f.patch;
-      patches.set(f.filename, commentableLines(f.patch));
-      diffParts.push(`diff --git a/${f.filename} b/${f.filename}\n--- a/${f.filename}\n+++ b/${f.filename}\n${patch}`);
-      budget -= patch.length;
-    }
-    if (!diffParts.length) return { skipped: true };
-    const diff = diffParts.join('\n');
+    const { diff, patches } = buildDiff(files);
+    if (!diff) return { skipped: true };
 
     // Deterministic first: does the change contradict the team's own rules?
     const learnings = listLearnings(db, ws.id, { status: 'active', excludePersonal: true });
     const guard = checkDiffAgainstMemories({ diff, files: [...patches.keys()], learnings, repo: repoShortName(repo) });
+
+    // Deterministic static analysis: the model verifies these instead of hunting.
+    const staticHits = await staticFindings(repoRow, files, patches, headSha).catch(() => '');
 
     const { output, toolCalls, provider } = await runToolAgent({
       db,
@@ -265,6 +299,7 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
       onToolCall: onTool(ws, repo),
       system: [
         `You review pull requests for the "${ws.name}" project in ${repo}.`,
+        staticHits ? 'Semgrep static analysis already flagged lines in this diff: confirm each real one as a finding (keep its path and line) and drop false positives.' : '',
         'Find real bugs, security problems and clear violations of the team memories. Ignore style nits.',
         'Use line numbers from the new (+) side of the diff. Report at most 6 findings; it is fine to report none.',
         'Give an honest confidence between 0 and 1.',
@@ -273,6 +308,7 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
         `PR #${number}: ${pr.title}`,
         pr.body ? `Description: ${String(pr.body).slice(0, 1200)}` : '',
         guard.conflicts.length ? `Team rules this change may break:\n${guard.conflicts.map((c) => `- ${c.title}: ${c.excerpt}`).join('\n')}` : '',
+        staticHits ? `Semgrep findings on lines added by this PR:\n${staticHits}` : '',
         `Diff:\n${diff}`,
       ]
         .filter(Boolean)
@@ -687,6 +723,28 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
       if (!pr || pr.state === 'open') continue;
       markFinding(row.id, 'learned', row.github_url);
       if (!pr.merged) continue;
+
+      // What actually changed, what static analysis and the review found, and
+      // what the team already remembers: the model judges instead of guessing.
+      const files = (await client.getPullFiles(repoRow.installation_id, repoRow.full_name, number).catch(() => null)) || [];
+      const { diff, patches } = buildDiff(files, LEARN_DIFF_BUDGET);
+      const headSha = pr.head?.sha || '';
+      const staticHits = diff ? await staticFindings(repoRow, files, patches, headSha).catch(() => '') : '';
+      const reviewed = db
+        .prepare("SELECT title, severity FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'pr_review' AND ref LIKE ? LIMIT 6")
+        .all(ws.id, repoRow.full_name, `pr#${number}@%`)
+        .map((r) => `- [${r.severity}] ${r.title}`)
+        .join('\n');
+      const known = (
+        await rankLearningsSemantic(
+          listLearnings(db, ws.id, { status: 'active', excludePersonal: true }),
+          `${pr.title}\n${String(pr.body || '').slice(0, 400)}`,
+          { db, config, workspaceId: ws.id, repo: repoShortName(repoRow.full_name), files: [...patches.keys()], limit: 4, fetchImpl },
+        ).catch(() => [])
+      )
+        .map((m) => `- ${m.title}: ${clipText(m.body, 160)}`)
+        .join('\n');
+
       const { output } = await runToolAgent({
         db,
         config,
@@ -695,25 +753,37 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
         schema: LEARNING_SCHEMA,
         tools: [],
         maxSteps: 1,
-        system: 'You turn a merged pull request into one durable team memory, or none.',
+        system:
+          'You turn a merged pull request into one durable team memory, or none. Never repeat something the team already remembers.',
         prompt: [
           `Merged PR ${repoRow.full_name}#${number}: ${pr.title}`,
           pr.body ? String(pr.body).slice(0, 1500) : '',
           `Review summary: ${row.body}`,
-          'If it establishes a convention, gotcha or fix worth remembering, return {"learning":{"title","body","confidence"}}; otherwise {"learning":null}.',
-        ].join('\n\n'),
+          reviewed ? `Issues the review raised on this PR:\n${reviewed}` : '',
+          staticHits ? `Semgrep findings on added lines:\n${staticHits}` : '',
+          known ? `Memories the team already has (do not duplicate):\n${known}` : '',
+          diff ? `Diff:\n${diff}` : '',
+          'If it establishes a convention, gotcha or fix worth remembering that is NOT already covered above, return {"learning":{"title","body","confidence"}}; otherwise {"learning":null}.',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
       });
       const l = output?.learning;
       if (!l?.title || !l?.body || !(Number(l.confidence) >= 0.8)) continue;
+      const proposal = {
+        title: String(l.title).slice(0, 200),
+        body: `${String(l.body).slice(0, 2000)}\n\nSource: ${pr.html_url}`,
+        repo: repoShortName(repoRow.full_name),
+        files: [...patches.keys()].slice(0, 5),
+        tags: ['from-pr'],
+      };
+      const dupe = await findNearDuplicate(db, config, ws.id, proposal, { fetchImpl });
+      if (dupe) {
+        count('deduped', 1);
+        continue;
+      }
       try {
-        createLearning(db, ws.id, { id: null, display_name: 'Local AI' }, {
-          title: String(l.title).slice(0, 200),
-          body: `${String(l.body).slice(0, 2000)}\n\nSource: ${pr.html_url}`,
-          repo: repoShortName(repoRow.full_name),
-          source: 'local-ai',
-          status: 'held',
-          tags: ['from-pr'],
-        });
+        createLearning(db, ws.id, { id: null, display_name: 'Local AI' }, { ...proposal, source: 'local-ai', status: 'held' });
         learned += 1;
         publish(ws, 'ai_curation', `Proposed a memory from merged ${repoRow.full_name}#${number}`, {
           nodeIds: memNodes(ws, repoRow.full_name),
