@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129i';
+import { MemoryGraphView } from './graph.js?v=20261129j';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -40,7 +40,6 @@ function toolLabel(ev) {
   const labels = {
     ai_embedding: 'AI EMBED',
     ai_curation: 'AI CURATE',
-    ai_improvement_start: 'AI PASS',
     ai_improvement_done: 'AI DONE',
     ai_improvement_error: 'AI ERROR',
     ai_working: 'AI WORKING',

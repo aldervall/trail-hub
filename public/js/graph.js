@@ -54,7 +54,6 @@ const TOOL_COLORS = {
   live_activity: '#38bdf8',
   ai_embedding: '#22c55e',
   ai_curation: '#a78bfa',
-  ai_improvement_start: '#60a5fa',
   ai_improvement_done: '#22c55e',
   ai_improvement_error: '#ef4444',
   ai_working: '#8b5cf6',

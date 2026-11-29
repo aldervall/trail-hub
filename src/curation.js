@@ -574,22 +574,6 @@ export function revertLearningSuggestion(db, workspaceId, suggestionId, user) {
   return { ...row, status: 'reverted' };
 }
 
-/** On-demand pass for a single workspace (used without a worker, e.g. in scripts). */
-export async function runWorkspaceImprovements(db, config, workspace, { fetchImpl = fetch } = {}) {
-  const embeddings = config?.ai?.embeddings?.enabled
-    ? await indexLearnings(db, config, { workspaceId: workspace.id, fetchImpl })
-    : { enabled: false, indexed: 0 };
-  const semantic = config?.ai?.curation?.enabled ? runSemanticPass(db, config, workspace) : { links: [], mergeHints: [] };
-  const curation = config?.ai?.curation?.enabled
-    ? await runCurationForWorkspace(db, config, workspace, {
-        fetchImpl,
-        mergeHints: semantic.mergeHints,
-        vectors: semantic.vectors,
-      })
-    : { enabled: false, suggested: 0 };
-  return { embeddings, semantic: publicSemantic(semantic), curation };
-}
-
 function publicSemantic(semantic) {
   return {
     links: semantic.links?.length || 0,

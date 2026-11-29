@@ -35,7 +35,6 @@ import {
   dismissLearningSuggestion,
   listSuggestions,
   revertLearningSuggestion,
-  runWorkspaceImprovements,
 } from './curation.js';
 import {
   createDeck,
@@ -947,9 +946,8 @@ export async function handleApiRequest(
       }
 
       if (sub === '/curation/run' && method === 'POST') {
-        const result = improvements?.runWorkspace
-          ? await improvements.runWorkspace(ws)
-          : await runWorkspaceImprovements(db, config, ws, { fetchImpl });
+        if (!improvements?.runWorkspace) return sendJson(res, 503, { error: 'Local AI worker is not running' });
+        const result = await improvements.runWorkspace(ws);
         if (liveHub) {
           liveHub.recordEvent({
             workspaceId: ws.id,

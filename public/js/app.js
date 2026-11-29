@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129i';
+import { MemoryGraphView } from './graph.js?v=20261129j';
 import { renderSlideCanvas } from './slides-ui.js';
 
 const state = {
@@ -507,7 +507,6 @@ function toolLabel(event) {
   const labels = {
     ai_embedding: 'AI EMBED',
     ai_curation: 'AI CURATE',
-    ai_improvement_start: 'AI PASS',
     ai_improvement_done: 'AI DONE',
     ai_improvement_error: 'AI ERROR',
     ai_working: 'AI WORKING',
