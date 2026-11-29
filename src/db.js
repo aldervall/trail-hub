@@ -82,6 +82,7 @@ export function openDatabase(dbPath) {
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       repos_json TEXT NOT NULL DEFAULT '[]',
+      ignored_repos_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -325,6 +326,15 @@ export function openDatabase(dbPath) {
       .all()
       .map((c) => c.name),
   );
+  const workspaceCols = new Set(
+    db
+      .prepare('PRAGMA table_info(workspaces)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!workspaceCols.has('ignored_repos_json')) {
+    db.exec("ALTER TABLE workspaces ADD COLUMN ignored_repos_json TEXT NOT NULL DEFAULT '[]';");
+  }
   if (!learningCols.has('scope')) {
     db.exec("ALTER TABLE learnings ADD COLUMN scope TEXT NOT NULL DEFAULT 'team';");
   }

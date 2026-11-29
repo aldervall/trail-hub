@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { nowIso, serializeBrand, serializeDeck, serializeLearning, serializeWorkspace } from './db.js';
+import { nowIso, parseJson, serializeBrand, serializeDeck, serializeLearning, serializeWorkspace } from './db.js';
 import { logActivity } from './auth.js';
 import { gateLearning, secretReason, trailTerms } from './memory-guard.js';
 
@@ -466,12 +466,33 @@ export function deleteLearningLink(db, workspaceId, linkId) {
   return info.changes > 0;
 }
 
+/** Compare short names, full GitHub names and github.com/owner/name keys. */
+export function repoIdentity(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^github\.com\//, '')
+    .split('/')
+    .pop();
+}
+
+function ignoredRepos(db, workspaceId) {
+  const row = db.prepare('SELECT ignored_repos_json FROM workspaces WHERE id = ?').get(workspaceId);
+  return parseJson(row?.ignored_repos_json, []).map(repoIdentity).filter(Boolean);
+}
+
+/** A repo removed from memories stays removed even if GitHub syncs it again. */
+export function isRepoIgnored(db, workspaceId, repoName) {
+  const target = repoIdentity(repoName);
+  return Boolean(target) && ignoredRepos(db, workspaceId).includes(target);
+}
+
 export function ensureRepoOnWorkspace(db, workspaceId, repoName) {
   const clean = String(repoName || '').trim();
-  if (!clean) return;
+  if (!clean || isRepoIgnored(db, workspaceId, clean)) return;
   const row = db.prepare('SELECT repos_json FROM workspaces WHERE id = ?').get(workspaceId);
   if (!row) return;
-  const repos = JSON.parse(row.repos_json || '[]');
+  const repos = parseJson(row.repos_json, []);
   if (!repos.includes(clean)) {
     repos.push(clean);
     db.prepare('UPDATE workspaces SET repos_json = ?, updated_at = ? WHERE id = ?').run(
@@ -480,6 +501,66 @@ export function ensureRepoOnWorkspace(db, workspaceId, repoName) {
       workspaceId,
     );
   }
+}
+
+/**
+ * Remove a repo from a project's memory module without deleting the memories.
+ * Cleans the graph label, the CLI repo list and the GitHub connection, and
+ * either moves the affected memories to another repo or clears their tag.
+ */
+export function removeRepoFromWorkspace(db, workspaceId, repoName, { reassignTo = '' } = {}) {
+  const target = repoIdentity(repoName);
+  if (!target) return { removed: false };
+  const nextRepo = String(reassignTo || '').trim();
+  if (repoIdentity(nextRepo) === target) return { removed: false, reason: 'same_repo' };
+
+  const wsRow = db.prepare('SELECT repos_json, ignored_repos_json FROM workspaces WHERE id = ?').get(workspaceId);
+  if (!wsRow) return { removed: false };
+  const repos = parseJson(wsRow.repos_json, []);
+  const ignored = parseJson(wsRow.ignored_repos_json, []).map(repoIdentity).filter(Boolean);
+  const remaining = repos.filter((r) => repoIdentity(r) !== target);
+  const counts = { workspace: repos.length - remaining.length, cliRepos: 0, githubRepos: 0, learnings: 0 };
+  if (counts.workspace) {
+    db.prepare('UPDATE workspaces SET repos_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(remaining),
+      nowIso(),
+      workspaceId,
+    );
+  }
+
+  for (const row of db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ?').all(workspaceId)) {
+    if (repoIdentity(row.key) !== target) continue;
+    db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ? AND key = ?').run(workspaceId, row.key);
+    counts.cliRepos += 1;
+  }
+  for (const row of db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ?').all(workspaceId)) {
+    if (repoIdentity(row.full_name) !== target) continue;
+    db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, row.full_name);
+    counts.githubRepos += 1;
+  }
+  for (const row of db.prepare('SELECT id, repo FROM learnings WHERE workspace_id = ?').all(workspaceId)) {
+    if (repoIdentity(row.repo) !== target) continue;
+    db.prepare('UPDATE learnings SET repo = ?, updated_at = ? WHERE id = ?').run(nextRepo, nowIso(), row.id);
+    counts.learnings += 1;
+  }
+
+  const removed = Object.values(counts).some(Boolean);
+  if (removed && !ignored.includes(target)) {
+    ignored.push(target);
+    db.prepare('UPDATE workspaces SET ignored_repos_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(ignored),
+      nowIso(),
+      workspaceId,
+    );
+  }
+  return {
+    removed,
+    repo: repoName,
+    reassignTo: nextRepo,
+    counts,
+    repos: removed ? remaining : repos,
+    ignoredRepos: ignored,
+  };
 }
 
 /**

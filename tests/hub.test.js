@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
+import { ensureRepoOnWorkspace } from '../src/memory.js';
 
 describe('Trail Hub end-to-end', () => {
   let app;
@@ -158,6 +159,100 @@ describe('Trail Hub end-to-end', () => {
     assert.ok(graph.json.nodes.some((n) => n.type === 'tag' && n.label === '#engine'));
     assert.ok(graph.json.edges.some((e) => e.type === 'shared_file'));
     assert.ok(graph.json.edges.some((e) => e.type === 'depends_on' && e.explicit === true));
+  });
+
+  it('removes unwanted repos from memories while keeping the learnings', async () => {
+    const auth = { Cookie: adminCookie };
+    const patched = await reqJson(`/api/v1/workspaces/${workspaceSlug}`, {
+      method: 'PATCH',
+      headers: auth,
+      body: { repos: ['small-hours', 'demo-repository', 'small-hours-music'] },
+    });
+    assert.equal(patched.res.status, 200);
+
+    const teams = await reqJson('/api/v1/teams', { headers: auth });
+    const newMember = await reqJson('/api/v1/users', {
+      method: 'POST',
+      headers: auth,
+      body: {
+        username: 'repomember',
+        password: 'memberpassword123',
+        team_id: teams.json.teams[0].id,
+      },
+    });
+    assert.equal(newMember.res.status, 201);
+    const memberLogin = await reqJson('/api/v1/auth/login', {
+      method: 'POST',
+      body: { username: 'repomember', password: 'memberpassword123' },
+    });
+    const memberAuth = { Cookie: memberLogin.res.headers.get('set-cookie').split(';')[0] };
+
+    const forbidden = await reqJson(`/api/v1/workspaces/${workspaceSlug}/repos/demo-repository`, {
+      method: 'DELETE',
+      headers: memberAuth,
+      body: { reassignTo: 'small-hours' },
+    });
+    assert.equal(forbidden.res.status, 403);
+
+    const demo = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        title: 'Demo repo note',
+        body: 'This note came from a demo repository.',
+        kind: 'learning',
+        repo: 'demo-repository',
+      },
+    });
+    assert.equal(demo.res.status, 201);
+
+    const before = await reqJson(`/api/v1/graph?workspace=${workspaceSlug}`, { headers: auth });
+    assert.ok(before.json.nodes.some((n) => n.type === 'repo' && n.label === 'demo-repository'));
+
+    const removed = await reqJson(`/api/v1/workspaces/${workspaceSlug}/repos/${encodeURIComponent('demo-repository')}`, {
+      method: 'DELETE',
+      headers: auth,
+      body: { reassignTo: 'small-hours' },
+    });
+    assert.equal(removed.res.status, 200);
+    assert.equal(removed.json.removed, true);
+    assert.equal(removed.json.counts.learnings, 1);
+    assert.deepEqual(removed.json.repos, ['small-hours', 'small-hours-music']);
+
+    // GitHub/CLI sync must not silently add the removed repo back.
+    const afterRemoval = await reqJson(`/api/v1/workspaces/${workspaceSlug}`, { headers: auth });
+    ensureRepoOnWorkspace(app.db, afterRemoval.json.workspace.id, 'demo-repository');
+    const afterSync = await reqJson(`/api/v1/workspaces/${workspaceSlug}`, { headers: auth });
+    assert.deepEqual(afterSync.json.workspace.repos, ['small-hours', 'small-hours-music']);
+
+    const music = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        title: 'Music repo note',
+        body: 'This note came from the music demo.',
+        kind: 'learning',
+        repo: 'small-hours-music',
+      },
+    });
+    assert.equal(music.res.status, 201);
+    const cleared = await reqJson(`/api/v1/workspaces/${workspaceSlug}/repos/small-hours-music`, {
+      method: 'DELETE',
+      headers: auth,
+      body: {},
+    });
+    assert.equal(cleared.res.status, 200);
+    assert.equal(cleared.json.counts.learnings, 1);
+    assert.deepEqual(cleared.json.repos, ['small-hours']);
+
+    const learnings = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, { headers: auth });
+    assert.equal(learnings.json.learnings.find((l) => l.id === demo.json.learning.id).repo, 'small-hours');
+    assert.equal(learnings.json.learnings.find((l) => l.id === music.json.learning.id).repo, '');
+
+    const after = await reqJson(`/api/v1/graph?workspace=${workspaceSlug}`, { headers: auth });
+    assert.ok(!after.json.nodes.some((n) => n.type === 'repo' && n.label === 'demo-repository'));
+    assert.ok(!after.json.nodes.some((n) => n.type === 'repo' && n.label === 'small-hours-music'));
+    assert.ok(after.json.nodes.some((n) => n.type === 'repo' && n.label === 'small-hours'));
   });
 
   it('manages brand kit, uploads logo, creates slide deck, and exports standalone HTML', async () => {

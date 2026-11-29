@@ -328,6 +328,11 @@ function renderProjectContext({ flash = false } = {}) {
       <button id="pcSwitchBtn" class="btn ghost xs" type="button">Switch project</button>
       ${
         ws.can_delete
+          ? '<button id="pcReposBtn" class="btn ghost xs" type="button" title="Remove unwanted repos from this project memories">Manage repos</button>'
+          : ''
+      }
+      ${
+        ws.can_delete
           ? '<button id="pcDeleteBtn" class="btn ghost xs danger" type="button" title="Permanently delete this project and everything in it">Delete project</button>'
           : ''
       }
@@ -337,6 +342,7 @@ function renderProjectContext({ flash = false } = {}) {
     sel.focus();
     sel.showPicker?.();
   });
+  $('pcReposBtn')?.addEventListener('click', () => openReposModal(ws));
   $('pcDeleteBtn')?.addEventListener('click', () => openDeleteWorkspaceModal(ws));
   if (flash) {
     el.classList.add('flash');
@@ -823,6 +829,79 @@ function openDeleteWorkspaceModal(ws) {
         }
       });
       confirmInput.focus();
+    },
+  );
+}
+
+async function openReposModal(ws) {
+  const base = `/api/v1/workspaces/${encodeURIComponent(ws.slug)}`;
+  let graph = { nodes: [] };
+  try {
+    graph = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws.slug)}`);
+  } catch {
+    /* fall back to the repos stored on the project */
+  }
+  const fromGraph = (graph.nodes || [])
+    .filter((n) => n.type === 'repo')
+    .map((n) => n.meta?.repo || n.label)
+    .filter(Boolean);
+  const repos = [...new Set([...(ws.repos || []), ...fromGraph])]
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b));
+  if (!repos.length) {
+    toast('This project has no repos yet');
+    return;
+  }
+  const optionsFor = (current) =>
+    [
+      '<option value="">No repo — keep memories here</option>',
+      ...repos
+        .filter((r) => r !== current)
+        .map((r) => `<option value="${esc(r)}">${esc(r)}</option>`),
+    ].join('');
+  openModal(
+    'Project repos in memories',
+    `<div class="stack sm">
+      <p class="muted sm">Remove repo nodes from this project's memory module. Memories are kept: move their repo tag to another repo, or leave them untagged. This also disconnects GitHub review for that repo if it is connected.</p>
+      ${repos
+        .map(
+          (repo) => `<div class="int-row">
+            <div class="int-row-head"><b>${esc(repo)}</b></div>
+            <div class="row gap-xs">
+              <select data-target="${esc(encodeURIComponent(repo))}" title="Move memories to">${optionsFor(repo)}</select>
+              <button class="btn danger xs" type="button" data-remove="${esc(encodeURIComponent(repo))}">Remove</button>
+            </div>
+          </div>`,
+        )
+        .join('')}
+    </div>`,
+    (body) => {
+      const selects = new Map([...body.querySelectorAll('[data-target]')].map((el) => [el.dataset.target, el]));
+      body.querySelectorAll('[data-remove]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const key = decodeURIComponent(btn.dataset.remove);
+          const target = selects.get(btn.dataset.remove)?.value || '';
+          const message = target
+            ? `Remove "${key}" from memories? Memories tagged with it will be moved to "${target}".`
+            : `Remove "${key}" from memories? Its memories will stay but lose the repo tag.`;
+          if (!confirm(message)) return;
+          btn.disabled = true;
+          try {
+            await api(`${base}/repos/${encodeURIComponent(key)}`, {
+              method: 'DELETE',
+              body: { reassignTo: target },
+            });
+            closeModal();
+            await loadWorkspaces();
+            connectLiveStream();
+            await refreshActiveTab();
+            toast(target ? `Removed ${key}; memories moved to ${target}` : `Removed ${key}`);
+          } catch (err) {
+            btn.disabled = false;
+            toast(err.message);
+          }
+        });
+      });
     },
   );
 }
@@ -1322,6 +1401,23 @@ function renderInspector(node, neighbors) {
       ${meta.subtitle ? `<p class="muted sm">${esc(meta.subtitle)}</p>` : ''}
     `;
     actions = `<button id="inspOpenDeck" class="btn primary sm">Open in Slide Studio →</button>`;
+  } else if (node.type === 'repo') {
+    const others = (state.graphView?.rawNodes || [])
+      .filter((n) => n.type === 'repo' && n.id !== node.id && (!n.workspaceSlug || n.workspaceSlug === node.workspaceSlug))
+      .map((n) => n.meta?.repo || n.label)
+      .filter(Boolean);
+    details = `<p class="muted sm">Repository tag on this project's memories.</p>`;
+    actions = state.activeWorkspace?.can_delete
+      ? `<div class="stack xs">
+          <label class="xs"><span>Move its memories to</span>
+            <select id="inspRepoTarget">
+              <option value="">No repo — keep memories here</option>
+              ${others.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
+            </select>
+          </label>
+          <button id="inspRepoRemoveBtn" class="btn danger sm">Remove repo from memories</button>
+        </div>`
+      : `<p class="muted xs">Only admins and project owners can remove repos.</p>`;
   } else if (node.type === 'workspace') {
     details = `<p class="muted sm">${esc(meta.description || 'Project workspace')}</p>`;
     actions = `<button id="inspConnectBtn" class="btn ghost sm">Connect Project / MCP →</button>`;
@@ -1366,6 +1462,26 @@ function renderInspector(node, neighbors) {
     switchTab('slides');
   });
   el.querySelector('#inspConnectBtn')?.addEventListener('click', () => switchTab('connect'));
+  el.querySelector('#inspRepoRemoveBtn')?.addEventListener('click', async () => {
+    const repo = meta.repo || node.label;
+    const target = el.querySelector('#inspRepoTarget')?.value || '';
+    const message = target
+      ? `Remove "${repo}" from memories? Memories tagged with it will be moved to "${target}".`
+      : `Remove "${repo}" from memories? Its memories will stay but lose the repo tag.`;
+    if (!confirm(message)) return;
+    try {
+      await api(`/api/v1/workspaces/${encodeURIComponent(node.workspaceSlug)}/repos/${encodeURIComponent(repo)}`, {
+        method: 'DELETE',
+        body: { reassignTo: target },
+      });
+      toast(target ? `Removed ${repo}; memories moved to ${target}` : `Removed ${repo}`);
+      await loadWorkspaces();
+      await loadGraph();
+      renderInspector(null);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
 
   el.querySelector('#inspEditBtn')?.addEventListener('click', () => {
     openMemoryModal({ id: node.entityId, ...meta, title: node.label, workspaceSlug: node.workspaceSlug });

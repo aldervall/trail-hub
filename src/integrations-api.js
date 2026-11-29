@@ -6,7 +6,7 @@
 
 import { readJsonBody, sendJson } from './http-utils.js';
 import { createGitHubClient, readState, signState, verifyWebhook } from './github.js';
-import { ensureRepoOnWorkspace } from './memory.js';
+import { ensureRepoOnWorkspace, isRepoIgnored } from './memory.js';
 import { repoShortName } from './github-review.js';
 import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
 import { decryptSecret } from './ai.js';
@@ -42,6 +42,12 @@ function syncRepos(db, workspaceId, installationId, repos) {
   const keep = new Set();
   for (const r of repos) {
     const fullName = String(r.full_name);
+    // A repo removed from project memories stays out even if GitHub still grants it.
+    if (isRepoIgnored(db, workspaceId, fullName)) {
+      db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, fullName);
+      db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ? AND key = ?').run(workspaceId, `github.com/${fullName}`.toLowerCase());
+      continue;
+    }
     keep.add(fullName);
     upsert.run(workspaceId, fullName, String(installationId), r.default_branch || 'main', ts);
     repoKey.run(workspaceId, `github.com/${fullName}`.toLowerCase(), r.name || repoShortName(fullName), 'GitHub App', ts);

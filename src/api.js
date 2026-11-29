@@ -28,6 +28,8 @@ import {
   getTeamOverview,
   listLearnings,
   rankLearnings,
+  removeRepoFromWorkspace,
+  repoIdentity,
   updateLearning,
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
@@ -848,6 +850,30 @@ export async function handleApiRequest(
       const wsRow = findAccessibleWorkspace(db, user, wsRef);
       if (!wsRow) return sendJson(res, 404, { error: 'Workspace not found' });
       const ws = serializeWorkspace(wsRow);
+
+      // Remove an unwanted repo from the memory module (keeps the learnings).
+      const repoRemoveMatch = sub.match(/^\/repos\/([^/]+)$/);
+      if (repoRemoveMatch && method === 'DELETE') {
+        if (!canDeleteWorkspace(db, user, wsRow)) {
+          return sendJson(res, 403, { error: 'Only admins and project owners can change project repos' });
+        }
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        const repo = decodeURIComponent(repoRemoveMatch[1]);
+        const reassignTo = String(body.reassignTo || '').trim();
+        if (repoIdentity(reassignTo) === repoIdentity(repo)) {
+          return sendJson(res, 400, { error: 'Choose a different repo to move memories to' });
+        }
+        const result = removeRepoFromWorkspace(db, ws.id, repo, { reassignTo });
+        if (!result.removed) return sendJson(res, 404, { error: 'Repository not found in this project' });
+        logActivity(db, {
+          workspaceId: ws.id,
+          userId: user.id,
+          kind: 'repo_removed',
+          targetId: ws.id,
+          summary: `Removed repo ${repo} from project memories${reassignTo ? ` — moved to ${reassignTo}` : ''}`,
+        });
+        return sendJson(res, 200, result);
+      }
 
       if (sub.startsWith('/github') || sub.startsWith('/mcp-servers')) {
         return handleWorkspaceIntegrations({ db, config, req, res, method, sub, ws, wsRow, user, improvements, mcpPool });

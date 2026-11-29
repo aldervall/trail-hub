@@ -116,6 +116,17 @@ https://trail.aldervall.se/mcp?workspace=your-project-slug
 
 ---
 
+## Cleaning up project repos in memory
+
+Admins and project owners can remove repos that no longer belong in a project's
+memory module. Use **Manage repos** in the project header, or select a repo node in
+the Memory Knowledge Graph. Memories are kept: choose whether their repo tag moves
+to another repo (for example `smallhours`) or is cleared. The repo is also removed
+from the project's repo list and GitHub review connection, and it stays removed
+even if the GitHub App still grants it.
+
+---
+
 ## Local AI effort
 
 The continuous-improvement worker is tuned through `.env` (no code changes
