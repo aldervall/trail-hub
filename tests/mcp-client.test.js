@@ -102,6 +102,35 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     );
   });
 
+  it('splits a one-line pasted command into argv before saving', async () => {
+    const id = saveMcpServer(db, config, ws.id, admin, {
+      name: 'One Line',
+      transport: 'stdio',
+      command: [`${process.execPath} ${scriptPath}`],
+    });
+    const stored = db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(id);
+    assert.deepEqual(JSON.parse(stored.command_json), [process.execPath, scriptPath]);
+    const server = await pool.test(id);
+    assert.equal(server.status, 'ok', server.last_error);
+    assert.deepEqual(server.command, [process.execPath, scriptPath]);
+  });
+
+  it('heals an older one-line stdio command stored with spaces', async () => {
+    const id = saveMcpServer(db, config, ws.id, admin, {
+      name: 'Legacy Line',
+      transport: 'stdio',
+      command: [process.execPath, scriptPath],
+    });
+    db.prepare('UPDATE workspace_mcp_servers SET command_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify([`${process.execPath} ${scriptPath}`]),
+      new Date().toISOString(),
+      id,
+    );
+    const server = await pool.test(id);
+    assert.equal(server.status, 'ok', server.last_error);
+    assert.deepEqual(server.command, [process.execPath, scriptPath]);
+  });
+
   it('runs an arbitrary stdio command from command_json without the hub environment', async () => {
     process.env.ANOTHER_SECRET_FOR_TEST = 'must-not-leak';
     const id = saveMcpServer(db, config, ws.id, admin, {

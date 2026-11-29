@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { decryptSecret, encryptSecret } from './ai.js';
 import { PROTOCOL_VERSION } from './mcp.js';
-import { normalizeServerName } from './mcp-config.js';
+import { normalizeServerName, splitCommandLine } from './mcp-config.js';
 
 const CALL_TIMEOUT_MS = 30_000;
 const IDLE_MS = 5 * 60_000;
@@ -30,6 +30,11 @@ const parse = (text, fallback) => {
   }
 };
 
+/** Manual installs may paste a whole command on one line; normalize to argv. */
+function normalizeCommand(command) {
+  return (Array.isArray(command) ? command : []).flatMap((part) => splitCommandLine(String(part)));
+}
+
 export function serializeMcpServer(row) {
   if (!row) return null;
   return {
@@ -40,7 +45,7 @@ export function serializeMcpServer(row) {
     url: row.url,
     package: row.package,
     args: parse(row.args_json, []),
-    command: parse(row.command_json, []),
+    command: normalizeCommand(parse(row.command_json, [])),
     has_headers: Boolean(row.headers_enc),
     has_env: Boolean(row.env_enc),
     enabled: Boolean(row.enabled),
@@ -131,7 +136,9 @@ function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
   const home = join(config.dataDir || '/data', 'mcp', server.id);
   mkdirSync(home, { recursive: true });
   // Older installs only have package + args; new ones store the full argv.
-  const stored = parse(server.command_json, []);
+  // Normalize here too so a previously stored one-line command does not spawn
+  // a process whose name contains spaces (ENOENT).
+  const stored = normalizeCommand(parse(server.command_json, []));
   const [cmd, ...args] = stored.length
     ? stored
     : [...(config?.mcp?.stdioCommand || ['npx', '-y']), server.package, ...parse(server.args_json, [])].filter(Boolean);
@@ -364,7 +371,7 @@ export function saveMcpServer(db, config, workspaceId, user, payload, existing =
   if (transport === 'http' && !/^https?:\/\//i.test(url)) throw Object.assign(new Error('A valid http(s) URL is required'), { status: 400 });
 
   const hasCommand = Array.isArray(payload.command);
-  const command = hasCommand ? payload.command.map(String).filter(Boolean).slice(0, 50) : [];
+  const command = hasCommand ? normalizeCommand(payload.command).filter(Boolean).slice(0, 50) : [];
   const storedCommand = parse(existing?.command_json, []);
   let pkg = String(payload.package ?? existing?.package ?? '').trim();
   let args = Array.isArray(payload.args) ? payload.args.map(String).slice(0, 50) : parse(existing?.args_json, []);

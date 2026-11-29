@@ -298,7 +298,7 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
           name: row.name,
           transport: row.transport,
           url: row.url,
-          command: parseJson(row.command_json, []),
+          command: serializeMcpServer(row).command,
           headers: parseJson(decryptSecret(row.headers_enc, config.sessionSecret), {}),
           env: parseJson(decryptSecret(row.env_enc, config.sessionSecret), {}),
         },

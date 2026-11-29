@@ -619,7 +619,7 @@ function openMcpModal(base, canStdio) {
           <label data-for="http"><span>Headers (JSON, stored encrypted)</span><input name="headers" placeholder='{"Authorization":"Bearer …"}' /></label>
           <label data-for="stdio" hidden><span>Command (one argument per line)</span><textarea name="command" rows="3" placeholder="npx&#10;-y&#10;@modelcontextprotocol/server-fetch@1.2.3"></textarea></label>
           <label data-for="stdio" hidden><span>Environment (JSON, stored encrypted)</span><input name="env" placeholder='{"API_KEY":"…"}' /></label>
-          <p class="muted xs" data-for="stdio" hidden>Local commands run third-party code in the hub container with only PATH, an isolated HOME and the environment you set here. npm packages need an exact version.</p>
+          <p class="muted xs" data-for="stdio" hidden>Local commands run third-party code in the hub container with only PATH, an isolated HOME and the environment you set here. Paste the server's launch command, not a client installer command; npm packages need an exact version.</p>
           <div class="row gap-sm"><button class="btn primary sm" type="submit">Install and test</button></div>
         </form>
       </div>

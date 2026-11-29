@@ -80,7 +80,7 @@ function jsoncToJson(text) {
 }
 
 /** Tokenise a bare launch command; quotes group arguments, no shell expansion. */
-function splitCommandLine(text) {
+export function splitCommandLine(text) {
   const out = [];
   let word = '';
   let quote = '';
