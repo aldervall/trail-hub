@@ -10,7 +10,7 @@ Built on **Node.js 24+ ESM** with **zero external npm dependencies** (`node:http
 
 - **Remote MCP Server (`/mcp` & `/v1/mcp`):** Streamable HTTP JSON-RPC 2.0 with per-device Bearer tokens (`trl_...`) for Antigravity, Claude Code, Cursor, Codex, etc. across all your dev machines.
   - Tools: `list_workspaces`, `switch_workspace`, `get_context`, `search_learnings`, `save_learning`, `use_skill`, `edit_skill`, `finish_skill`, `get_brand`, `make_collateral`, `save_deck`.
-- **Team-Scoped Workspaces:** Group projects under teams; admins manage users and team membership.
+- **Team-Scoped Workspaces:** Group projects under teams; admins manage users and team membership. Admins and team owners can permanently delete a project from the project bar (after typing its name), removing its memories, brand kit, decks, media uploads and activity.
 - **Interactive Memory Graph:** Zoomable force-directed visualization connecting workspaces, repos, learnings, always-follow rules, skills, shared tags, shared files, superseding history, brand kits, and slide decks.
 - **Project Brand Kit:** Website, tagline, logo upload + **Auto-Fetch from Website** (extracts logos, colors, fonts, tagline), color palette with share proportions, typography, voice traits, and off-brand rules — automatically returned by `get_brand` and applied live to each workspace's **Always-Prepared Presentation**.
 - **Marketing Slide Studio & AI Slide Co-Pilot:** Create and iterate on multi-slide decks per project (`cover`, `bullets`, `two-col`, `metrics`, `quote`, `cta`), plug in your own **encrypted API keys** (**Anthropic Claude**, **Google Gemini**, **OpenAI**, **OpenRouter**, or local **GPUStack / Ollama**), or generate 1-click handoff commands for **Claude Code** / **Antigravity CLI** over MCP, present fullscreen, and export standalone HTML / print-to-PDF decks.
@@ -125,7 +125,7 @@ Gemma chain) can be given access to GitHub repositories and to MCP servers.
    - **Webhook secret:** a long random string. It becomes `GITHUB_WEBHOOK_SECRET`.
 3. Set these **repository permissions**:
    - Metadata: Read
-   - Contents: Read
+   - Contents: Read & write (needed for fix branches; reviews alone only need Read)
    - Pull requests: Read & write
    - Issues: Read & write
 4. Subscribe to these **events:** Pull request, Installation, Installation repositories.
@@ -136,6 +136,12 @@ GITHUB_APP_ID=123456
 GITHUB_APP_SLUG=trail-local-ai          # from the app's public URL
 GITHUB_APP_PRIVATE_KEY_PATH=/data/github-app.pem   # or GITHUB_APP_PRIVATE_KEY="-----BEGIN…"
 GITHUB_WEBHOOK_SECRET=…
+
+# Optional: how the local AI handles its own `trail-local-ai` issues
+GITHUB_MENTION=@aldervall,@skogix  # comma/space separated; default: repo owner
+GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
+GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
+GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
 ```
 
 6. Restart with `docker compose up -d`. A project's admin or owner can now press
@@ -144,8 +150,8 @@ GITHUB_WEBHOOK_SECRET=…
 ### What the local AI does in a repository
 
 - **Pull requests.** Each open PR gets one review per head commit. It is always
-  a plain *comment* review: the AI never approves, blocks or pushes code. The
-  review contains:
+  a plain *comment* review: the AI never approves or blocks a PR, and never
+  pushes to the default branch. The review contains:
   - a summary,
   - any team memories the change may break (from `check_diff`),
   - inline comments, only for findings with confidence ≥ 0.85 and medium or
@@ -156,6 +162,18 @@ GITHUB_WEBHOOK_SECRET=…
   the AI reads a few files in rotation. It opens a `trail-local-ai` issue only
   when a finding is high severity with confidence ≥ 0.9, and at most 2 per repo
   per day. It never reopens a finding.
+- **Fixing its own issues.** Open issues labelled `trail-local-ai` are attempted
+  on each pass (per-repo **Auto-fix AI issues** toggle in the tab). The local AI
+  reads the affected files and memories; if it is confident it writes complete
+  replacement files to a new `trail-local-ai/issue-*` branch and opens a PR that
+  says `Fixes #N`. It never commits to the default branch, and caps PRs with
+  `GITHUB_MAX_FIXES_PER_DAY`. Every patch is checked against always-follow rules
+  before any file is written.
+- **Handoff.** When the local AI cannot solve such an issue safely, it comments
+  on the issue with a ready-to-run handoff prompt for Claude Code or Antigravity
+  CLI. Both fix PRs and handoffs @mention everyone in `GITHUB_MENTION`
+  (comma-separated, default: the repo owner). Each issue is only attempted once
+  unless its title or body changes.
 - **Memories.** When a PR the AI reviewed is merged, the AI may propose one team
   memory from it. The memory is saved as *held* until someone accepts it.
 

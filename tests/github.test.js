@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
-import { commentableLines } from '../src/github-review.js';
+import { commentableLines, mentionFor } from '../src/github-review.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -23,6 +23,29 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
   const reviews = [];
   const issues = [];
   const chats = [];
+  const prs = [];
+  const refs = [];
+  const writes = [];
+  const comments = [];
+  let fixIssuesOpen = false;
+  const openFixIssues = [
+    {
+      number: 12,
+      title: '[local AI] SQL built from user input',
+      body: 'SQL string is built from user input; use a prepared statement.',
+      state: 'open',
+      labels: [{ name: 'trail-local-ai' }],
+      html_url: 'https://github.test/acme/widget/issues/12',
+    },
+    {
+      number: 13,
+      title: '[local AI] Timeout handling is unclear',
+      body: 'The request path has no timeout and could hang forever.',
+      state: 'open',
+      labels: [{ name: 'trail-local-ai' }],
+      html_url: 'https://github.test/acme/widget/issues/13',
+    },
+  ];
   const github = {
     appId: '42',
     appSlug: 'trail-local-ai',
@@ -35,11 +58,39 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     maxInlineComments: 5,
     maxIssuesPerDay: 2,
     sweepFilesPerPass: 5,
+    autoFix: true,
+    fixConfidence: 0.9,
+    maxFixesPerDay: 2,
+    mention: '@niklas',
+    publicUrl: 'http://localhost:3400',
     enabled: true,
   };
 
-  const findingsFor = (text) =>
-    text.includes('You audit files')
+  const findingsFor = (text) => {
+    if (text.includes('You fix GitHub issues')) {
+      if (text.includes('#13')) {
+        return {
+          summary: 'No safe fix found',
+          can_fix: false,
+          confidence: 0.4,
+          handoff_reason: 'The timeout policy depends on product decisions.',
+          patches: [],
+        };
+      }
+      return {
+        summary: 'Use a prepared statement for the id.',
+        can_fix: true,
+        confidence: 0.95,
+        patches: [
+          {
+            path: 'src/db.js',
+            content: 'const q = "SELECT * FROM t WHERE id=?";\ndb.exec(q, [id]);\n',
+            explanation: 'Bind user input instead of concatenating it.',
+          },
+        ],
+      };
+    }
+    return text.includes('You audit files')
       ? { summary: 'file', findings: [{ path: 'src/db.js', line: 2, severity: 'high', title: 'SQL built from user input', body: 'Use a prepared statement.', confidence: 0.95 }] }
       : {
           summary: 'Adds a parser; one risky call.',
@@ -49,6 +100,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
             { path: 'not/in/diff.js', line: 1, severity: 'high', title: 'Invented', body: 'Not part of the PR.', confidence: 0.99 },
           ],
         };
+  };
 
   const fetchImpl = async (url, init = {}) => {
     const u = String(url);
@@ -89,6 +141,20 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       reviews.push(JSON.parse(init.body));
       return json({ html_url: 'https://github.test/acme/widget/pull/7#pullrequestreview-1' });
     }
+    if (path === '/repos/acme/widget/pulls' && method === 'POST') {
+      prs.push(JSON.parse(init.body));
+      return json({ number: 8, html_url: 'https://github.test/acme/widget/pull/8' });
+    }
+    if (path.startsWith('/repos/acme/widget/issues?') && method === 'GET') {
+      return json(fixIssuesOpen && path.includes('state=open') ? openFixIssues : []);
+    }
+    if (/^\/repos\/acme\/widget\/issues\/(12|13)$/.test(path)) {
+      return json(openFixIssues.find((i) => path.endsWith(`/${i.number}`)));
+    }
+    if (/^\/repos\/acme\/widget\/issues\/(12|13)\/comments$/.test(path) && method === 'POST') {
+      comments.push(JSON.parse(init.body));
+      return json({ html_url: `https://github.test${path}#issuecomment-1` });
+    }
     if (path.startsWith('/repos/acme/widget/issues') && method === 'GET') return json([]);
     if (path === '/repos/acme/widget/issues' && method === 'POST') {
       issues.push(JSON.parse(init.body));
@@ -96,6 +162,19 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     }
     if (path.startsWith('/repos/acme/widget/git/trees/main')) {
       return json({ tree: [{ type: 'blob', path: 'src/db.js', size: 120 }, { type: 'blob', path: 'node_modules/x/index.js', size: 10 }] });
+    }
+    if (path.startsWith('/repos/acme/widget/git/ref/heads/')) {
+      return path.endsWith('/main')
+        ? json({ object: { sha: 'basesha123' } })
+        : json({ message: 'Not Found' }, 404);
+    }
+    if (path === '/repos/acme/widget/git/refs' && method === 'POST') {
+      refs.push(JSON.parse(init.body));
+      return json({ ref: JSON.parse(init.body).ref });
+    }
+    if (path === '/repos/acme/widget/contents/src/db.js' && method === 'PUT') {
+      writes.push(JSON.parse(init.body));
+      return json({ content: { html_url: 'https://github.test/acme/widget/blob/trail-local-ai/src/db.js' } });
     }
     if (path.startsWith('/repos/acme/widget/contents/src/db.js')) {
       return json({ type: 'file', path: 'src/db.js', size: 60, sha: 's', content: Buffer.from('const q = "SELECT * FROM t WHERE id=" + id;\ndb.exec(q);\n').toString('base64') });
@@ -239,6 +318,51 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
 
     await runGithubPass();
     assert.equal(issues.length, 1, 'sweep waits an hour and never repeats a finding');
+  });
+
+  it('fixes confident AI issues in a branch + PR and hands off the rest with an @mention', async () => {
+    assert.equal(mentionFor({ github: { mention: '@niklas' } }, 'acme/widget'), '@niklas');
+    assert.equal(mentionFor({ github: { mention: '@aldervall,@skogix' } }, 'acme/widget'), '@aldervall, @skogix');
+    assert.equal(mentionFor({ github: { mention: 'aldervall, @skogix aldervall' } }, 'acme/widget'), '@aldervall, @skogix');
+    assert.equal(mentionFor({ github: { mention: '' } }, 'acme/widget'), '@acme');
+
+    fixIssuesOpen = true;
+    await runGithubPass();
+
+    assert.equal(prs.length, 1);
+    assert.equal(prs[0].base, 'main');
+    assert.match(prs[0].head, /^trail-local-ai\/issue-12-basesha/);
+    assert.match(prs[0].body, /Fixes #12/);
+    assert.match(prs[0].body, /@niklas/);
+    assert.equal(refs.length, 1);
+    assert.match(refs[0].ref, /^refs\/heads\/trail-local-ai\/issue-12-/);
+    assert.equal(refs[0].sha, 'basesha123');
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].branch, prs[0].head);
+    assert.equal(writes[0].sha, 's');
+    assert.match(Buffer.from(writes[0].content, 'base64').toString('utf8'), /db\.exec\(q, \[id\]\)/);
+
+    assert.equal(comments.length, 2);
+    const fixComment = comments.find((c) => c.body.includes('pull/8'));
+    const handoff = comments.find((c) => c.body.includes('bigger coding AI'));
+    assert.ok(fixComment && handoff);
+    assert.match(fixComment.body, /@niklas/);
+    assert.match(handoff.body, /@niklas/);
+    assert.match(handoff.body, /get_context/);
+    assert.match(handoff.body, /Never push directly to main/);
+
+    const fixFindings = app.db
+      .prepare("SELECT ref, status FROM github_findings WHERE kind = 'issue_fix' ORDER BY ref")
+      .all();
+    assert.deepEqual(fixFindings.map((r) => [r.ref, r.status]), [
+      ['issue#12', 'posted'],
+      ['issue#13', 'handoff'],
+    ]);
+    assert.equal(app.improvements.status().today.fixes, 1);
+
+    await runGithubPass();
+    assert.equal(prs.length, 1, 'an unchanged issue is not fixed twice');
+    assert.equal(comments.length, 2);
   });
 
   it('maps patch hunks to the lines GitHub accepts comments on', () => {

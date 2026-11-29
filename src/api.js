@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { unlinkSync } from 'node:fs';
 import {
   SESSION_COOKIE,
   authenticateRequest,
+  canDeleteWorkspace,
   createSession,
   createUserWithStarterWorkspace,
   deleteSession,
@@ -112,6 +114,29 @@ This repository belongs to workspace \`${workspace.slug}\` on \`${publicUrl}\`.
 }
 
 const chatJobs = new Map();
+
+/** Remove uploaded images owned only by this project (brand logo and media assets). */
+function deleteWorkspaceUploads(db, config, workspaceId) {
+  const rows = db
+    .prepare('SELECT url FROM media_assets WHERE workspace_id = ?')
+    .all(workspaceId);
+  const brand = db
+    .prepare('SELECT logo_url FROM brands WHERE workspace_id = ?')
+    .get(workspaceId);
+  const urls = [...rows.map((row) => row.url), brand?.logo_url || ''];
+  for (const url of new Set(urls)) {
+    // Only locally uploaded UUID files; never touch external logos or paths.
+    const match = String(url).match(
+      /^\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|svg|gif))$/i,
+    );
+    if (!match) continue;
+    try {
+      unlinkSync(`${config.uploadsDir}/${match[1]}`);
+    } catch {
+      /* file may already be gone; deletion must not fail because of it */
+    }
+  }
+}
 
 function pruneChatJobs() {
   const cutoff = Date.now() - 15 * 60_000;
@@ -482,6 +507,7 @@ export async function handleApiRequest(
         ...w,
         learning_count: Number(countsStmt.get(w.id).c),
         deck_count: Number(deckCountsStmt.get(w.id).c),
+        can_delete: canDeleteWorkspace(db, user, w),
       }));
       return sendJson(res, 200, { workspaces: withCounts });
     }
@@ -843,8 +869,14 @@ export async function handleApiRequest(
       }
 
       if (sub === '' && method === 'DELETE') {
+        if (!canDeleteWorkspace(db, user, wsRow)) {
+          return sendJson(res, 403, { error: 'Only admins and team owners can delete a project' });
+        }
+        // Every workspace-owned table uses ON DELETE CASCADE, so one delete
+        // removes memories, links, decks, brand kit, media, events and tokens.
+        deleteWorkspaceUploads(db, config, ws.id);
         db.prepare('DELETE FROM workspaces WHERE id = ?').run(ws.id);
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true, slug: ws.slug });
       }
 
       if (sub === '/snippets' && method === 'GET') {

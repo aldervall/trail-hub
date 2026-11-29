@@ -96,6 +96,13 @@ export function loadConfig(env = process.env) {
     maxInlineComments: Math.max(0, Number.parseInt(env.GITHUB_MAX_INLINE_COMMENTS || '5', 10) || 0),
     maxIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_ISSUES_PER_DAY || '2', 10) || 0),
     sweepFilesPerPass: Math.max(0, Number.parseInt(env.GITHUB_SWEEP_FILES_PER_PASS || '5', 10) || 0),
+    // High-confidence local-AI issues can be fixed in a branch + PR. Never on default.
+    autoFix: env.GITHUB_AUTO_FIX !== '0' && env.GITHUB_AUTO_FIX !== 'false',
+    fixConfidence: clamp01(env.GITHUB_FIX_CONFIDENCE, 0.9),
+    maxFixesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_FIXES_PER_DAY || '1', 10) || 0),
+    // Who gets @mentioned on fixes/handoffs. Comma- or space-separated handles
+    // are allowed; an empty value falls back to the repository owner.
+    mention: String(env.GITHUB_MENTION || '').trim(),
   };
   github.enabled = Boolean(github.appId && github.appSlug && github.privateKey && github.webhookSecret);
 

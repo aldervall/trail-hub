@@ -295,6 +295,17 @@ export function getAccessibleWorkspaces(db, user) {
     .all(user.id);
 }
 
+/** Only admins and team owners may destroy a project and everything in it. */
+export function canDeleteWorkspace(db, user, workspace) {
+  if (!user || !workspace) return false;
+  if (user.role === 'admin') return true;
+  return Boolean(
+    db
+      .prepare("SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? AND role = 'owner'")
+      .get(workspace.team_id, user.id),
+  );
+}
+
 export function findAccessibleWorkspace(db, user, idOrSlug) {
   if (!idOrSlug) return null;
   if (user.role === 'admin') {

@@ -402,6 +402,7 @@ export function openDatabase(dbPath) {
       enabled INTEGER NOT NULL DEFAULT 1,
       review_prs INTEGER NOT NULL DEFAULT 1,
       sweep INTEGER NOT NULL DEFAULT 1,
+      auto_fix INTEGER NOT NULL DEFAULT 1,
       last_sweep_path TEXT NOT NULL DEFAULT '',
       last_sweep_at TEXT,
       created_at TEXT NOT NULL,
@@ -450,6 +451,17 @@ export function openDatabase(dbPath) {
       UNIQUE (workspace_id, name)
     );
   `);
+
+  // Existing installations gain the fix toggle without losing their settings.
+  const repoCols = new Set(
+    db
+      .prepare('PRAGMA table_info(github_repos)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!repoCols.has('auto_fix')) {
+    db.exec('ALTER TABLE github_repos ADD COLUMN auto_fix INTEGER NOT NULL DEFAULT 1;');
+  }
 
   return db;
 }

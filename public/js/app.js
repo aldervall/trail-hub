@@ -324,12 +324,20 @@ function renderProjectContext({ flash = false } = {}) {
     <span class="pc-name">${esc(ws.name)}</span>
     <span class="pc-meta">${esc(meta)}</span>
     <span class="pc-hint">${esc(tabLabel)} changes apply to this project</span>
-    <button id="pcSwitchBtn" class="btn ghost xs" type="button">Switch project</button>`;
+    <div class="pc-actions">
+      <button id="pcSwitchBtn" class="btn ghost xs" type="button">Switch project</button>
+      ${
+        ws.can_delete
+          ? '<button id="pcDeleteBtn" class="btn ghost xs danger" type="button" title="Permanently delete this project and everything in it">Delete project</button>'
+          : ''
+      }
+    </div>`;
   $('pcSwitchBtn').addEventListener('click', () => {
     const sel = $('workspaceSelect');
     sel.focus();
     sel.showPicker?.();
   });
+  $('pcDeleteBtn')?.addEventListener('click', () => openDeleteWorkspaceModal(ws));
   if (flash) {
     el.classList.add('flash');
     setTimeout(() => el.classList.remove('flash'), 700);
@@ -394,10 +402,15 @@ function renderGitHub(base, gh) {
           (r) => `<div class="int-row">
             <div class="int-row-head"><b>${esc(r.full_name)}</b><span class="muted xs">${esc(r.default_branch)}${r.last_sweep_at ? ` · swept ${esc(new Date(r.last_sweep_at).toLocaleString())}` : ''}</span></div>
             <div class="int-flags">
-              ${['enabled', 'review_prs', 'sweep']
+              ${['enabled', 'review_prs', 'sweep', 'auto_fix']
                 .map(
                   (key) => `<label class="toggle-chip"><input type="checkbox" data-repo="${esc(r.full_name)}" data-flag="${key}" ${r[key] ? 'checked' : ''} ${gh.can_manage ? '' : 'disabled'} />${
-                    { enabled: 'Active', review_prs: 'Review PRs', sweep: 'Sweep files (may open issues)' }[key]
+                    {
+                      enabled: 'Active',
+                      review_prs: 'Review PRs',
+                      sweep: 'Sweep files (may open issues)',
+                      auto_fix: 'Auto-fix AI issues (opens PR)',
+                    }[key]
                   }</label>`,
                 )
                 .join('')}
@@ -666,6 +679,50 @@ $('newWorkspaceBtn').addEventListener('click', async () => {
     },
   );
 });
+
+function openDeleteWorkspaceModal(ws) {
+  openModal(
+    'Delete project',
+    `<form id="deleteWsForm" class="stack sm">
+      <p class="muted sm">Permanently delete <b>${esc(ws.name)}</b> and everything in it: memories, skills, brand kit, decks, media and activity. This cannot be undone.</p>
+      <label>
+        <span>Type the project name to confirm</span>
+        <input id="deleteWsConfirm" autocomplete="off" placeholder="${esc(ws.name)}" required />
+      </label>
+      <div class="row">
+        <button id="deleteWsCancel" type="button" class="btn ghost">Cancel</button>
+        <button id="deleteWsBtn" type="submit" class="btn danger" disabled>Delete project</button>
+      </div>
+    </form>`,
+    (body) => {
+      const confirmInput = body.querySelector('#deleteWsConfirm');
+      const deleteBtn = body.querySelector('#deleteWsBtn');
+      body.querySelector('#deleteWsCancel').addEventListener('click', closeModal);
+      confirmInput.addEventListener('input', () => {
+        deleteBtn.disabled = confirmInput.value.trim() !== ws.name;
+      });
+      body.querySelector('#deleteWsForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (confirmInput.value.trim() !== ws.name) return;
+        deleteBtn.disabled = true;
+        try {
+          await api(`/api/v1/workspaces/${encodeURIComponent(ws.slug)}`, { method: 'DELETE' });
+          closeModal();
+          state.activeDeck = null;
+          state.activeSlideIndex = 0;
+          await loadWorkspaces();
+          connectLiveStream();
+          await refreshActiveTab();
+          toast(`Deleted project "${ws.name}"`);
+        } catch (err) {
+          deleteBtn.disabled = false;
+          toast(`Could not delete project: ${err.message}`);
+        }
+      });
+      confirmInput.focus();
+    },
+  );
+}
 
 // ---------------- TAB 1: MEMORY GRAPH ----------------
 

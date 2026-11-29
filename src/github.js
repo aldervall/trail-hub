@@ -1,7 +1,8 @@
 /**
  * Minimal GitHub App client (no dependencies): app JWT, cached installation
- * tokens, a small REST layer and webhook verification. The local AI only ever
- * reads code and writes COMMENT reviews and issues; nothing here can push code.
+ * tokens, a small REST layer and webhook verification. The local AI reads code,
+ * writes COMMENT reviews/issues, and can commit a guarded fix to a *new branch*
+ * and open a PR. It never pushes to a repository's default branch.
  */
 
 import { createHmac, createSign, timingSafeEqual } from 'node:crypto';
@@ -103,6 +104,8 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
   const as = async (installationId, method, path, opts = {}) =>
     request(method, path, { ...opts, token: await installationToken(installationId) });
   const repoPath = (fullName) => `/repos/${String(fullName).split('/').map(encodeURIComponent).join('/')}`;
+  // GitHub ref URLs keep slashes as path separators (heads/feature/fix).
+  const refPath = (ref) => String(ref).split('/').map(encodeURIComponent).join('/');
 
   return {
     installationToken,
@@ -144,5 +147,26 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       }),
     createIssue: (installationId, fullName, { title, body, labels = [] }) =>
       as(installationId, 'POST', `${repoPath(fullName)}/issues`, { body: { title, body, labels } }),
+    getIssue: (installationId, fullName, number) => as(installationId, 'GET', `${repoPath(fullName)}/issues/${number}`),
+    createIssueComment: (installationId, fullName, number, body) =>
+      as(installationId, 'POST', `${repoPath(fullName)}/issues/${number}/comments`, { body: { body } }),
+
+    // Fix flow: read the base ref, branch from it, write files to that branch
+    // only, then open a PR. No method here can force-push or target the base.
+    getRef: (installationId, fullName, branch) =>
+      as(installationId, 'GET', `${repoPath(fullName)}/git/ref/heads/${refPath(branch)}`),
+    createRef: (installationId, fullName, { branch, sha }) =>
+      as(installationId, 'POST', `${repoPath(fullName)}/git/refs`, { body: { ref: `refs/heads/${branch}`, sha } }),
+    putFile: (installationId, fullName, { path, content, message, branch, sha = '' }) =>
+      as(installationId, 'PUT', `${repoPath(fullName)}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
+        body: {
+          message,
+          content: Buffer.from(String(content), 'utf8').toString('base64'),
+          branch,
+          ...(sha ? { sha } : {}),
+        },
+      }),
+    createPull: (installationId, fullName, { title, head, base, body }) =>
+      as(installationId, 'POST', `${repoPath(fullName)}/pulls`, { body: { title, head, base, body } }),
   };
 }

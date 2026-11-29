@@ -614,7 +614,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     last: null,
     current: null,
     lastProvider: null,
-    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, toolCalls: 0 },
+    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, toolCalls: 0 },
     recent: [],
   };
 
@@ -623,7 +623,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   function bump(field, n) {
     if (stats.today.date !== today()) {
-      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, toolCalls: 0 };
+      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, toolCalls: 0 };
     }
     stats.today[field] += n || 0;
   }
@@ -776,6 +776,8 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
         publish: (ws, tool, summary, opts) => {
           if (tool === 'ai_github_review') remember(ws, 'review', summary.replace(/^Reviewed /, ''));
           if (tool === 'ai_github_issue') remember(ws, 'issue', summary.replace(/^Opened issue on /, ''));
+          if (tool === 'ai_github_fix') remember(ws, 'fix', summary.replace(/^Opened fix PR on /, ''));
+          if (tool === 'ai_github_handoff') remember(ws, 'handoff', summary.replace(/^Handed off issue on /, ''));
           publish(ws, tool, summary, opts);
         },
         count: (field, n) => bump(field, n),

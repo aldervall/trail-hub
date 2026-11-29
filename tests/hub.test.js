@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -367,6 +367,97 @@ describe('Trail Hub end-to-end', () => {
     const deckPayload = JSON.parse(savedDeck.json.result.content[0].text);
     assert.equal(deckPayload.deck.title, 'Incident Hub Launch');
     assert.equal(deckPayload.deck.slides.length, 2);
+  });
+
+  it('deletes a project and cascades its data, while ordinary members cannot destroy it', async () => {
+    const auth = { Cookie: adminCookie };
+    const teams = await reqJson('/api/v1/teams', { headers: auth });
+    const team = teams.json.teams.find((t) => t.name === 'Aldervall Team');
+    assert.ok(team);
+
+    const newMember = await reqJson('/api/v1/users', {
+      method: 'POST',
+      headers: auth,
+      body: {
+        username: 'projectmember',
+        password: 'memberpassword123',
+        team_id: team.id,
+      },
+    });
+    assert.equal(newMember.res.status, 201);
+    const memberLogin = await reqJson('/api/v1/auth/login', {
+      method: 'POST',
+      body: { username: 'projectmember', password: 'memberpassword123' },
+    });
+    const memberCookie = memberLogin.res.headers.get('set-cookie').split(';')[0];
+
+    const created = await reqJson('/api/v1/workspaces', {
+      method: 'POST',
+      headers: auth,
+      body: { name: 'Disposable Project' },
+    });
+    assert.equal(created.res.status, 201);
+    const { id, slug } = created.json.workspace;
+
+    const learning = await reqJson(`/api/v1/workspaces/${slug}/learnings`, {
+      method: 'POST',
+      headers: auth,
+      body: { title: 'Temporary rule', body: 'Only kept until the project is destroyed.' },
+    });
+    assert.equal(learning.res.status, 201);
+    const deck = await reqJson(`/api/v1/workspaces/${slug}/decks`, {
+      method: 'POST',
+      headers: auth,
+      body: { title: 'Temporary deck' },
+    });
+    assert.equal(deck.res.status, 201);
+    const media = await reqJson(`/api/v1/workspaces/${slug}/media`, {
+      method: 'POST',
+      headers: auth,
+      body: {
+        label: 'Temporary image',
+        data_url:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      },
+    });
+    assert.equal(media.res.status, 201);
+    const uploadedFile = `${app.config.uploadsDir}/${media.json.asset.url.replace('/uploads/', '')}`;
+    assert.equal(existsSync(uploadedFile), true);
+
+    const adminList = await reqJson('/api/v1/workspaces', { headers: auth });
+    assert.equal(
+      adminList.json.workspaces.find((w) => w.slug === slug).can_delete,
+      true,
+    );
+    const memberList = await reqJson('/api/v1/workspaces', {
+      headers: { Cookie: memberCookie },
+    });
+    assert.equal(
+      memberList.json.workspaces.find((w) => w.slug === slug).can_delete,
+      false,
+    );
+
+    const forbidden = await reqJson(`/api/v1/workspaces/${slug}`, {
+      method: 'DELETE',
+      headers: { Cookie: memberCookie },
+    });
+    assert.equal(forbidden.res.status, 403);
+
+    const deleted = await reqJson(`/api/v1/workspaces/${slug}`, {
+      method: 'DELETE',
+      headers: auth,
+    });
+    assert.equal(deleted.res.status, 200);
+    assert.equal(deleted.json.ok, true);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS c FROM learnings WHERE workspace_id = ?').get(id).c, 0);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS c FROM decks WHERE workspace_id = ?').get(id).c, 0);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS c FROM brands WHERE workspace_id = ?').get(id).c, 0);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS c FROM media_assets WHERE workspace_id = ?').get(id).c, 0);
+    assert.equal(existsSync(uploadedFile), false);
+    assert.equal(
+      (await reqJson(`/api/v1/workspaces/${slug}`, { headers: auth })).res.status,
+      404,
+    );
   });
 
   it('enforces team isolation between different team members', async () => {
