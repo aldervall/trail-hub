@@ -10,6 +10,42 @@ const DEFAULT_CHAT = {
   timeoutMs: 120_000,
 };
 
+/**
+ * Small models sometimes cut a JSON answer off mid-list or close a bracket with
+ * the wrong character. Keep everything up to the last complete value, fix the
+ * closers, and close what is still open, so finished findings are not thrown
+ * away with the broken tail. Returns null when nothing complete can be kept.
+ */
+export function repairJson(text) {
+  const stack = [];
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let safe = null; // { length, open } at the last point a value was complete
+  for (const ch of text) {
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']');
+    if (ch === '}' || ch === ']') {
+      if (!stack.length) break;
+      out += stack.pop(); // a mismatched closer becomes the one that was expected
+      safe = { length: out.length, open: [...stack] };
+      if (!stack.length) return out;
+      continue;
+    }
+    out += ch;
+  }
+  if (!safe) return null;
+  const kept = out.slice(0, safe.length).replace(/,\s*$/, '');
+  return kept + safe.open.reverse().join('');
+}
+
 export function parseJsonObject(text) {
   const raw = String(text || '').trim();
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -17,7 +53,20 @@ export function parseJsonObject(text) {
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start < 0 || end <= start) throw new Error('Local model did not return a JSON object');
-  return JSON.parse(candidate.slice(start, end + 1));
+  try {
+    return JSON.parse(candidate.slice(start, end + 1));
+  } catch (err) {
+    // An unfenced, cut-off answer has no closing fence: repair from the first brace.
+    const repaired = repairJson(candidate.slice(start));
+    if (repaired) {
+      try {
+        return JSON.parse(repaired);
+      } catch {
+        /* fall through to the original error */
+      }
+    }
+    throw err;
+  }
 }
 
 function messageText(content) {
@@ -104,7 +153,16 @@ export async function callLocalChat({
         const used = data?.usage?.total_tokens ? `, ${data.usage.total_tokens} tokens used` : '';
         throw new Error(`Empty chat completion (finish: ${choice.finish_reason || 'unknown'}${used})`);
       }
-      const structured_output = jsonSchema ? parseJsonObject(result) : null;
+      let structured_output = null;
+      if (jsonSchema) {
+        try {
+          structured_output = parseJsonObject(result);
+        } catch (err) {
+          // Say why: a cut-off answer (finish: length) and a malformed one need different fixes.
+          const tail = result.slice(-80).replace(/\s+/g, ' ');
+          throw new Error(`${err.message} (finish: ${choice.finish_reason || 'unknown'}, ${result.length} chars, ends "${tail}")`);
+        }
+      }
       const usage = data?.usage || {};
       return {
         result,
