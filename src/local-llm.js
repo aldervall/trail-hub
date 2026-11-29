@@ -5,7 +5,7 @@
  */
 
 const DEFAULT_CHAT = {
-  primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b' },
+  primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b-8k' },
   fallback: { baseUrl: 'http://10.10.0.14:13305/v1', model: 'Gemma-4-E2B-it-GGUF' },
   timeoutMs: 120_000,
 };
@@ -65,16 +65,26 @@ export async function callLocalChat({
       if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
       messages.push({ role: 'user', content: userPrompt });
 
+      // Gemma 4 is a thinking model: on a small context window the reasoning
+      // can use up the budget and leave `content` empty. Structured calls only
+      // need the JSON, so ask both servers (Ollama, Lemonade) to skip thinking.
+      const reasoningEffort = config?.ai?.localChat?.reasoningEffort ?? 'none';
+      const payload = { model: target.model, temperature, messages };
+      if (jsonSchema && reasoningEffort) payload.reasoning_effort = reasoningEffort;
       const r = await fetchImpl(endpoint, {
         method: 'POST',
         signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: target.model, temperature, messages }),
+        body: JSON.stringify(payload),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
-      const result = messageText(data?.choices?.[0]?.message?.content);
-      if (!result) throw new Error('Empty chat completion');
+      const choice = data?.choices?.[0] || {};
+      const result = messageText(choice.message?.content);
+      if (!result) {
+        const used = data?.usage?.total_tokens ? `, ${data.usage.total_tokens} tokens used` : '';
+        throw new Error(`Empty chat completion (finish: ${choice.finish_reason || 'unknown'}${used})`);
+      }
       const structured_output = jsonSchema ? parseJsonObject(result) : null;
       const usage = data?.usage || {};
       return {

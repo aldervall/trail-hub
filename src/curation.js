@@ -18,6 +18,10 @@ const DAY_MS = 86_400_000;
 const DISMISS_COOLDOWN_DAYS = 14;
 const STALE_MIN_AGE_DAYS = 90;
 const MAX_SEMANTIC_NOTES = 600;
+// Small local models run with 4–8k token windows; keep the notes block well
+// inside that (≈ 4 chars per token) so the answer always fits.
+const DEFAULT_PROMPT_CHARS = 9000;
+const MIN_BODY_CHARS = 240;
 
 const SUGGESTION_SCHEMA = {
   type: 'object',
@@ -62,15 +66,33 @@ export function curationSettings(config) {
     mergeThreshold: unit(c.mergeThreshold, 0.95),
     maxAutoPerPass: count(c.maxAutoPerPass, 5),
     maxLinksPerPass: count(c.maxLinksPerPass, 10),
+    promptChars: Math.max(2000, count(c.promptChars, DEFAULT_PROMPT_CHARS)),
   };
 }
 
-function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [] } = {}) {
+/** Fit the batch into the prompt budget: shorter excerpts first, then fewer notes. */
+function fitBatch(batch, promptChars) {
+  let notes = [...batch];
+  while (notes.length > 1) {
+    const perNote = Math.floor(promptChars / notes.length);
+    if (perNote >= MIN_BODY_CHARS + 120) break;
+    notes = notes.slice(0, -1);
+  }
+  const perNote = Math.floor(promptChars / Math.max(1, notes.length));
+  return {
+    notes,
+    bodyChars: (item) => Math.max(MIN_BODY_CHARS, Math.min(1400, perNote - String(item.title || '').length - 60)),
+  };
+}
+
+function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [], bodyChars = () => 1400 } = {}) {
   const notes = learnings
-    .map(
-      (item, index) =>
-        `${index + 1}. id=${item.id}\n   title: ${item.title}\n   body: ${String(item.body).slice(0, 1400)}`,
-    )
+    .map((item, index) => {
+      const body = String(item.body);
+      const limit = bodyChars(item);
+      const excerpt = body.length > limit ? `${body.slice(0, limit)} …(truncated)` : body;
+      return `${index + 1}. id=${item.id}\n   title: ${item.title}\n   body: ${excerpt}`;
+    })
     .join('\n');
   const systemPrompt = [
     `You improve the memory notes of the "${workspace.name}" workspace.`,
@@ -81,6 +103,7 @@ function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [] } = {})
   const prompt = [
     'Review these learnings for: sharper title/body wording, near-duplicates to merge, and clearly stale notes.',
     'For "sharpen", include the complete replacement title and body. Keep every fact, command and path.',
+    'Never "sharpen" a note whose body is marked …(truncated): you have not seen all of it.',
     'For "merge", include duplicate_of with the id of the canonical note to keep.',
     'For "stale", give a rationale; do not include new text.',
     'Only use learning ids from the list below.',
@@ -94,7 +117,7 @@ function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [] } = {})
           .map((r) => `- ${r.kind}: ${r.rationale}`)
           .join('\n')}`
       : '',
-    `Schema: ${JSON.stringify(SUGGESTION_SCHEMA)}`,
+    // callLocalChat appends the JSON schema once; repeating it here only costs tokens.
     '',
     notes,
   ]
@@ -390,10 +413,11 @@ export async function runCurationForWorkspace(
       (a, b) =>
         (cursor.get(a.id) || '').localeCompare(cursor.get(b.id) || '') || a.updated_at.localeCompare(b.updated_at),
     );
-  const batch = [...all.filter((item) => hinted.has(item.id)), ...rotated].slice(
+  const wanted = [...all.filter((item) => hinted.has(item.id)), ...rotated].slice(
     0,
     Math.max(settings.batchSize, hinted.size),
   );
+  const { notes: batch, bodyChars } = fitBatch(wanted, settings.promptChars);
   if (!batch.length) return { enabled: true, suggested: 0, inspected: 0, autoApplied: [], inspectedIds: [] };
 
   const avoid = db
@@ -403,7 +427,8 @@ export async function runCurationForWorkspace(
         ORDER BY updated_at DESC LIMIT 5`,
     )
     .all(workspace.id);
-  const { systemPrompt, prompt } = buildPrompt(workspace, batch, { mergeHints: hints, avoid });
+  const truncated = new Set(batch.filter((item) => String(item.body).length > bodyChars(item)).map((item) => item.id));
+  const { systemPrompt, prompt } = buildPrompt(workspace, batch, { mergeHints: hints, avoid, bodyChars });
   const result = await callLocalChat({ systemPrompt, prompt, jsonSchema: SUGGESTION_SCHEMA, config, fetchImpl });
   const parsed = result.structured_output || parseJsonObject(result.result);
   const suggestions = Array.isArray(parsed?.suggestions) ? parsed.suggestions : [];
@@ -423,6 +448,8 @@ export async function runCurationForWorkspace(
     const body = kind === 'sharpen' ? String(raw.body || '').trim() : '';
     const duplicateOf = kind === 'merge' ? String(raw.duplicate_of || '').trim() : '';
     if (kind === 'sharpen' && (!title || !body)) continue;
+    // A rewrite of a note the model only saw part of would drop the rest.
+    if (kind === 'sharpen' && truncated.has(learning.id)) continue;
     if (kind === 'sharpen' && title === learning.title && body === learning.body) continue;
     if (kind === 'merge' && (!duplicateOf || duplicateOf === learning.id || !inBatch.has(duplicateOf))) continue;
     const confidence = Math.min(1, Math.max(0, Number(raw.confidence)));

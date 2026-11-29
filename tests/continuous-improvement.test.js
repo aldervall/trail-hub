@@ -145,9 +145,11 @@ describe('Continuous improvement with self-hosted local AI', () => {
 
   it('falls back to Lemonade when Ollama fails', async () => {
     const seen = [];
+    const payloads = [];
     const chainFetch = async (url, init) => {
       const target = String(url);
       seen.push(target);
+      payloads.push(JSON.parse(init.body));
       if (target.includes('primary.test')) return json({ error: { message: 'offline' } }, 503);
       return json({
         choices: [{ message: { content: '```json\n{"ok":true}\n```' } }],
@@ -165,6 +167,8 @@ describe('Continuous improvement with self-hosted local AI', () => {
     assert.match(seen[1], /fallback\.test\/v1\/chat\/completions/);
     assert.deepEqual(result.structured_output, { ok: true });
     assert.equal(result.provider.model, 'Gemma-4-E2B-it-GGUF');
+    // JSON calls skip Gemma 4 thinking so a small context window still fits the answer.
+    assert.ok(payloads.every((p) => p.reasoning_effort === 'none'));
     assert.deepEqual(parseJsonObject('```json\n{"a":1}\n```'), { a: 1 });
   });
 
@@ -424,6 +428,29 @@ describe('Continuous improvement with self-hosted local AI', () => {
       const tools = rows.map((r) => r.tool);
       for (const tool of ['ai_embedding', 'ai_working', 'ai_link', 'ai_improvement_done']) assert.ok(tools.includes(tool), tool);
       assert.ok(rows.every((r) => r.actor_name === 'Local AI' && r.user_id === null));
+    });
+
+    it('keeps big projects inside the prompt budget and never rewrites a note it only saw part of', async () => {
+      const big = await makeWs('Budget Lab');
+      const long = note(big, 'Long frigate note', { body: `Frigate go2rtc restart notes. ${'Camera detail sentence. '.repeat(400)}` });
+      const short = note(big, 'Short frigate note', { body: 'Restart go2rtc after RTSP drops.' });
+      const config = { ...app.config, ai: { ...app.config.ai, curation: { ...app.config.ai.curation, promptChars: 2000 } } };
+      let prompt = '';
+      curationReply = (text) => {
+        prompt = text;
+        return {
+          suggestions: [
+            { kind: 'sharpen', learning_id: long.id, title: 'Long, sharper', body: 'Too short now', rationale: 'r', confidence: 0.99 },
+            { kind: 'sharpen', learning_id: short.id, title: 'Short frigate note, sharper', body: 'Restart go2rtc after an RTSP drop.', rationale: 'r', confidence: 0.99 },
+          ],
+        };
+      };
+      const result = await runCurationForWorkspace(app.db, config, big, { fetchImpl });
+      assert.ok(prompt.length < 6000, `prompt was ${prompt.length} chars`);
+      assert.match(prompt, /…\(truncated\)/);
+      assert.equal(prompt.match(/"properties":\{"suggestions"/g).length, 1, 'schema is sent once');
+      assert.deepEqual(result.autoApplied.map((a) => a.learning_id), [short.id]);
+      assert.equal(app.db.prepare('SELECT body FROM learnings WHERE id = ?').get(long.id).body.length > 5000, true);
     });
 
     it('refuses automatic rewrites that drop a number, flag, path or code span', () => {

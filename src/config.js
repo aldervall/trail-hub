@@ -36,13 +36,15 @@ export function loadConfig(env = process.env) {
   const localChat = {
     primary: {
       baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.7:11434/v1'),
-      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b').trim(),
+      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b-8k').trim(),
     },
     fallback: {
       baseUrl: trimUrl(env.LOCAL_LLM_FALLBACK_URL || 'http://10.10.0.14:13305/v1'),
       model: (env.LOCAL_LLM_FALLBACK_MODEL || 'Gemma-4-E2B-it-GGUF').trim(),
     },
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
+    // 'none' skips Gemma 4 thinking on JSON calls (empty answers on small windows); '' keeps it.
+    reasoningEffort: (env.LOCAL_LLM_REASONING_EFFORT ?? 'none').trim(),
   };
   const embeddings = {
     enabled: env.EMBEDDINGS_ENABLED !== '0' && env.EMBEDDINGS_ENABLED !== 'false',
@@ -65,6 +67,7 @@ export function loadConfig(env = process.env) {
     mergeThreshold: clamp01(env.CURATION_MERGE_THRESHOLD, 0.95),
     maxAutoPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_AUTO_PER_PASS || '5', 10) || 0),
     maxLinksPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_LINKS_PER_PASS || '10', 10) || 0),
+    promptChars: Math.max(2000, Number.parseInt(env.CURATION_PROMPT_CHARS || '9000', 10) || 9000),
   };
 
   return {
