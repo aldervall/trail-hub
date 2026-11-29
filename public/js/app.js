@@ -1545,11 +1545,24 @@ function openAiSuggestionsModal() {
         const failures = worker.consecutiveFailures
           ? ` · retrying (${worker.consecutiveFailures} failed)`
           : '';
+        const gh = status.github;
+        const githubEffort =
+          gh?.enabled
+            ? ` · GitHub: ${Math.round(gh.sweepIntervalMs / 60000)}m sweep ×${gh.sweepFilesPerPass} files, ` +
+              `${gh.maxPRsPerPass} PRs, ${gh.maxFixesPerDay} fixes/day`
+            : '';
         statusEl.textContent =
-          `Embeddings: ${status.embeddings.enabled ? status.embeddings.model : 'off'} · ` +
-          `Curation: ${status.curation.enabled ? `every ${Math.round(status.curation.intervalMs / 60000)} min` : 'off'} · ` +
-          `Chat: ${status.chat.primary.model} → ${status.chat.fallback.model}` +
-          lastPass + failures;
+          [
+            `Embeddings: ${status.embeddings.enabled ? status.embeddings.model : 'off'}`,
+            `Curation: ${status.curation.enabled ? `every ${Math.round(status.curation.intervalMs / 60000)} min` : 'off'}`,
+            status.curation.enabled
+              ? `${status.curation.batchSize} notes/pass, ≤${status.curation.maxAutoPerPass} edits, ≤${status.curation.maxLinksPerPass} links`
+              : '',
+            `Chat: ${status.chat.primary.model} → ${status.chat.fallback.model}`,
+          ]
+            .filter(Boolean)
+            .join(' · ') +
+          githubEffort + lastPass + failures;
 
         if (!suggestions.length) {
           listEl.innerHTML = '<div class="card muted">No pending suggestions. Run a pass to let the local model review your learnings.</div>';

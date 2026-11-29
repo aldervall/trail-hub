@@ -63,7 +63,7 @@ export function curationSettings(config) {
     batchSize: Math.max(1, count(c.batchSize, 20)),
     autoApply: c.autoApply !== false,
     autoConfidence: unit(c.autoConfidence, 0.9),
-    staleConfidence: Math.max(unit(c.autoConfidence, 0.9), 0.95),
+    staleConfidence: Math.max(unit(c.autoConfidence, 0.9), unit(c.staleConfidence, 0.95)),
     linkThreshold: unit(c.linkThreshold, 0.82),
     mergeThreshold: unit(c.mergeThreshold, 0.95),
     maxAutoPerPass: count(c.maxAutoPerPass, 5),

@@ -1015,7 +1015,30 @@ export async function handleApiRequest(
             enabled: Boolean(config.ai?.curation?.enabled),
             intervalMs: Number(config.ai?.curation?.intervalMs || 0),
             retryMs: Number(config.ai?.curation?.retryMs || 300000),
+            batchSize: Number(config.ai?.curation?.batchSize || 20),
+            promptChars: Number(config.ai?.curation?.promptChars || 9000),
+            autoApply: config.ai?.curation?.autoApply !== false,
+            autoConfidence: Number(config.ai?.curation?.autoConfidence || 0.9),
+            staleConfidence: Number(config.ai?.curation?.staleConfidence || 0.95),
+            linkThreshold: Number(config.ai?.curation?.linkThreshold || 0.82),
+            maxAutoPerPass: Number(config.ai?.curation?.maxAutoPerPass ?? 5),
+            maxLinksPerPass: Number(config.ai?.curation?.maxLinksPerPass ?? 10),
           },
+          github: config.github
+            ? {
+                enabled: Boolean(config.github.enabled),
+                maxPRsPerPass: Number(config.github.maxPRsPerPass ?? 3),
+                maxAutoIssuesPerPR: Number(config.github.maxAutoIssuesPerPR ?? 2),
+                maxInlineComments: Number(config.github.maxInlineComments ?? 5),
+                maxIssuesPerDay: Number(config.github.maxIssuesPerDay ?? 2),
+                sweepFilesPerPass: Number(config.github.sweepFilesPerPass ?? 5),
+                sweepIntervalMs: Number(config.github.sweepIntervalMs ?? 3_600_000),
+                autoFix: config.github.autoFix !== false,
+                fixConfidence: Number(config.github.fixConfidence ?? 0.9),
+                maxFixesPerPass: Number(config.github.maxFixesPerPass ?? 3),
+                maxFixesPerDay: Number(config.github.maxFixesPerDay ?? 1),
+              }
+            : null,
           worker: improvements?.status?.() || null,
           chat: {
             primary: {

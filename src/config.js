@@ -63,6 +63,7 @@ export function loadConfig(env = process.env) {
     // High-confidence changes are applied automatically (and can be undone).
     autoApply: env.CURATION_AUTO_APPLY !== '0' && env.CURATION_AUTO_APPLY !== 'false',
     autoConfidence: clamp01(env.CURATION_AUTO_CONFIDENCE, 0.9),
+    staleConfidence: clamp01(env.CURATION_STALE_CONFIDENCE, 0.95),
     linkThreshold: clamp01(env.CURATION_LINK_THRESHOLD, 0.82),
     mergeThreshold: clamp01(env.CURATION_MERGE_THRESHOLD, 0.95),
     maxAutoPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_AUTO_PER_PASS || '5', 10) || 0),
@@ -96,10 +97,14 @@ export function loadConfig(env = process.env) {
     autoIssue: env.GITHUB_AUTO_ISSUE !== '0' && env.GITHUB_AUTO_ISSUE !== 'false',
     maxInlineComments: Math.max(0, Number.parseInt(env.GITHUB_MAX_INLINE_COMMENTS || '5', 10) || 0),
     maxIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_ISSUES_PER_DAY || '2', 10) || 0),
+    maxAutoIssuesPerPR: Math.max(0, Number.parseInt(env.GITHUB_MAX_AUTO_ISSUES_PER_PR || '2', 10) || 2),
+    maxPRsPerPass: Math.max(1, Number.parseInt(env.GITHUB_MAX_PRS_PER_PASS || '3', 10) || 3),
     sweepFilesPerPass: Math.max(0, Number.parseInt(env.GITHUB_SWEEP_FILES_PER_PASS || '5', 10) || 0),
+    sweepIntervalMs: Math.max(60_000, Number.parseInt(env.GITHUB_SWEEP_INTERVAL_MS || String(60 * 60_000), 10) || 60 * 60_000),
     // High-confidence local-AI issues can be fixed in a branch + PR. Never on default.
     autoFix: env.GITHUB_AUTO_FIX !== '0' && env.GITHUB_AUTO_FIX !== 'false',
     fixConfidence: clamp01(env.GITHUB_FIX_CONFIDENCE, 0.9),
+    maxFixesPerPass: Math.max(1, Number.parseInt(env.GITHUB_MAX_FIXES_PER_PASS || '3', 10) || 3),
     maxFixesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_FIXES_PER_DAY || '1', 10) || 0),
     // Who gets @mentioned on fixes/handoffs. Comma- or space-separated handles
     // are allowed; an empty value falls back to the repository owner.

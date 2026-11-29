@@ -4,11 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
+import { loadConfig } from '../src/config.js';
 import { createLearning, listLearnings } from '../src/memory.js';
 import { callLocalChat, parseJsonObject } from '../src/local-llm.js';
 import { embedTexts, indexLearnings, rankLearningsSemantic } from '../src/embeddings.js';
 import {
   applyLearningSuggestion,
+  curationSettings,
   createImprovementWorker,
   dismissLearningSuggestion,
   listSuggestions,
@@ -210,6 +212,10 @@ describe('Continuous improvement with self-hosted local AI', () => {
     assert.equal(status.embeddings.model, 'snowflake-arctic-embed2:latest');
     assert.equal(status.chat.primary.model, 'gemma4:e2b');
     assert.equal(status.chat.fallback.model, 'Gemma-4-E2B-it-GGUF');
+    assert.equal(status.curation.batchSize, 20);
+    assert.equal(status.curation.promptChars, 9000);
+    assert.equal(status.github.maxPRsPerPass, 3);
+    assert.equal(status.github.sweepIntervalMs, 3_600_000);
 
     const search = await (
       await fetch(`${base}/api/v1/workspaces/${ws.slug}/learnings?q=guide`, { headers: { cookie } })
@@ -493,6 +499,29 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.ok(ai.totals.improved >= 1, 'auto-applied sharpen/merge count');
       assert.ok(ai.totals.improvedPct > 0 && ai.totals.improvedPct <= 100);
       assert.ok(ai.totals.reviewedPct > 0 && ai.totals.reviewedPct <= 100);
+    });
+
+    it('reads higher-effort curation settings from the environment', () => {
+      const settings = curationSettings(
+        loadConfig({
+          CURATION_BATCH_SIZE: '50',
+          CURATION_PROMPT_CHARS: '16000',
+          CURATION_AUTO_CONFIDENCE: '0.85',
+          CURATION_STALE_CONFIDENCE: '0.90',
+          CURATION_LINK_THRESHOLD: '0.75',
+          CURATION_MERGE_THRESHOLD: '0.92',
+          CURATION_MAX_AUTO_PER_PASS: '10',
+          CURATION_MAX_LINKS_PER_PASS: '20',
+        }),
+      );
+      assert.equal(settings.batchSize, 50);
+      assert.equal(settings.promptChars, 16000);
+      assert.equal(settings.autoConfidence, 0.85);
+      assert.equal(settings.staleConfidence, 0.9);
+      assert.equal(settings.linkThreshold, 0.75);
+      assert.equal(settings.mergeThreshold, 0.92);
+      assert.equal(settings.maxAutoPerPass, 10);
+      assert.equal(settings.maxLinksPerPass, 20);
     });
   });
 });

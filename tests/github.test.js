@@ -8,6 +8,7 @@ import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
 import { commentableLines, mentionFor } from '../src/github-review.js';
+import { loadConfig } from '../src/config.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -379,5 +380,24 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
   it('maps patch hunks to the lines GitHub accepts comments on', () => {
     const lines = commentableLines('@@ -10,3 +20,4 @@\n ctx\n-old\n+new\n+added\n ctx2');
     assert.deepEqual([...lines], [20, 21, 22, 23]);
+  });
+
+  it('reads GitHub effort limits from the environment', () => {
+    const defaults = loadConfig({});
+    assert.equal(defaults.github.maxPRsPerPass, 3);
+    assert.equal(defaults.github.maxAutoIssuesPerPR, 2);
+    assert.equal(defaults.github.sweepIntervalMs, 3_600_000);
+    assert.equal(defaults.github.maxFixesPerPass, 3);
+
+    const cfg = loadConfig({
+      GITHUB_MAX_PRS_PER_PASS: '6',
+      GITHUB_MAX_AUTO_ISSUES_PER_PR: '3',
+      GITHUB_SWEEP_INTERVAL_MS: '900000',
+      GITHUB_MAX_FIXES_PER_PASS: '5',
+    });
+    assert.equal(cfg.github.maxPRsPerPass, 6);
+    assert.equal(cfg.github.maxAutoIssuesPerPR, 3);
+    assert.equal(cfg.github.sweepIntervalMs, 900_000);
+    assert.equal(cfg.github.maxFixesPerPass, 5);
   });
 });

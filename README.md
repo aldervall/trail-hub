@@ -116,6 +116,31 @@ https://trail.aldervall.se/mcp?workspace=your-project-slug
 
 ---
 
+## Local AI effort
+
+The continuous-improvement worker is tuned through `.env` (no code changes
+needed). Defaults are conservative; these are the higher-effort values used on
+the production hub:
+
+```bash
+EMBEDDINGS_INTERVAL_MS=120000       # vector refresh every 2 min
+CURATION_INTERVAL_MS=900000         # memory pass every 15 min
+CURATION_BATCH_SIZE=50              # notes reviewed per project per pass
+CURATION_PROMPT_CHARS=16000         # note text budget for the local model
+CURATION_AUTO_CONFIDENCE=0.85       # auto sharpen/merge threshold
+CURATION_STALE_CONFIDENCE=0.90      # auto archive threshold
+CURATION_LINK_THRESHOLD=0.75        # cosine similarity for auto links
+CURATION_MERGE_THRESHOLD=0.92       # cosine similarity for merge candidates
+CURATION_MAX_AUTO_PER_PASS=10       # auto edits per project per pass
+CURATION_MAX_LINKS_PER_PASS=20      # auto links per project per pass
+```
+
+Every automatic change is recorded in the activity feed and can be undone from
+the web UI. The effective settings are shown in the **Local AI** status line and
+at `GET /api/v1/workspaces/:slug/curation/status`.
+
+---
+
 ## GitHub & Tools for the Local AI
 
 Each project has a **GitHub & Tools** tab. There the local AI (the self-hosted
@@ -147,8 +172,15 @@ GITHUB_WEBHOOK_SECRET=…
 # Optional: how the local AI handles its own `trail-local-ai` issues
 GITHUB_AUTO_ISSUE=1               # set to 0 to stop auto-opening issues
 GITHUB_MENTION=@aldervall,@skogix  # comma/space separated; default: repo owner
+GITHUB_MAX_INLINE_COMMENTS=5      # inline review comments per PR
+GITHUB_MAX_AUTO_ISSUES_PER_PR=2   # issues from one PR review
+GITHUB_MAX_ISSUES_PER_DAY=2       # issues per repo per day
+GITHUB_MAX_PRS_PER_PASS=3         # PRs reviewed per worker pass
+GITHUB_SWEEP_FILES_PER_PASS=5     # files audited per swept repo
+GITHUB_SWEEP_INTERVAL_MS=3600000  # 1h; min 60000
 GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
 GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
+GITHUB_MAX_FIXES_PER_PASS=3       # issues attempted per worker pass
 GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
 ```
 
@@ -162,24 +194,27 @@ GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
   pushes to the default branch. The review contains:
   - a summary,
   - any team memories the change may break (from `check_diff`),
-  - inline comments, only for findings with confidence ≥ 0.85 and medium or
-    high severity, at most 5 per PR.
+  - inline comments, only for findings with confidence ≥
+    `GITHUB_REVIEW_CONFIDENCE` and medium or high severity, capped by
+    `GITHUB_MAX_INLINE_COMMENTS`.
 
   Confident, high-severity findings that could not be placed inline are opened
-  as labelled GitHub issues automatically (up to 2 per PR and
-  `GITHUB_MAX_ISSUES_PER_DAY` per repo). Lower-confidence findings wait in the
-  tab for a person to check. Set `GITHUB_AUTO_ISSUE=0` to turn this off.
-- **File sweep.** This is off by default and switched on per repo. Every hour
-  the AI reads a few files in rotation. It opens a `trail-local-ai` issue only
-  when a finding is high severity with confidence ≥ 0.9, and at most 2 per repo
-  per day. It never reopens a finding.
+  as labelled GitHub issues automatically (up to `GITHUB_MAX_AUTO_ISSUES_PER_PR`
+  per review and `GITHUB_MAX_ISSUES_PER_DAY` per repo). Lower-confidence
+  findings wait in the tab for a person to check. Set `GITHUB_AUTO_ISSUE=0` to
+  turn this off.
+- **File sweep.** This is off by default and switched on per repo. Every
+  `GITHUB_SWEEP_INTERVAL_MS` the AI reads `GITHUB_SWEEP_FILES_PER_PASS` files in
+  rotation. It opens a `trail-local-ai` issue only when a finding is high
+  severity with confidence ≥ `GITHUB_ISSUE_CONFIDENCE`, capped by
+  `GITHUB_MAX_ISSUES_PER_DAY`. It never reopens a finding.
 - **Fixing its own issues.** Open issues labelled `trail-local-ai` are attempted
   on each pass (per-repo **Auto-fix AI issues** toggle in the tab). The local AI
   reads the affected files and memories; if it is confident it writes complete
   replacement files to a new `trail-local-ai/issue-*` branch and opens a PR that
-  says `Fixes #N`. It never commits to the default branch, and caps PRs with
-  `GITHUB_MAX_FIXES_PER_DAY`. Every patch is checked against always-follow rules
-  before any file is written.
+  says `Fixes #N`. It never commits to the default branch, and caps work with
+  `GITHUB_MAX_FIXES_PER_PASS` and `GITHUB_MAX_FIXES_PER_DAY`. Every patch is
+  checked against always-follow rules before any file is written.
 - **Handoff.** When the local AI cannot solve such an issue safely, it comments
   on the issue with a ready-to-run handoff prompt for Claude Code or Antigravity
   CLI. Both fix PRs and handoffs @mention everyone in `GITHUB_MENTION`
