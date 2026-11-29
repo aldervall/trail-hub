@@ -93,6 +93,7 @@ export function loadConfig(env = process.env) {
     webUrl: trimUrl(env.GITHUB_WEB_URL || 'https://github.com'),
     reviewConfidence: clamp01(env.GITHUB_REVIEW_CONFIDENCE, 0.85),
     issueConfidence: clamp01(env.GITHUB_ISSUE_CONFIDENCE, 0.9),
+    autoIssue: env.GITHUB_AUTO_ISSUE !== '0' && env.GITHUB_AUTO_ISSUE !== 'false',
     maxInlineComments: Math.max(0, Number.parseInt(env.GITHUB_MAX_INLINE_COMMENTS || '5', 10) || 0),
     maxIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_ISSUES_PER_DAY || '2', 10) || 0),
     sweepFilesPerPass: Math.max(0, Number.parseInt(env.GITHUB_SWEEP_FILES_PER_PASS || '5', 10) || 0),

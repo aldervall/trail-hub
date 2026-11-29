@@ -138,6 +138,7 @@ GITHUB_APP_PRIVATE_KEY_PATH=/data/github-app.pem   # or GITHUB_APP_PRIVATE_KEY="
 GITHUB_WEBHOOK_SECRET=…
 
 # Optional: how the local AI handles its own `trail-local-ai` issues
+GITHUB_AUTO_ISSUE=1               # set to 0 to stop auto-opening issues
 GITHUB_MENTION=@aldervall,@skogix  # comma/space separated; default: repo owner
 GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
 GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
@@ -157,7 +158,10 @@ GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
   - inline comments, only for findings with confidence ≥ 0.85 and medium or
     high severity, at most 5 per PR.
 
-  Lower-confidence findings wait in the tab for a person to check.
+  Confident, high-severity findings that could not be placed inline are opened
+  as labelled GitHub issues automatically (up to 2 per PR and
+  `GITHUB_MAX_ISSUES_PER_DAY` per repo). Lower-confidence findings wait in the
+  tab for a person to check. Set `GITHUB_AUTO_ISSUE=0` to turn this off.
 - **File sweep.** This is off by default and switched on per repo. Every hour
   the AI reads a few files in rotation. It opens a `trail-local-ai` issue only
   when a finding is high severity with confidence ≥ 0.9, and at most 2 per repo

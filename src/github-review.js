@@ -18,6 +18,7 @@ const FILE_BUDGET = 9000;
 const MAX_FILE_BYTES = 40_000;
 const MAX_PRS_PER_PASS = 3;
 const MAX_FIXES_PER_PASS = 3;
+const MAX_AUTO_ISSUES_PER_PR = 2;
 const MAX_PATCH_FILES = 2;
 const FIX_FILE_BUDGET = 7000;
 const SWEEP_INTERVAL_MS = 60 * 60_000;
@@ -294,7 +295,7 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
       guard.conflicts.length
         ? `**Team memories this change may conflict with:**\n${guard.conflicts.map((c) => `- ${c.title}`).join('\n')}`
         : '',
-      inline.length ? '' : findings.length ? '_No finding was confident enough to comment on inline; the rest is in Trail Hub for a person to check._' : '',
+      inline.length ? '' : findings.length ? '_Findings not commented inline are tracked in Trail Hub and may be opened as GitHub issues._' : '',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -312,11 +313,39 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
     const url = review?.html_url || pr.html_url || '';
     saveFinding(ws, repo, 'pr_summary', `pr#${number}@${headSha}`, { title: pr.title, body: String(output?.summary || ''), severity: 'low' }, summaryHash, 'posted', url);
     const inlineSet = new Set(inline);
+    const savedIds = new Map();
     for (const f of findings) {
-      saveFinding(ws, repo, 'pr_review', `pr#${number}@${headSha}`, f, sha('pr_review', repo, number, headSha, f.path, f.title), inlineSet.has(f) ? 'posted' : 'pending', inlineSet.has(f) ? url : '');
+      const id = saveFinding(ws, repo, 'pr_review', `pr#${number}@${headSha}`, f, sha('pr_review', repo, number, headSha, f.path, f.title), inlineSet.has(f) ? 'posted' : 'pending', inlineSet.has(f) ? url : '');
+      if (id) savedIds.set(f, id);
     }
+
+    // Confident findings that could not be commented inline become issues.
+    let opened = 0;
+    if (gh.autoIssue !== false) {
+      let openTitles = null;
+      const postedToday = issuesToday(repo);
+      for (const f of findings) {
+        if (opened >= MAX_AUTO_ISSUES_PER_PR || postedToday + opened >= (gh.maxIssuesPerDay ?? 2)) break;
+        if (inlineSet.has(f) || f.severity !== 'high' || f.confidence < (gh.issueConfidence ?? 0.9)) continue;
+        const id = savedIds.get(f);
+        if (!id) continue;
+        if (!openTitles) {
+          openTitles = new Set(
+            ((await client.listIssues(repoRow.installation_id, repo, { labels: ISSUE_LABEL, state: 'all' }).catch(() => [])) || []).map((i) =>
+              String(i.title || '').toLowerCase(),
+            ),
+          );
+        }
+        const title = `[local ai] ${f.title}`.toLowerCase();
+        if (openTitles.has(title)) continue;
+        await openIssue(ws, repoRow, id, f);
+        openTitles.add(title);
+        opened += 1;
+      }
+    }
+
     count('reviewed', 1);
-    publish(ws, 'ai_github_review', `Reviewed ${repo}#${number}: ${inline.length} comment(s), ${findings.length - inline.length} to check`, {
+    publish(ws, 'ai_github_review', `Reviewed ${repo}#${number}: ${inline.length} comment(s), ${opened} issue(s), ${findings.length - inline.length - opened} to check`, {
       nodeIds: memNodes(ws, repo, guard.conflicts.map((c) => c.learning_id)),
       meta: {
         repo,
@@ -324,18 +353,21 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
         url,
         comments: inline.length,
         findings: findings.length,
+        opened,
         toolCalls: toolCalls.length,
         files: [...patches.keys()].slice(0, 5),
         path: inline[0] ? `${inline[0].path}:${inline[0].line}` : [...patches.keys()][0] || '',
       },
     });
-    return { reviewed: true, comments: inline.length, findings: findings.length, url };
+    return { reviewed: true, comments: inline.length, findings: findings.length, opened, url };
   }
 
   function issuesToday(repo) {
     const since = new Date(Date.now() - 86_400_000).toISOString();
     return db
-      .prepare("SELECT COUNT(*) AS c FROM github_findings WHERE repo = ? AND kind = 'sweep' AND status = 'posted' AND updated_at >= ?")
+      .prepare(
+        "SELECT COUNT(*) AS c FROM github_findings WHERE repo = ? AND kind IN ('sweep', 'pr_review') AND status = 'posted' AND github_url LIKE '%/issues/%' AND github_url NOT LIKE '%/comments%' AND updated_at >= ?",
+      )
       .get(repo, since).c;
   }
 
@@ -419,6 +451,7 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
         const duplicate = openTitles.has(`[local ai] ${f.title}`.toLowerCase());
         if (
           !duplicate &&
+          gh.autoIssue !== false &&
           f.severity === 'high' &&
           f.confidence >= gh.issueConfidence &&
           issuesToday(repoRow.full_name) < (gh.maxIssuesPerDay ?? 2)

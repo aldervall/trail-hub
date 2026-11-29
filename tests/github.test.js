@@ -97,6 +97,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
           findings: [
             { path: 'src/parse.js', line: 2, severity: 'high', title: 'eval on user input', body: 'eval runs attacker-controlled code.', confidence: 0.95 },
             { path: 'src/parse.js', line: 3, severity: 'medium', title: 'Unclear name', body: 'b is vague.', confidence: 0.5 },
+            { path: 'src/parse.js', line: 99, severity: 'high', title: 'Unbounded parse recursion', body: 'Recursive parser has no depth limit.', confidence: 0.95 },
             { path: 'not/in/diff.js', line: 1, severity: 'high', title: 'Invented', body: 'Not part of the PR.', confidence: 0.99 },
           ],
         };
@@ -291,8 +292,16 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.match(review.body, /Never use eval/, 'team rule from checkDiffAgainstMemories is cited');
     assert.deepEqual(review.comments.map((c) => [c.path, c.line]), [['src/parse.js', 2]]);
 
-    const pending = app.db.prepare("SELECT title, status FROM github_findings WHERE kind = 'pr_review' ORDER BY title").all();
-    assert.deepEqual(pending.map((r) => [r.title, r.status]), [['Unclear name', 'pending'], ['eval on user input', 'posted']]);
+    const findings = app.db.prepare("SELECT title, status, github_url FROM github_findings WHERE kind = 'pr_review' ORDER BY title").all();
+    assert.deepEqual(findings.map((r) => [r.title, r.status]), [
+      ['Unbounded parse recursion', 'posted'],
+      ['Unclear name', 'pending'],
+      ['eval on user input', 'posted'],
+    ]);
+    assert.equal(issues.length, 1, 'a confident non-inline finding opens an issue');
+    assert.equal(issues[0].title, '[local AI] Unbounded parse recursion');
+    assert.deepEqual(issues[0].labels, ['trail-local-ai']);
+    assert.match(findings.find((r) => r.title === 'Unbounded parse recursion').github_url, /issues\/1/);
     assert.ok(chats.some((c) => c.messages.some((m) => m.role === 'tool' && m.name === 'search_memories')), 'the model used a tool');
     const events = app.db.prepare("SELECT tool FROM memory_events WHERE workspace_id = ? AND tool LIKE 'ai_%'").all(ws.id).map((r) => r.tool);
     assert.ok(events.includes('ai_github_review') && events.includes('ai_tool'));
@@ -309,15 +318,17 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       body: JSON.stringify({ full_name: 'acme/widget', sweep: true }),
     });
     assert.equal(patch.status, 200);
+    const before = issues.length;
     await runGithubPass();
-    assert.equal(issues.length, 1);
-    assert.equal(issues[0].title, '[local AI] SQL built from user input');
-    assert.deepEqual(issues[0].labels, ['trail-local-ai']);
+    assert.equal(issues.length, before + 1);
+    const sweepIssue = issues[issues.length - 1];
+    assert.equal(sweepIssue.title, '[local AI] SQL built from user input');
+    assert.deepEqual(sweepIssue.labels, ['trail-local-ai']);
     const finding = app.db.prepare("SELECT status, github_url, path FROM github_findings WHERE kind = 'sweep'").get();
-    assert.deepEqual({ ...finding }, { status: 'posted', github_url: 'https://github.test/acme/widget/issues/1', path: 'src/db.js' });
+    assert.deepEqual({ ...finding }, { status: 'posted', github_url: 'https://github.test/acme/widget/issues/2', path: 'src/db.js' });
 
     await runGithubPass();
-    assert.equal(issues.length, 1, 'sweep waits an hour and never repeats a finding');
+    assert.equal(issues.length, before + 1, 'sweep waits an hour and never repeats a finding');
   });
 
   it('fixes confident AI issues in a branch + PR and hands off the rest with an @mention', async () => {
