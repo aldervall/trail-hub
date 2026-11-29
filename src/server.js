@@ -9,6 +9,7 @@ import { createMcpHandler } from './mcp.js';
 import { createOidcHandler } from './oidc.js';
 import { createLiveHub } from './live.js';
 import { handleCliRequest } from './cli-api.js';
+import { createLlmHandler } from './llm-api.js';
 import { sendJson, sendText, serveStaticFile } from './http-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +29,7 @@ export function createApp(overrides = {}) {
   const liveHub = createLiveHub(db);
   const handleMcp = createMcpHandler(db, config, liveHub);
   const oidcHandler = createOidcHandler(db, config, overrides.fetchImpl || fetch);
+  const handleLlm = createLlmHandler(db, config, overrides.llm || {});
   const startedAt = Date.now();
 
   const server = createServer(async (req, res) => {
@@ -64,6 +66,11 @@ export function createApp(overrides = {}) {
     // Trail CLI API (trail login / workspace add / sync)
     if (path.startsWith('/api/cli/')) {
       return handleCliRequest(db, config, req, res, url);
+    }
+
+    // Shared OpenAI-compatible LLM (Claude Code in this container) for trail build --deep
+    if (path.startsWith('/api/llm/')) {
+      return handleLlm(req, res, url);
     }
 
     // REST API

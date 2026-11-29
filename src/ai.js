@@ -301,17 +301,20 @@ function flattenTurns(turns) {
  * One headless `claude -p` call. The prompt goes on stdin (deck JSON can be past
  * the 128 KB argv limit); no tools, MCP, slash commands or saved sessions.
  * Auth: `token` (from `claude setup-token`) or CLAUDE_CODE_OAUTH_TOKEN in the env.
+ * `json: true` resolves with Claude Code's JSON result (`result`, `usage`, and
+ * `structured_output` when `jsonSchema` is given) instead of plain text.
  */
-export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, bin }) {
+export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, bin, json = false, jsonSchema = null }) {
   return new Promise((resolve, reject) => {
     const args = [
       '-p',
-      '--output-format', 'text',
+      '--output-format', json || jsonSchema ? 'json' : 'text',
       '--tools', '',
       '--strict-mcp-config',
       '--disable-slash-commands',
       '--no-session-persistence',
     ];
+    if (jsonSchema) args.push('--json-schema', JSON.stringify(jsonSchema));
     if (systemPrompt) args.push('--system-prompt', systemPrompt);
     if (model && model !== 'default') args.push('--model', model);
     const env = { ...process.env, DISABLE_AUTOUPDATER: '1' };
@@ -345,6 +348,15 @@ export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, 
         const e = new Error('aborted');
         e.name = 'AbortError';
         reject(e);
+      } else if (json || jsonSchema) {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(out);
+        } catch {
+          /* not JSON: report the CLI's own words below */
+        }
+        if (parsed && !parsed.is_error && code === 0) resolve(parsed);
+        else reject(new Error(String(parsed?.result || err || out || `claude exited with code ${code}`).trim().slice(0, 600)));
       } else if (code !== 0) {
         reject(new Error((err || out || `claude exited with code ${code}`).trim().slice(0, 600)));
       } else {
