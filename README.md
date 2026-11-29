@@ -109,6 +109,73 @@ The first Zitadel user who signs in automatically becomes an `admin` with a star
 
 ---
 
+## GitHub & Tools for the Local AI
+
+Each project has a **GitHub & Tools** tab. There the local AI (the self-hosted
+Gemma chain) can be given access to GitHub repositories and to MCP servers.
+
+### Create the GitHub App (once per hub)
+
+1. On GitHub, go to **Settings → Developer settings → GitHub Apps → New GitHub App**.
+   You can create it on your user account or on an organization.
+2. Fill in these fields:
+   - **Homepage URL:** `https://trail.aldervall.se`
+   - **Setup URL:** `https://trail.aldervall.se/api/v1/github/setup`. Tick *Redirect on update*.
+   - **Webhook URL:** `https://trail.aldervall.se/api/github/webhook`
+   - **Webhook secret:** a long random string. It becomes `GITHUB_WEBHOOK_SECRET`.
+3. Set these **repository permissions**:
+   - Metadata: Read
+   - Contents: Read
+   - Pull requests: Read & write
+   - Issues: Read & write
+4. Subscribe to these **events:** Pull request, Installation, Installation repositories.
+5. Under *Private keys*, choose **Generate a private key**. Then put the following in `.env` on the hub:
+
+```bash
+GITHUB_APP_ID=123456
+GITHUB_APP_SLUG=trail-local-ai          # from the app's public URL
+GITHUB_APP_PRIVATE_KEY_PATH=/data/github-app.pem   # or GITHUB_APP_PRIVATE_KEY="-----BEGIN…"
+GITHUB_WEBHOOK_SECRET=…
+```
+
+6. Restart with `docker compose up -d`. A project's admin or owner can now press
+   **Connect GitHub** and choose which repositories that project may see.
+
+### What the local AI does in a repository
+
+- **Pull requests.** Each open PR gets one review per head commit. It is always
+  a plain *comment* review: the AI never approves, blocks or pushes code. The
+  review contains:
+  - a summary,
+  - any team memories the change may break (from `check_diff`),
+  - inline comments, only for findings with confidence ≥ 0.85 and medium or
+    high severity, at most 5 per PR.
+
+  Lower-confidence findings wait in the tab for a person to check.
+- **File sweep.** This is off by default and switched on per repo. Every hour
+  the AI reads a few files in rotation. It opens a `trail-local-ai` issue only
+  when a finding is high severity with confidence ≥ 0.9, and at most 2 per repo
+  per day. It never reopens a finding.
+- **Memories.** When a PR the AI reviewed is merged, the AI may propose one team
+  memory from it. The memory is saved as *held* until someone accepts it.
+
+### MCP servers per project
+
+- **Remote servers (Streamable HTTP).** Admins and project owners can add these.
+  You give a URL and optional headers. The headers are stored encrypted.
+- **npx servers (stdio).** Only admins can add these, because they run
+  third-party code inside the hub container. The package must have an exact
+  version, e.g. `@scope/server@1.2.3`. The process gets only `PATH`, an isolated
+  `HOME` under `/data/mcp/<id>` and the environment you set for it, never the
+  hub's own secrets.
+- **Which tools the AI may use.** Only tools that declare themselves read-only
+  are allowed by default. Switch others on per tool. A *skill* memory can
+  recommend tools with tags like `tool:mcp__<server>__<tool>`. When that skill
+  matches a task, the AI is steered to those tools.
+
+All of this shows up live on the TV: `AI REVIEW`, `AI ISSUE`, `AI SWEEP` and
+`AI TOOL` events, plus a *PRs* counter in the LOCAL AI panel.
+
 ## Import Existing `.trail/learnings/` Repositories
 
 Pull all existing `.trail/learnings/*.md` files from `/opt` (or any project directory) into Trail Hub — safe to re-run anytime (deduplicated by title):

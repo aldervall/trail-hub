@@ -61,6 +61,10 @@ const TOOL_COLORS = {
   ai_sharpen: '#a78bfa',
   ai_merge: '#e879f9',
   ai_stale: '#94a3b8',
+  ai_github_review: '#d946ef',
+  ai_github_issue: '#f472b6',
+  ai_github_finding: '#c084fc',
+  ai_tool: '#818cf8',
 };
 
 function roundRectPath(ctx, x, y, w, h, r) {

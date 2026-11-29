@@ -66,6 +66,7 @@
         <button class="nav-tab" data-tab="memories">Memories & Skills</button>
         <button class="nav-tab" data-tab="brand">Brand Kit</button>
         <button class="nav-tab" data-tab="slides">Slide Studio</button>
+        <button class="nav-tab" data-tab="integrations">GitHub & Tools</button>
         <button class="nav-tab" data-tab="connect">Connect & Access</button>
       </nav>
 
@@ -415,6 +416,43 @@
         </div>
       </section>
 
+      <!-- TAB: GITHUB & TOOLS (local AI integrations per project) -->
+      <section id="tab-integrations" class="tab-panel">
+        <div class="connect-grid">
+          <div class="card stack">
+            <div class="row between">
+              <div>
+                <h3>GitHub</h3>
+                <p class="muted sm">The local AI reviews pull requests with a comment (it never approves, blocks or pushes code) and can sweep files for bugs.</p>
+              </div>
+              <div id="ghActions" class="row gap-xs"></div>
+            </div>
+            <div id="ghRepos" class="stack xs"></div>
+            <div class="row between">
+              <h4 class="sm">Findings</h4>
+              <select id="ghFindingFilter" class="input sm">
+                <option value="pending">To check</option>
+                <option value="posted">Posted to GitHub</option>
+                <option value="dismissed">Dismissed</option>
+                <option value="all">All</option>
+              </select>
+            </div>
+            <div id="ghFindings" class="stack xs"></div>
+          </div>
+
+          <div class="card stack">
+            <div class="row between">
+              <div>
+                <h3>MCP servers</h3>
+                <p class="muted sm">Tools the local AI may use on this project. Only read-only tools are allowed until you switch others on.</p>
+              </div>
+              <button id="mcpAddBtn" class="btn primary sm">Install MCP server</button>
+            </div>
+            <div id="mcpServers" class="stack xs"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- TAB 5: CONNECT & ACCESS -->
       <section id="tab-connect" class="tab-panel">
         <div class="connect-grid">
@@ -529,6 +567,6 @@
 
   <div id="toast" class="toast" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261129j"></script>
+  <script type="module" src="/js/app.js?v=20261129k"></script>
 </body>
 </html>

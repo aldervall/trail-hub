@@ -532,6 +532,21 @@ button.chat-change-item:hover { border-color: var(--cyan); background: rgba(6, 1
 }
 .token-row .pill { margin-left: 6px; vertical-align: middle; }
 
+/* GitHub & Tools */
+.int-row {
+  background: #0a1623; border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+}
+.int-row-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.int-row-head b { word-break: break-all; }
+.int-flags { display: flex; gap: 6px; flex-wrap: wrap; }
+.int-tools { display: flex; gap: 6px; flex-wrap: wrap; }
+.sev-high { color: #fca5a5; }
+.sev-medium { color: #fcd34d; }
+.sev-low { color: #94a3b8; }
+.status-ok { color: #86efac; }
+.status-error { color: #fca5a5; }
+
 /* Modal & Toast */
 .modal-backdrop {
   position: fixed; inset: 0; background: rgba(2, 8, 14, 0.72);

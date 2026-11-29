@@ -592,7 +592,11 @@ a:focus-visible {
 .tv-badge.ai_link,
 .tv-badge.ai_sharpen,
 .tv-badge.ai_merge,
-.tv-badge.ai_stale {
+.tv-badge.ai_stale,
+.tv-badge.ai_github_review,
+.tv-badge.ai_github_issue,
+.tv-badge.ai_github_finding,
+.tv-badge.ai_tool {
   background: rgba(167, 139, 250, 0.22);
   color: #ddd6fe;
   border-color: rgba(167, 139, 250, 0.45);
@@ -735,7 +739,7 @@ a:focus-visible {
 
 .tv-ai-counters {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
 }
 

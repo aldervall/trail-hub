@@ -11,6 +11,8 @@ import { createLiveHub } from './live.js';
 import { handleCliRequest } from './cli-api.js';
 import { createLlmHandler } from './llm-api.js';
 import { createImprovementWorker } from './curation.js';
+import { createMcpPool } from './mcp-client.js';
+import { handleGitHubWebhook } from './integrations-api.js';
 import { sendJson, sendText, serveStaticFile } from './http-utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -37,7 +39,13 @@ export function createApp(overrides = {}) {
   const handleMcp = createMcpHandler(db, config, liveHub, fetchImpl);
   const oidcHandler = createOidcHandler(db, config, fetchImpl);
   const handleLlm = createLlmHandler(db, config, { fetchImpl, ...(overrides.llm || {}) });
-  const improvements = createImprovementWorker(db, config, { fetchImpl, liveHub });
+  const mcpPool = createMcpPool(db, config, { fetchImpl });
+  const improvements = createImprovementWorker(db, config, {
+    fetchImpl,
+    liveHub,
+    mcpPool,
+    githubClient: overrides.githubClient || null,
+  });
   improvements.start();
   const startedAt = Date.now();
 
@@ -90,6 +98,11 @@ export function createApp(overrides = {}) {
       return handleLlm(req, res, url);
     }
 
+    // GitHub App webhooks (HMAC-verified, no session)
+    if (path === '/api/github/webhook' && req.method === 'POST') {
+      return handleGitHubWebhook(db, config, req, res, improvements, { fetchImpl, client: overrides.githubClient || null });
+    }
+
     // REST API
     if (path.startsWith('/api/v1/')) {
       return handleApiRequest(
@@ -102,6 +115,7 @@ export function createApp(overrides = {}) {
         fetchImpl,
         liveHub,
         improvements,
+        mcpPool,
       );
     }
 
@@ -137,8 +151,10 @@ export function createApp(overrides = {}) {
     config,
     liveHub,
     improvements,
+    mcpPool,
     close() {
       improvements.stop();
+      mcpPool.close();
       liveHub.close();
       return new Promise((resolve) => {
         server.close(() => {

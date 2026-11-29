@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129j';
+import { MemoryGraphView } from './graph.js?v=20261129k';
 import { renderSlideCanvas } from './slides-ui.js';
 
 const state = {
@@ -235,6 +235,7 @@ $('workspaceSelect').addEventListener('change', async (e) => {
 document.querySelectorAll('.nav-tab').forEach((btn) => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
+$('ghFindingFilter')?.addEventListener('change', () => loadIntegrationsTab());
 
 function switchTab(tab) {
   state.activeTab = tab;
@@ -274,7 +275,9 @@ function applyHashNavigation() {
     setTvMode(true);
     return;
   }
-  if (tab && ['graph', 'memories', 'brand', 'slides', 'connect'].includes(tab)) {
+  const ghError = params.get('github-error');
+  if (ghError) setTimeout(() => toast(ghError), 300);
+  if (tab && ['graph', 'memories', 'brand', 'slides', 'integrations', 'connect'].includes(tab)) {
     state.activeTab = tab;
     document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-graph` ? false : p.id === `tab-${tab}`));
@@ -287,7 +290,266 @@ async function refreshActiveTab() {
   if (state.activeTab === 'memories') await loadMemories();
   if (state.activeTab === 'brand') await loadBrand();
   if (state.activeTab === 'slides') await loadSlidesTab();
+  if (state.activeTab === 'integrations') await loadIntegrationsTab();
   if (state.activeTab === 'connect') await loadConnectTab();
+}
+
+// ---------------- GITHUB & TOOLS ----------------
+
+async function loadIntegrationsTab() {
+  const slug = state.activeWorkspace?.slug;
+  if (!slug) return;
+  const base = `/api/v1/workspaces/${encodeURIComponent(slug)}`;
+  const [gh, mcp] = await Promise.all([
+    api(`${base}/github`).catch((err) => ({ error: err.message })),
+    api(`${base}/mcp-servers`).catch((err) => ({ error: err.message, servers: [] })),
+  ]);
+  renderGitHub(base, gh);
+  renderMcp(base, mcp);
+  await loadFindings(base);
+}
+
+function renderGitHub(base, gh) {
+  const actions = $('ghActions');
+  const reposEl = $('ghRepos');
+  if (gh.error) {
+    actions.innerHTML = '';
+    reposEl.innerHTML = `<div class="card muted">${esc(gh.error)}</div>`;
+    return;
+  }
+  const connected = gh.installations?.length > 0;
+  actions.innerHTML = !gh.configured
+    ? '<span class="pill">GitHub App not configured on the hub</span>'
+    : gh.can_manage
+      ? `<button id="ghConnectBtn" class="btn ${connected ? 'ghost' : 'primary'} sm">${connected ? 'Add repositories' : 'Connect GitHub'}</button>${
+          connected ? '<button id="ghDisconnectBtn" class="btn ghost sm">Disconnect</button>' : ''
+        }`
+      : '';
+  if (!gh.configured) {
+    reposEl.innerHTML =
+      '<div class="muted sm">An admin needs to create the Trail GitHub App and set GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_PRIVATE_KEY and GITHUB_WEBHOOK_SECRET (see README).</div>';
+  } else if (!gh.repos.length) {
+    reposEl.innerHTML = `<div class="muted sm">${connected ? 'The installation grants no repositories yet.' : 'Not connected. Connect GitHub to choose which repositories this project may see.'}</div>`;
+  } else {
+    const account = gh.installations.map((i) => i.account_login).filter(Boolean).join(', ');
+    reposEl.innerHTML =
+      (account ? `<div class="muted xs">Installed on ${esc(account)}</div>` : '') +
+      gh.repos
+        .map(
+          (r) => `<div class="int-row">
+            <div class="int-row-head"><b>${esc(r.full_name)}</b><span class="muted xs">${esc(r.default_branch)}${r.last_sweep_at ? ` · swept ${esc(new Date(r.last_sweep_at).toLocaleString())}` : ''}</span></div>
+            <div class="int-flags">
+              ${['enabled', 'review_prs', 'sweep']
+                .map(
+                  (key) => `<label class="toggle-chip"><input type="checkbox" data-repo="${esc(r.full_name)}" data-flag="${key}" ${r[key] ? 'checked' : ''} ${gh.can_manage ? '' : 'disabled'} />${
+                    { enabled: 'Active', review_prs: 'Review PRs', sweep: 'Sweep files (may open issues)' }[key]
+                  }</label>`,
+                )
+                .join('')}
+            </div>
+          </div>`,
+        )
+        .join('');
+  }
+  reposEl.querySelectorAll('[data-flag]').forEach((box) => {
+    box.addEventListener('change', async () => {
+      try {
+        await api(`${base}/github/repos`, { method: 'PATCH', body: { full_name: box.dataset.repo, [box.dataset.flag]: box.checked } });
+        toast('Saved');
+      } catch (err) {
+        box.checked = !box.checked;
+        toast(err.message);
+      }
+    });
+  });
+  $('ghConnectBtn')?.addEventListener('click', async () => {
+    try {
+      const { url } = await api(`${base}/github/connect`, { method: 'POST' });
+      window.location.href = url;
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $('ghDisconnectBtn')?.addEventListener('click', async () => {
+    await api(`${base}/github`, { method: 'DELETE' });
+    toast('GitHub disconnected from this project');
+    await loadIntegrationsTab();
+  });
+}
+
+async function loadFindings(base) {
+  const el = $('ghFindings');
+  const status = $('ghFindingFilter').value || 'pending';
+  const { findings = [] } = await api(`${base}/github/findings?status=${encodeURIComponent(status)}`).catch(() => ({}));
+  if (!findings.length) {
+    el.innerHTML = '<div class="muted sm">Nothing here yet.</div>';
+    return;
+  }
+  el.innerHTML = findings
+    .map(
+      (f) => `<div class="int-row">
+        <div class="int-row-head">
+          <b class="sev-${esc(f.severity)}">${esc(f.severity.toUpperCase())} · ${esc(f.title)}</b>
+          <span class="muted xs">${f.confidence !== null ? `${Math.round(f.confidence * 100)}%` : ''}</span>
+        </div>
+        <div class="muted xs">${esc(f.repo)} · ${esc(f.path)}${f.line ? `:${f.line}` : ''} · ${esc(f.kind === 'sweep' ? 'file sweep' : f.ref)}</div>
+        <div class="sm">${esc(f.body)}</div>
+        <div class="row gap-xs">
+          ${f.github_url ? `<a class="btn ghost xs" href="${esc(f.github_url)}" target="_blank" rel="noopener">Open on GitHub</a>` : ''}
+          ${f.status === 'pending' ? `<button class="btn primary xs" data-post="${esc(f.id)}">Open issue</button><button class="btn ghost xs" data-dismiss="${esc(f.id)}">Dismiss</button>` : ''}
+        </div>
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('[data-post],[data-dismiss]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      const id = btn.dataset.post || btn.dataset.dismiss;
+      try {
+        await api(`${base}/github/findings/${encodeURIComponent(id)}/${btn.dataset.post ? 'post' : 'dismiss'}`, { method: 'POST' });
+        toast(btn.dataset.post ? 'Issue opened' : 'Dismissed');
+        await loadFindings(base);
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message);
+      }
+    });
+  });
+}
+
+function renderMcp(base, data) {
+  const el = $('mcpServers');
+  $('mcpAddBtn').hidden = !data.can_manage;
+  $('mcpAddBtn').onclick = () => openMcpModal(base, data.can_install_stdio);
+  if (!data.servers?.length) {
+    el.innerHTML = `<div class="muted sm">${esc(data.error || 'No MCP servers on this project yet.')}</div>`;
+    return;
+  }
+  el.innerHTML = data.servers
+    .map((s) => {
+      const allowed = new Set(s.allowed_tools || []);
+      return `<div class="int-row">
+        <div class="int-row-head">
+          <b>${esc(s.name)}</b>
+          <span class="xs ${s.status === 'ok' ? 'status-ok' : s.status === 'error' ? 'status-error' : 'muted'}">${esc(s.transport === 'stdio' ? `npx ${s.package}` : s.url)} · ${esc(s.status)}</span>
+        </div>
+        ${s.last_error ? `<div class="xs status-error">${esc(s.last_error)}</div>` : ''}
+        <div class="int-tools">
+          ${(s.tools || [])
+            .map(
+              (t) => `<label class="toggle-chip" title="${esc(t.description)}"><input type="checkbox" data-server="${esc(s.id)}" data-tool="${esc(t.name)}" ${allowed.has(t.name) ? 'checked' : ''} ${data.can_manage ? '' : 'disabled'} />${esc(t.name)}${t.readOnly ? '' : ' ✎'}</label>`,
+            )
+            .join('') || '<span class="muted xs">No tools listed yet. Press Test.</span>'}
+        </div>
+        ${
+          data.can_manage
+            ? `<div class="row gap-xs">
+                <button class="btn ghost xs" data-test="${esc(s.id)}">Test</button>
+                <button class="btn ghost xs" data-toggle="${esc(s.id)}">${s.enabled ? 'Disable' : 'Enable'}</button>
+                <button class="btn ghost xs" data-remove="${esc(s.id)}">Remove</button>
+              </div>`
+            : ''
+        }
+      </div>`;
+    })
+    .join('');
+
+  const byId = new Map(data.servers.map((s) => [s.id, s]));
+  el.querySelectorAll('[data-tool]').forEach((box) => {
+    box.addEventListener('change', async () => {
+      const s = byId.get(box.dataset.server);
+      const next = new Set(s.allowed_tools || []);
+      if (box.checked) next.add(box.dataset.tool);
+      else next.delete(box.dataset.tool);
+      try {
+        await api(`${base}/mcp-servers/${encodeURIComponent(s.id)}`, { method: 'PATCH', body: { allowed_tools: [...next] } });
+        s.allowed_tools = [...next];
+        toast(box.checked ? `Local AI may use ${box.dataset.tool}` : `${box.dataset.tool} blocked`);
+      } catch (err) {
+        box.checked = !box.checked;
+        toast(err.message);
+      }
+    });
+  });
+  el.querySelectorAll('[data-test],[data-toggle],[data-remove]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.test || btn.dataset.toggle || btn.dataset.remove;
+      btn.disabled = true;
+      try {
+        if (btn.dataset.test) {
+          const { server } = await api(`${base}/mcp-servers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+          toast(server.status === 'ok' ? `${server.tools.length} tool(s) found` : server.last_error || 'Test failed');
+        } else if (btn.dataset.toggle) {
+          await api(`${base}/mcp-servers/${encodeURIComponent(id)}`, { method: 'PATCH', body: { enabled: !byId.get(id).enabled } });
+        } else {
+          await api(`${base}/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          toast('MCP server removed');
+        }
+      } catch (err) {
+        toast(err.message);
+      }
+      await loadIntegrationsTab();
+    });
+  });
+}
+
+function openMcpModal(base, canStdio) {
+  openModal(
+    'Install MCP server',
+    `<form id="mcpForm" class="stack sm">
+      <label><span>Name</span><input name="name" required placeholder="e.g. fetch" /></label>
+      <label><span>Type</span>
+        <select name="transport">
+          <option value="http">Remote server (Streamable HTTP URL)</option>
+          ${canStdio ? '<option value="stdio">npx package (runs inside the hub)</option>' : ''}
+        </select>
+      </label>
+      <label data-for="http"><span>URL</span><input name="url" placeholder="https://mcp.example.com/mcp" /></label>
+      <label data-for="http"><span>Headers (JSON, stored encrypted)</span><input name="headers" placeholder='{"Authorization":"Bearer …"}' /></label>
+      <label data-for="stdio" hidden><span>Package with exact version</span><input name="package" placeholder="@modelcontextprotocol/server-fetch@1.2.3" /></label>
+      <label data-for="stdio" hidden><span>Arguments (one per line)</span><textarea name="args" rows="2"></textarea></label>
+      <label data-for="stdio" hidden><span>Environment (JSON, stored encrypted)</span><input name="env" placeholder='{"API_KEY":"…"}' /></label>
+      <p class="muted xs" data-for="stdio" hidden>npx servers run third-party code in the hub container. They get only PATH, an isolated HOME and the environment you set here.</p>
+      <div class="row gap-sm"><button class="btn primary sm" type="submit">Install and test</button></div>
+    </form>`,
+    (root) => {
+      const form = root.querySelector('#mcpForm');
+      const sync = () => {
+        const t = form.transport.value;
+        form.querySelectorAll('[data-for]').forEach((el) => {
+          el.hidden = el.dataset.for !== t;
+        });
+      };
+      form.transport.addEventListener('change', sync);
+      sync();
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const json = (value) => {
+          const v = String(value || '').trim();
+          if (!v) return undefined;
+          return JSON.parse(v);
+        };
+        try {
+          const t = form.transport.value;
+          const body = { name: form.name.value, transport: t };
+          if (t === 'http') {
+            body.url = form.url.value.trim();
+            body.headers = json(form.headers.value);
+          } else {
+            body.package = form.package.value.trim();
+            body.args = form.args.value.split('\n').map((a) => a.trim()).filter(Boolean);
+            body.env = json(form.env.value);
+          }
+          const { server } = await api(`${base}/mcp-servers`, { method: 'POST', body });
+          closeModal();
+          toast(server.status === 'ok' ? `Installed ${server.name}: ${server.tools.length} tool(s)` : `Installed, but the test failed: ${server.last_error}`);
+          await loadIntegrationsTab();
+        } catch (err) {
+          toast(err instanceof SyntaxError ? 'Headers and environment must be valid JSON' : err.message);
+        }
+      });
+    },
+  );
 }
 
 // ---------------- MODAL HELPER ----------------
@@ -514,6 +776,10 @@ function toolLabel(event) {
     ai_sharpen: 'AI SHARPEN',
     ai_merge: 'AI MERGE',
     ai_stale: 'AI ARCHIVE',
+    ai_github_review: 'AI REVIEW',
+    ai_github_issue: 'AI ISSUE',
+    ai_github_finding: 'AI SWEEP',
+    ai_tool: 'AI TOOL',
   };
   return labels[event.tool] || String(event.tool || 'event').replace(/_/g, ' ').toUpperCase();
 }

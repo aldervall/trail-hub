@@ -43,6 +43,8 @@ export async function callLocalChat({
   timeoutMs,
   jsonSchema = null,
   temperature = 0.2,
+  messages: conversation = null,
+  tools = null,
   config,
   fetchImpl = fetch,
 } = {}) {
@@ -61,16 +63,22 @@ export async function callLocalChat({
       const userPrompt = jsonSchema
         ? `${prompt}\n\nRespond with JSON only, matching this schema:\n${JSON.stringify(jsonSchema)}`
         : prompt;
-      const messages = [];
-      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      messages.push({ role: 'user', content: userPrompt });
+      // A tool-using agent passes its whole conversation (with tool results);
+      // everyone else sends one system + user turn.
+      const messages = Array.isArray(conversation) && conversation.length
+        ? conversation
+        : [
+            ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+            { role: 'user', content: userPrompt },
+          ];
 
       // Gemma 4 is a thinking model: on a small context window the reasoning
       // can use up the budget and leave `content` empty. Structured calls only
       // need the JSON, so ask both servers (Ollama, Lemonade) to skip thinking.
       const reasoningEffort = config?.ai?.localChat?.reasoningEffort ?? 'none';
       const payload = { model: target.model, temperature, messages };
-      if (jsonSchema && reasoningEffort) payload.reasoning_effort = reasoningEffort;
+      if ((jsonSchema || tools?.length) && reasoningEffort) payload.reasoning_effort = reasoningEffort;
+      if (tools?.length) payload.tools = tools;
       const r = await fetchImpl(endpoint, {
         method: 'POST',
         signal: controller.signal,
@@ -81,6 +89,17 @@ export async function callLocalChat({
       if (!r.ok) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
       const choice = data?.choices?.[0] || {};
       const result = messageText(choice.message?.content);
+      const toolCalls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
+      if (toolCalls.length) {
+        const usage = data?.usage || {};
+        return {
+          result,
+          tool_calls: toolCalls,
+          structured_output: null,
+          usage: { input_tokens: Number(usage.prompt_tokens || 0), output_tokens: Number(usage.completion_tokens || 0) },
+          provider: { name: 'local', baseUrl: target.baseUrl, model: target.model },
+        };
+      }
       if (!result) {
         const used = data?.usage?.total_tokens ? `, ${data.usage.total_tokens} tokens used` : '';
         throw new Error(`Empty chat completion (finish: ${choice.finish_reason || 'unknown'}${used})`);

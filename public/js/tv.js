@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129j';
+import { MemoryGraphView } from './graph.js?v=20261129k';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -47,12 +47,16 @@ function toolLabel(ev) {
     ai_sharpen: 'AI SHARPEN',
     ai_merge: 'AI MERGE',
     ai_stale: 'AI ARCHIVE',
+    ai_github_review: 'AI REVIEW',
+    ai_github_issue: 'AI ISSUE',
+    ai_github_finding: 'AI SWEEP',
+    ai_tool: 'AI TOOL',
   };
   return labels[ev.tool] || String(ev.tool || 'event').replace(/_/g, ' ').toUpperCase();
 }
 
 // ── Local AI panel ───────────────────────────────────────────
-const AI_KIND_LABEL = { link: 'link', sharpen: 'sharpen', merge: 'merge', stale: 'archive' };
+const AI_KIND_LABEL = { link: 'link', sharpen: 'sharpen', merge: 'merge', stale: 'archive', review: 'PR review', issue: 'issue' };
 
 function formatUntil(iso) {
   const ms = Date.parse(iso || '') - Date.now();
@@ -87,7 +91,7 @@ function renderAiPanel(data) {
     .filter(Boolean)
     .join(' · ');
 
-  const phase = { embedding: 'Embedding', linking: 'Linking', curating: 'Reviewing' }[w.current?.phase] || 'Working on';
+  const phase = { embedding: 'Embedding', linking: 'Linking', curating: 'Curating', reviewing: 'Reviewing GitHub for' }[w.current?.phase] || 'Working on';
   $('tvAiNow').innerHTML = working
     ? `${esc(phase)} <strong>${esc(w.current?.workspace || 'projects')}</strong>`
     : failing
@@ -100,6 +104,7 @@ function renderAiPanel(data) {
     stat(t.embedded, 'embedded'),
     stat(t.links, 'linked'),
     stat(t.autoApplied, 'improved'),
+    stat(t.reviewed, 'PRs'),
     stat(data.suggestions?.pending, 'to review'),
   ].join('');
 

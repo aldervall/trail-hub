@@ -1,0 +1,248 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../src/server.js';
+import { createLearning } from '../src/memory.js';
+import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
+import { commentableLines } from '../src/github-review.js';
+
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+
+describe('GitHub App: connect, review and sweep with the local AI', () => {
+  let app;
+  let base;
+  let dir;
+  let cookie;
+  let ws;
+  const reviews = [];
+  const issues = [];
+  const chats = [];
+  const github = {
+    appId: '42',
+    appSlug: 'trail-local-ai',
+    privateKey: PEM,
+    webhookSecret: 'whsec-test',
+    apiUrl: 'https://api.github.test',
+    webUrl: 'https://github.test',
+    reviewConfidence: 0.85,
+    issueConfidence: 0.9,
+    maxInlineComments: 5,
+    maxIssuesPerDay: 2,
+    sweepFilesPerPass: 5,
+    enabled: true,
+  };
+
+  const findingsFor = (text) =>
+    text.includes('You audit files')
+      ? { summary: 'file', findings: [{ path: 'src/db.js', line: 2, severity: 'high', title: 'SQL built from user input', body: 'Use a prepared statement.', confidence: 0.95 }] }
+      : {
+          summary: 'Adds a parser; one risky call.',
+          findings: [
+            { path: 'src/parse.js', line: 2, severity: 'high', title: 'eval on user input', body: 'eval runs attacker-controlled code.', confidence: 0.95 },
+            { path: 'src/parse.js', line: 3, severity: 'medium', title: 'Unclear name', body: 'b is vague.', confidence: 0.5 },
+            { path: 'not/in/diff.js', line: 1, severity: 'high', title: 'Invented', body: 'Not part of the PR.', confidence: 0.99 },
+          ],
+        };
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (u.includes('/embeddings')) {
+      const body = JSON.parse(init.body);
+      return json({ data: body.input.map((_, index) => ({ index, embedding: [1, 0, 0] })) });
+    }
+    if (u.includes('/chat/completions')) {
+      const body = JSON.parse(init.body);
+      chats.push(body);
+      const text = body.messages.map((m) => m.content || '').join('\n');
+      const usedTool = body.messages.some((m) => m.role === 'tool');
+      if (body.tools?.length && !usedTool) {
+        return json({ choices: [{ message: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'search_memories', arguments: '{"query":"eval"}' } }] } }] });
+      }
+      return json({ choices: [{ message: { content: JSON.stringify(findingsFor(text)) } }] });
+    }
+    if (!u.startsWith('https://api.github.test')) throw new Error(`Unexpected fetch ${u}`);
+    const path = u.slice('https://api.github.test'.length);
+    if (path === '/app/installations/123/access_tokens') {
+      assert.match(init.headers.Authorization, /^Bearer ey/);
+      return json({ token: 'ghs_test', expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+    }
+    assert.ok(/^Bearer (ghs_test|ey)/.test(init.headers.Authorization), `auth for ${path}`);
+    if (path === '/app/installations/123') return json({ id: 123, account: { login: 'acme' } });
+    if (path.startsWith('/installation/repositories')) {
+      return json({ total_count: 1, repositories: [{ full_name: 'acme/widget', name: 'widget', default_branch: 'main' }] });
+    }
+    if (path.startsWith('/repos/acme/widget/pulls?')) return json([{ number: 7 }]);
+    if (path === '/repos/acme/widget/pulls/7') {
+      return json({ number: 7, state: 'open', title: 'Add parser', body: 'Parses input', head: { sha: 'abc123' }, html_url: 'https://github.test/acme/widget/pull/7' });
+    }
+    if (path.startsWith('/repos/acme/widget/pulls/7/files')) {
+      return json([{ filename: 'src/parse.js', patch: '@@ -1,2 +1,3 @@\n const a = 1;\n+eval(input);\n const b = 2;' }]);
+    }
+    if (path === '/repos/acme/widget/pulls/7/reviews' && method === 'POST') {
+      reviews.push(JSON.parse(init.body));
+      return json({ html_url: 'https://github.test/acme/widget/pull/7#pullrequestreview-1' });
+    }
+    if (path.startsWith('/repos/acme/widget/issues') && method === 'GET') return json([]);
+    if (path === '/repos/acme/widget/issues' && method === 'POST') {
+      issues.push(JSON.parse(init.body));
+      return json({ html_url: `https://github.test/acme/widget/issues/${issues.length}` });
+    }
+    if (path.startsWith('/repos/acme/widget/git/trees/main')) {
+      return json({ tree: [{ type: 'blob', path: 'src/db.js', size: 120 }, { type: 'blob', path: 'node_modules/x/index.js', size: 10 }] });
+    }
+    if (path.startsWith('/repos/acme/widget/contents/src/db.js')) {
+      return json({ type: 'file', path: 'src/db.js', size: 60, sha: 's', content: Buffer.from('const q = "SELECT * FROM t WHERE id=" + id;\ndb.exec(q);\n').toString('base64') });
+    }
+    throw new Error(`Unhandled GitHub ${method} ${path}`);
+  };
+
+  const runGithubPass = async () => {
+    for (let i = 0; i < 50; i += 1) {
+      const result = await app.improvements.runOnce({ embeddings: false, curation: false });
+      if (!result.skipped) return result;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error('worker stayed busy');
+  };
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'trail-github-test-'));
+    app = createApp({
+      dataDir: dir,
+      uploadsDir: join(dir, 'uploads'),
+      dbPath: join(dir, 'trail.db'),
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'http://localhost:3400',
+      cookieSecure: false,
+      sessionSecret: 'test-secret',
+      fetchImpl,
+      github,
+      ai: {
+        localChat: { primary: { baseUrl: 'http://primary.test/v1', model: 'gemma4:e2b-16k' }, fallback: {}, timeoutMs: 2000 },
+        embeddings: { enabled: true, baseUrl: 'http://embed.test/v1', model: 'embed', timeoutMs: 2000, batchSize: 8 },
+        curation: { enabled: false },
+      },
+    });
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${app.server.address().port}`;
+    const setup = await fetch(`${base}/api/v1/auth/setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'niklas', password: 'supersecretpassword', workspace_name: 'Widget' }),
+    });
+    cookie = setup.headers.get('set-cookie').split(';')[0];
+    ws = (await setup.json()).workspace;
+    const user = app.db.prepare('SELECT * FROM users LIMIT 1').get();
+    createLearning(app.db, ws.id, user, { title: 'Never use eval', body: 'Do not use eval on input; parse explicitly.', kind: 'rule', source: 'test' });
+  });
+
+  after(async () => {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('signs an app JWT GitHub can verify, and signed state expires', () => {
+    const [h, p, s] = appJwt(github).split('.');
+    const verifier = createVerify('RSA-SHA256');
+    verifier.update(`${h}.${p}`);
+    assert.equal(verifier.verify(publicKey, Buffer.from(s, 'base64url')), true);
+    assert.equal(JSON.parse(Buffer.from(p, 'base64url')).iss, '42');
+
+    const state = signState('k', { workspaceId: 'w1', userId: 'u1' });
+    assert.deepEqual(readState('k', state), { workspaceId: 'w1', userId: 'u1' });
+    assert.equal(readState('other', state), null);
+    assert.equal(readState('k', state, Date.now() + 11 * 60_000), null);
+    assert.equal(readState('k', `${state.split('.')[0]}x.${state.split('.')[1]}`), null);
+  });
+
+  it('only accepts webhooks with a valid signature', async () => {
+    const body = JSON.stringify({ action: 'opened', repository: { full_name: 'acme/widget' }, pull_request: { number: 7 }, installation: { id: 123 } });
+    const bad = await fetch(`${base}/api/github/webhook`, {
+      method: 'POST',
+      headers: { 'x-github-event': 'pull_request', 'x-hub-signature-256': 'sha256=deadbeef' },
+      body,
+    });
+    assert.equal(bad.status, 401);
+    const sig = `sha256=${createHmac('sha256', 'whsec-test').update(body).digest('hex')}`;
+    assert.equal(verifyWebhook('whsec-test', Buffer.from(body), sig), true);
+    const good = await fetch(`${base}/api/github/webhook`, {
+      method: 'POST',
+      headers: { 'x-github-event': 'pull_request', 'x-hub-signature-256': sig },
+      body,
+    });
+    assert.equal(good.status, 202);
+    assert.equal((await good.json()).queued, 0, 'no project has the repo yet');
+  });
+
+  it('connects a project through the install redirect', async () => {
+    const { url } = await (await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/connect`, { method: 'POST', headers: { cookie } })).json();
+    assert.match(url, /^https:\/\/github\.test\/apps\/trail-local-ai\/installations\/new\?state=/);
+    const state = new URL(url).searchParams.get('state');
+
+    const forged = await fetch(`${base}/api/v1/github/setup?installation_id=123&state=${encodeURIComponent(`${state}x`)}`, { headers: { cookie }, redirect: 'manual' });
+    assert.match(forged.headers.get('location'), /github-error=/);
+
+    const ok = await fetch(`${base}/api/v1/github/setup?installation_id=123&setup_action=install&state=${encodeURIComponent(state)}`, { headers: { cookie }, redirect: 'manual' });
+    assert.equal(ok.status, 302);
+    assert.match(ok.headers.get('location'), new RegExp(`#w=${ws.slug}&tab=integrations`));
+
+    const status = await (await fetch(`${base}/api/v1/workspaces/${ws.slug}/github`, { headers: { cookie } })).json();
+    assert.deepEqual(status.repos.map((r) => [r.full_name, r.review_prs, r.sweep]), [['acme/widget', true, false]]);
+    assert.equal(status.installations[0].account_login, 'acme');
+    const repoKey = app.db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ?').get(ws.id);
+    assert.equal(repoKey.key, 'github.com/acme/widget');
+  });
+
+  it('reviews a PR once per commit with a COMMENT review and gated inline comments', async () => {
+    const result = await runGithubPass();
+    assert.deepEqual(result.errors, []);
+    assert.equal(reviews.length, 1);
+    const review = reviews[0];
+    assert.equal(review.event, 'COMMENT');
+    assert.equal(review.commit_id, 'abc123');
+    assert.match(review.body, /Trail local AI/);
+    assert.match(review.body, /Never use eval/, 'team rule from checkDiffAgainstMemories is cited');
+    assert.deepEqual(review.comments.map((c) => [c.path, c.line]), [['src/parse.js', 2]]);
+
+    const pending = app.db.prepare("SELECT title, status FROM github_findings WHERE kind = 'pr_review' ORDER BY title").all();
+    assert.deepEqual(pending.map((r) => [r.title, r.status]), [['Unclear name', 'pending'], ['eval on user input', 'posted']]);
+    assert.ok(chats.some((c) => c.messages.some((m) => m.role === 'tool' && m.name === 'search_memories')), 'the model used a tool');
+    const events = app.db.prepare("SELECT tool FROM memory_events WHERE workspace_id = ? AND tool LIKE 'ai_%'").all(ws.id).map((r) => r.tool);
+    assert.ok(events.includes('ai_github_review') && events.includes('ai_tool'));
+    assert.equal(app.improvements.status().today.reviewed, 1);
+
+    await runGithubPass();
+    assert.equal(reviews.length, 1, 'same head commit is not reviewed twice');
+  });
+
+  it('sweeps files and opens an issue only for a confident, high-severity finding', async () => {
+    const patch = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/repos`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ full_name: 'acme/widget', sweep: true }),
+    });
+    assert.equal(patch.status, 200);
+    await runGithubPass();
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].title, '[local AI] SQL built from user input');
+    assert.deepEqual(issues[0].labels, ['trail-local-ai']);
+    const finding = app.db.prepare("SELECT status, github_url, path FROM github_findings WHERE kind = 'sweep'").get();
+    assert.deepEqual({ ...finding }, { status: 'posted', github_url: 'https://github.test/acme/widget/issues/1', path: 'src/db.js' });
+
+    await runGithubPass();
+    assert.equal(issues.length, 1, 'sweep waits an hour and never repeats a finding');
+  });
+
+  it('maps patch hunks to the lines GitHub accepts comments on', () => {
+    const lines = commentableLines('@@ -10,3 +20,4 @@\n ctx\n-old\n+new\n+added\n ctx2');
+    assert.deepEqual([...lines], [20, 21, 22, 23]);
+  });
+});

@@ -70,6 +70,35 @@ export function loadConfig(env = process.env) {
     promptChars: Math.max(2000, Number.parseInt(env.CURATION_PROMPT_CHARS || '9000', 10) || 9000),
   };
 
+  // GitHub App: the "Connect GitHub" button on each project. All four values
+  // are needed; without them the button explains how to set the app up.
+  const readKey = () => {
+    const inline = String(env.GITHUB_APP_PRIVATE_KEY || '').trim();
+    if (inline) return inline.replace(/\\n/g, '\n');
+    const keyPath = String(env.GITHUB_APP_PRIVATE_KEY_PATH || '').trim();
+    if (!keyPath) return '';
+    try {
+      return readFileSync(keyPath, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  };
+  const githubPrivateKey = readKey();
+  const github = {
+    appId: String(env.GITHUB_APP_ID || '').trim(),
+    appSlug: String(env.GITHUB_APP_SLUG || '').trim(),
+    privateKey: githubPrivateKey,
+    webhookSecret: String(env.GITHUB_WEBHOOK_SECRET || '').trim(),
+    apiUrl: trimUrl(env.GITHUB_API_URL || 'https://api.github.com'),
+    webUrl: trimUrl(env.GITHUB_WEB_URL || 'https://github.com'),
+    reviewConfidence: clamp01(env.GITHUB_REVIEW_CONFIDENCE, 0.85),
+    issueConfidence: clamp01(env.GITHUB_ISSUE_CONFIDENCE, 0.9),
+    maxInlineComments: Math.max(0, Number.parseInt(env.GITHUB_MAX_INLINE_COMMENTS || '5', 10) || 0),
+    maxIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_ISSUES_PER_DAY || '2', 10) || 0),
+    sweepFilesPerPass: Math.max(0, Number.parseInt(env.GITHUB_SWEEP_FILES_PER_PASS || '5', 10) || 0),
+  };
+  github.enabled = Boolean(github.appId && github.appSlug && github.privateKey && github.webhookSecret);
+
   return {
     port,
     host,
@@ -100,6 +129,7 @@ export function loadConfig(env = process.env) {
       redirectUri: `${publicUrl}/api/v1/auth/oidc/callback`,
     },
     ai: { localChat, embeddings, curation },
+    github,
   };
 }
 

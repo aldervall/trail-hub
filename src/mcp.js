@@ -18,7 +18,7 @@ import { rankLearningsSemantic } from './embeddings.js';
 import { createDeck, ensurePreparedDeck, getBrand, getDeck, listDecks, listMediaAssets, updateDeck } from './slides.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
-const PROTOCOL_VERSION = '2025-06-18';
+export const PROTOCOL_VERSION = '2025-06-18';
 const SERVER_INFO = { name: 'trail-hub', version: '0.1.0' };
 
 const TOOLS = [

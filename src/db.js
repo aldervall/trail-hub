@@ -382,6 +382,75 @@ export function openDatabase(dbPath) {
     db.exec("ALTER TABLE deck_chats ADD COLUMN changes_json TEXT NOT NULL DEFAULT '[]';");
   }
 
+  // GitHub App connections and the local AI's review findings, plus per-project
+  // MCP servers that give the local AI extra tools.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS github_installations (
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      installation_id TEXT NOT NULL,
+      account_login TEXT NOT NULL DEFAULT '',
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, installation_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS github_repos (
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      full_name TEXT NOT NULL,
+      installation_id TEXT NOT NULL,
+      default_branch TEXT NOT NULL DEFAULT 'main',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      review_prs INTEGER NOT NULL DEFAULT 1,
+      sweep INTEGER NOT NULL DEFAULT 1,
+      last_sweep_path TEXT NOT NULL DEFAULT '',
+      last_sweep_at TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, full_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS github_findings (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      repo TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      ref TEXT NOT NULL DEFAULT '',
+      path TEXT NOT NULL DEFAULT '',
+      line INTEGER,
+      severity TEXT NOT NULL DEFAULT 'low',
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      confidence REAL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      github_url TEXT NOT NULL DEFAULT '',
+      source_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_github_findings_ws ON github_findings(workspace_id, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS workspace_mcp_servers (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      transport TEXT NOT NULL,
+      url TEXT NOT NULL DEFAULT '',
+      headers_enc TEXT NOT NULL DEFAULT '',
+      package TEXT NOT NULL DEFAULT '',
+      args_json TEXT NOT NULL DEFAULT '[]',
+      env_enc TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      tools_json TEXT NOT NULL DEFAULT '[]',
+      allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'untested',
+      last_error TEXT NOT NULL DEFAULT '',
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, name)
+    );
+  `);
+
   return db;
 }
 

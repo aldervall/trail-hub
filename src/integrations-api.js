@@ -1,0 +1,267 @@
+/**
+ * Per-project integrations for the local AI: the GitHub App connection
+ * (connect button, setup callback, webhook, repo toggles, findings) and MCP
+ * servers (install, test, allow tools, remove).
+ */
+
+import { readJsonBody, sendJson } from './http-utils.js';
+import { createGitHubClient, readState, signState, verifyWebhook } from './github.js';
+import { ensureRepoOnWorkspace } from './memory.js';
+import { repoShortName } from './github-review.js';
+import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
+import { findAccessibleWorkspace } from './auth.js';
+
+const nowIso = () => new Date().toISOString();
+
+/** Admins and the project team's owners may change integrations. */
+export function canManage(db, user, ws) {
+  if (user?.role === 'admin') return true;
+  const row = db.prepare('SELECT role FROM team_members WHERE team_id = ? AND user_id = ?').get(ws.team_id, user?.id);
+  return row?.role === 'owner';
+}
+
+function syncRepos(db, workspaceId, installationId, repos) {
+  const ts = nowIso();
+  const upsert = db.prepare(
+    `INSERT INTO github_repos (workspace_id, full_name, installation_id, default_branch, enabled, review_prs, sweep, created_at)
+     VALUES (?, ?, ?, ?, 1, 1, 0, ?)
+     ON CONFLICT(workspace_id, full_name) DO UPDATE SET installation_id = excluded.installation_id, default_branch = excluded.default_branch`,
+  );
+  const repoKey = db.prepare(
+    'INSERT OR IGNORE INTO workspace_repos (workspace_id, key, name, added_by, created_at) VALUES (?, ?, ?, ?, ?)',
+  );
+  const keep = new Set();
+  for (const r of repos) {
+    const fullName = String(r.full_name);
+    keep.add(fullName);
+    upsert.run(workspaceId, fullName, String(installationId), r.default_branch || 'main', ts);
+    repoKey.run(workspaceId, `github.com/${fullName}`.toLowerCase(), r.name || repoShortName(fullName), 'GitHub App', ts);
+    ensureRepoOnWorkspace(db, workspaceId, repoShortName(fullName));
+  }
+  // Repos the installation no longer grants are dropped from this project.
+  for (const row of db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ? AND installation_id = ?').all(workspaceId, String(installationId))) {
+    if (!keep.has(row.full_name)) {
+      db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, row.full_name);
+    }
+  }
+}
+
+function githubStatus(db, config, ws) {
+  const installs = db.prepare('SELECT installation_id, account_login, created_at FROM github_installations WHERE workspace_id = ?').all(ws.id);
+  const repos = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? ORDER BY full_name').all(ws.id);
+  const counts = Object.fromEntries(
+    db
+      .prepare("SELECT status, COUNT(*) AS c FROM github_findings WHERE workspace_id = ? AND kind != 'pr_summary' GROUP BY status")
+      .all(ws.id)
+      .map((r) => [r.status, Number(r.c)]),
+  );
+  return {
+    configured: Boolean(config.github?.enabled),
+    app: config.github?.appSlug || '',
+    installations: installs,
+    repos: repos.map((r) => ({
+      full_name: r.full_name,
+      default_branch: r.default_branch,
+      enabled: Boolean(r.enabled),
+      review_prs: Boolean(r.review_prs),
+      sweep: Boolean(r.sweep),
+      last_sweep_at: r.last_sweep_at,
+    })),
+    findings: counts,
+  };
+}
+
+/** GET /api/v1/github/setup: GitHub sends the browser back here after an install. */
+export async function handleGitHubSetup(db, config, res, url, user, { fetchImpl = fetch, client = null } = {}) {
+  const fail = (msg) => {
+    res.writeHead(302, { Location: `/#github-error=${encodeURIComponent(msg)}` });
+    res.end();
+  };
+  if (!config.github?.enabled) return fail('GitHub App is not configured on this hub');
+  const state = readState(config.sessionSecret, url.searchParams.get('state'));
+  const installationId = String(url.searchParams.get('installation_id') || '').replace(/\D/g, '');
+  if (!state || state.userId !== user.id || !installationId) return fail('The GitHub connection link expired or was not yours; try again');
+  const wsRow = findAccessibleWorkspace(db, user, state.workspaceId);
+  if (!wsRow || !canManage(db, user, wsRow)) return fail('You cannot manage that project');
+  const gh = client || createGitHubClient(config.github, { fetchImpl });
+  try {
+    const install = await gh.getInstallation(installationId);
+    const repos = await gh.listInstallationRepos(installationId);
+    db.prepare(
+      'INSERT OR REPLACE INTO github_installations (workspace_id, installation_id, account_login, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(wsRow.id, installationId, install?.account?.login || '', user.id, nowIso());
+    syncRepos(db, wsRow.id, installationId, repos);
+  } catch (err) {
+    return fail(`GitHub: ${err.message}`);
+  }
+  res.writeHead(302, { Location: `/#w=${encodeURIComponent(wsRow.slug)}&tab=integrations` });
+  res.end();
+}
+
+/** POST /api/github/webhook: no session, verified with the webhook secret. */
+export async function handleGitHubWebhook(db, config, req, res, improvements, { fetchImpl = fetch, client = null } = {}) {
+  if (!config.github?.enabled) return sendJson(res, 404, { error: 'GitHub App is not configured' });
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > 5 * 1024 * 1024) return sendJson(res, 413, { error: 'Payload too large' });
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks);
+  if (!verifyWebhook(config.github.webhookSecret, raw, req.headers['x-hub-signature-256'])) {
+    return sendJson(res, 401, { error: 'Bad signature' });
+  }
+  let body;
+  try {
+    body = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return sendJson(res, 400, { error: 'Invalid JSON' });
+  }
+  const event = String(req.headers['x-github-event'] || '');
+  const installationId = String(body.installation?.id || '');
+
+  if (event === 'pull_request' && ['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(body.action)) {
+    const queued = improvements?.enqueuePull?.(body.repository?.full_name, body.pull_request?.number) || 0;
+    return sendJson(res, 202, { queued });
+  }
+  if (event === 'installation' && body.action === 'deleted' && installationId) {
+    db.prepare('DELETE FROM github_repos WHERE installation_id = ?').run(installationId);
+    db.prepare('DELETE FROM github_installations WHERE installation_id = ?').run(installationId);
+    return sendJson(res, 200, { ok: true });
+  }
+  if ((event === 'installation_repositories' || event === 'installation') && installationId) {
+    const gh = client || createGitHubClient(config.github, { fetchImpl });
+    const repos = await gh.listInstallationRepos(installationId).catch(() => null);
+    if (repos) {
+      for (const row of db.prepare('SELECT workspace_id FROM github_installations WHERE installation_id = ?').all(installationId)) {
+        syncRepos(db, row.workspace_id, installationId, repos);
+      }
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+  return sendJson(res, 200, { ignored: event });
+}
+
+/** Workspace routes under /github and /mcp-servers (api.js routes by prefix). */
+export async function handleWorkspaceIntegrations({ db, config, req, res, method, sub, ws, wsRow, user, improvements, mcpPool }) {
+  const manage = canManage(db, user, wsRow);
+  const deny = () => sendJson(res, 403, { error: 'Only admins and project owners can change integrations' });
+
+  // ── GitHub ───────────────────────────────────────────────
+  if (sub === '/github' && method === 'GET') return sendJson(res, 200, { ...githubStatus(db, config, ws), can_manage: manage });
+
+  if (sub === '/github/connect' && method === 'POST') {
+    if (!manage) return deny();
+    if (!config.github?.enabled) return sendJson(res, 409, { error: 'The GitHub App is not configured on this hub yet (see README: GitHub App).' });
+    const state = signState(config.sessionSecret, { workspaceId: ws.id, userId: user.id });
+    const web = config.github.webUrl || 'https://github.com';
+    return sendJson(res, 200, { url: `${web}/apps/${encodeURIComponent(config.github.appSlug)}/installations/new?state=${encodeURIComponent(state)}` });
+  }
+
+  if (sub === '/github' && method === 'DELETE') {
+    if (!manage) return deny();
+    db.prepare('DELETE FROM github_repos WHERE workspace_id = ?').run(ws.id);
+    db.prepare('DELETE FROM github_installations WHERE workspace_id = ?').run(ws.id);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (sub === '/github/repos' && method === 'PATCH') {
+    if (!manage) return deny();
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    const row = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, String(body.full_name || ''));
+    if (!row) return sendJson(res, 404, { error: 'Repository not connected to this project' });
+    const flag = (key) => (body[key] === undefined ? row[key] : body[key] ? 1 : 0);
+    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ? WHERE workspace_id = ? AND full_name = ?').run(
+      flag('enabled'),
+      flag('review_prs'),
+      flag('sweep'),
+      ws.id,
+      row.full_name,
+    );
+    return sendJson(res, 200, githubStatus(db, config, ws));
+  }
+
+  if (sub === '/github/findings' && method === 'GET') {
+    const url = new URL(req.url, 'http://x');
+    const status = url.searchParams.get('status') || 'pending';
+    const rows = db
+      .prepare(
+        `SELECT * FROM github_findings WHERE workspace_id = ? AND kind != 'pr_summary' ${status === 'all' ? '' : 'AND status = ?'}
+         ORDER BY updated_at DESC LIMIT 100`,
+      )
+      .all(...(status === 'all' ? [ws.id] : [ws.id, status]));
+    return sendJson(res, 200, { findings: rows.map((r) => ({ ...r })) });
+  }
+
+  const findingMatch = sub.match(/^\/github\/findings\/([^/]+)\/(post|dismiss)$/);
+  if (findingMatch && method === 'POST') {
+    if (!manage) return deny();
+    const row = db.prepare("SELECT * FROM github_findings WHERE id = ? AND workspace_id = ? AND status = 'pending'").get(findingMatch[1], ws.id);
+    if (!row) return sendJson(res, 404, { error: 'Finding not found or no longer pending' });
+    if (findingMatch[2] === 'dismiss') {
+      db.prepare("UPDATE github_findings SET status = 'dismissed', updated_at = ? WHERE id = ?").run(nowIso(), row.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    const repoRow = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, row.repo);
+    if (!repoRow || !improvements?.reviewer) return sendJson(res, 409, { error: 'GitHub is not connected for this repository' });
+    try {
+      const issue = await improvements.reviewer.openIssue(ws, repoRow, row.id, row);
+      return sendJson(res, 200, { ok: true, url: issue?.html_url || '' });
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
+    }
+  }
+
+  // ── MCP servers ──────────────────────────────────────────
+  if (sub === '/mcp-servers' && method === 'GET') {
+    const rows = db.prepare('SELECT * FROM workspace_mcp_servers WHERE workspace_id = ? ORDER BY name').all(ws.id);
+    return sendJson(res, 200, { servers: rows.map(serializeMcpServer), can_manage: manage, can_install_stdio: user.role === 'admin' });
+  }
+
+  if (sub === '/mcp-servers' && method === 'POST') {
+    if (!manage) return deny();
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    // stdio servers run third-party code inside the hub container: admins only.
+    if (body.transport === 'stdio' && user.role !== 'admin') return sendJson(res, 403, { error: 'Only admins can install npx (stdio) MCP servers' });
+    try {
+      const id = saveMcpServer(db, config, ws.id, user, body);
+      const server = mcpPool ? await mcpPool.test(id) : serializeMcpServer(db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(id));
+      return sendJson(res, 201, { server });
+    } catch (err) {
+      const status = String(err.message).includes('UNIQUE') ? 409 : err.status || 400;
+      return sendJson(res, status, { error: status === 409 ? 'A server with that name already exists' : err.message });
+    }
+  }
+
+  const mcpMatch = sub.match(/^\/mcp-servers\/([^/]+)(\/test)?$/);
+  if (mcpMatch) {
+    const row = db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ? AND workspace_id = ?').get(mcpMatch[1], ws.id);
+    if (!row) return sendJson(res, 404, { error: 'MCP server not found' });
+    if (!manage) return deny();
+    if (row.transport === 'stdio' && user.role !== 'admin' && method !== 'GET') {
+      return sendJson(res, 403, { error: 'Only admins can change npx (stdio) MCP servers' });
+    }
+    if (mcpMatch[2] && method === 'POST') {
+      return sendJson(res, 200, { server: mcpPool ? await mcpPool.test(row.id) : serializeMcpServer(row) });
+    }
+    if (!mcpMatch[2] && method === 'PATCH') {
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      if (body.transport === 'stdio' && user.role !== 'admin') return sendJson(res, 403, { error: 'Only admins can install npx (stdio) MCP servers' });
+      try {
+        saveMcpServer(db, config, ws.id, user, body, row);
+      } catch (err) {
+        return sendJson(res, err.status || 400, { error: err.message });
+      }
+      mcpPool?.evict(row.id);
+      return sendJson(res, 200, { server: serializeMcpServer(db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(row.id)) });
+    }
+    if (!mcpMatch[2] && method === 'DELETE') {
+      mcpPool?.evict(row.id);
+      db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(row.id);
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+  return sendJson(res, 404, { error: 'Not found' });
+}
+

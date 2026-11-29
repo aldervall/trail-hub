@@ -12,6 +12,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
 import { callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
+import { createGitHubClient } from './github.js';
+import { createGitHubReviewer } from './github-review.js';
 
 const KINDS = ['sharpen', 'merge', 'stale'];
 const DAY_MS = 86_400_000;
@@ -588,7 +590,7 @@ const today = () => new Date().toISOString().slice(0, 10);
 const memNodes = (ws, ids = []) => [`ws:${ws.id}`, ...ids.filter(Boolean).map((id) => `mem:${id}`)];
 
 /** One background service for embedding refresh, semantic linking and curation across every project. */
-export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub = null } = {}) {
+export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub = null, mcpPool = null, githubClient = null } = {}) {
   let timer = null;
   let running = false;
   let stopped = true;
@@ -610,7 +612,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     last: null,
     current: null,
     lastProvider: null,
-    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0 },
+    today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, toolCalls: 0 },
     recent: [],
   };
 
@@ -619,7 +621,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   function bump(field, n) {
     if (stats.today.date !== today()) {
-      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0 };
+      stats.today = { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, toolCalls: 0 };
     }
     stats.today[field] += n || 0;
   }
@@ -759,6 +761,42 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     return { suggested, autoApplied, links, workspaces: rows.length, errors };
   }
 
+  // GitHub: PR reviews and repository sweeps for projects with the app connected.
+  const reviewer = config?.github?.enabled
+    ? createGitHubReviewer(db, config, {
+        client: githubClient || createGitHubClient(config.github, { fetchImpl }),
+        mcpPool,
+        fetchImpl,
+        publish: (ws, tool, summary, opts) => {
+          if (tool === 'ai_github_review') remember(ws, 'review', summary.replace(/^Reviewed /, ''));
+          if (tool === 'ai_github_issue') remember(ws, 'issue', summary.replace(/^Opened issue on /, ''));
+          publish(ws, tool, summary, opts);
+        },
+        count: (field, n) => bump(field, n),
+      })
+    : null;
+
+  async function githubAll() {
+    if (!reviewer) return { reviewed: 0, workspaces: 0, errors: [] };
+    const rows = db
+      .prepare('SELECT DISTINCT w.id, w.slug, w.name FROM workspaces w JOIN github_repos r ON r.workspace_id = w.id WHERE r.enabled = 1')
+      .all();
+    let reviewed = 0;
+    const errors = [];
+    for (const ws of rows) {
+      stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'reviewing', since: new Date().toISOString() };
+      try {
+        for (const r of await reviewer.runWorkspace(ws)) {
+          reviewed += r.reviewed;
+          errors.push(...r.errors.map((e) => `${ws.slug}/${r.repo}: ${e}`));
+        }
+      } catch (err) {
+        errors.push(`${ws.slug}: ${errorText(err)}`);
+      }
+    }
+    return { reviewed, workspaces: rows.length, errors };
+  }
+
   async function runOnce(options = {}) {
     if (running) return { skipped: true, reason: 'running' };
     running = true;
@@ -766,8 +804,9 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     try {
       const embeddings = options.embeddings === false ? { skipped: true, errors: [] } : await indexAll();
       const curation = options.curation === false ? { skipped: true, errors: [] } : await curateAll();
-      const errors = [...(embeddings.errors || []), ...(curation.errors || [])];
-      const result = { embeddings, curation, errors };
+      const github = options.github === false ? { skipped: true, errors: [] } : await githubAll();
+      const errors = [...(embeddings.errors || []), ...(curation.errors || []), ...(github.errors || [])];
+      const result = { embeddings, curation, github, errors };
       stats.runs += 1;
       stats.lastRunAt = new Date().toISOString();
       stats.last = result;
@@ -883,5 +922,15 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     };
   }
 
-  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, status };
+  /** A webhook arrived: queue the PR and review it now if the worker is idle. */
+  function enqueuePull(repo, number) {
+    if (!reviewer) return 0;
+    const n = reviewer.enqueue(repo, number);
+    if (n && !running && !stopped) {
+      setImmediate(() => runOnce({ embeddings: false, curation: false }).catch(() => {}));
+    }
+    return n;
+  }
+
+  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, reviewer, status };
 }

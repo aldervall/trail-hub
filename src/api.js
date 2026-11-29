@@ -30,6 +30,7 @@ import {
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
+import { handleGitHubSetup, handleWorkspaceIntegrations } from './integrations-api.js';
 import {
   applyLearningSuggestion,
   dismissLearningSuggestion,
@@ -129,6 +130,7 @@ export async function handleApiRequest(
   fetchImpl = fetch,
   liveHub = null,
   improvements = null,
+  mcpPool = null,
 ) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
@@ -555,6 +557,11 @@ export async function handleApiRequest(
       return sendJson(res, 201, { workspace: serialized });
     }
 
+    // GitHub App install callback (browser redirect, signed state)
+    if (path === '/api/v1/github/setup' && method === 'GET') {
+      return handleGitHubSetup(db, config, res, url, user, { fetchImpl });
+    }
+
     // Local AI status for the TV panel: what the worker is doing across the user's projects
     if (path === '/api/v1/ai/status' && method === 'GET') {
       const accessible = getAccessibleWorkspaces(db, user);
@@ -774,6 +781,10 @@ export async function handleApiRequest(
       const wsRow = findAccessibleWorkspace(db, user, wsRef);
       if (!wsRow) return sendJson(res, 404, { error: 'Workspace not found' });
       const ws = serializeWorkspace(wsRow);
+
+      if (sub.startsWith('/github') || sub.startsWith('/mcp-servers')) {
+        return handleWorkspaceIntegrations({ db, config, req, res, method, sub, ws, wsRow, user, improvements, mcpPool });
+      }
 
       if (sub === '' && method === 'GET') {
         return sendJson(res, 200, { workspace: ws });
