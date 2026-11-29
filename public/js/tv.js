@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129m';
+import { MemoryGraphView } from './graph.js?v=20261129o';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -302,13 +302,15 @@ function describeEvent(ev) {
 }
 
 function renderLog() {
-  const lines = state.events.slice(0, 7).reverse(); // newest at the bottom
+  const column = $('tvLog').classList.contains('column');
+  const lines = state.events.slice(0, column ? 16 : 7).reverse(); // newest at the bottom
   const total = lines.length;
+  const fade = column ? 0.06 : 0.13;
   $('tvLogLines').innerHTML = lines
     .map((ev, i) => {
       const d = describeEvent(ev);
       const age = total - 1 - i; // 0 = newest
-      const opacity = Math.max(0.18, 1 - age * 0.13);
+      const opacity = Math.max(0.1, 1 - age * fade);
       return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
         <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
         <div class="what">${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
@@ -317,17 +319,15 @@ function renderLog() {
     .join('');
 }
 
-/** Keep the log inside the free bottom-right cell of the project grid. */
+/** The log is a quiet column along the right edge when the project grid is shown. */
 function placeLog() {
   const el = $('tvLog');
   const slot = state.graphView?.getLogSlotRect?.();
-  if (!slot || window.innerWidth < 900) {
-    el.style.width = '';
-    el.style.maxHeight = '';
-    return;
-  }
-  el.style.width = `${Math.max(320, Math.round(slot.w - 44))}px`;
-  el.style.maxHeight = `${Math.round(slot.h - 24)}px`;
+  const column = Boolean(slot);
+  const changed = el.classList.contains('column') !== column;
+  el.classList.toggle('column', column);
+  el.style.width = column ? `${slot.w}px` : '';
+  if (changed) renderLog();
 }
 
 /** Faint background ticker with the raw detail behind every event. */
@@ -382,9 +382,9 @@ function showCallout(ev) {
 }
 
 function renderFeed() {
+  placeLog();
   renderLog();
   renderBgLog();
-  placeLog();
 }
 
 window.addEventListener('resize', () => requestAnimationFrame(placeLog));

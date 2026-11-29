@@ -206,11 +206,17 @@ export class MemoryGraphView {
     return this.tvDisplay && this.layout === 'constellation' && this.clusters.size > 1;
   }
 
+  /** Width of the activity-log column along the right edge (0 on narrow screens). */
+  get logColumnWidth() {
+    if (!this.cellMode || this.width < 900) return 0;
+    return Math.round(Math.max(340, Math.min(460, this.width * 0.22)));
+  }
+
   computeCells() {
     const list = [...this.clusters.values()];
     const n = list.length;
     if (!n) return;
-    const W = this.width;
+    const W = this.width - this.logColumnWidth;
     const H = Math.max(200, this.height - TV_TOP);
     const now = Date.now();
     const order = [...list].sort(
@@ -219,8 +225,8 @@ export class MemoryGraphView {
     const lead = order[0];
     const hot = n >= 4 && lead && now - (this.activity.get(lead.id) || 0) < HOT_MS ? lead.id : null;
 
-    // Pick the column count that gives the roomiest cells (+1 free slot for the log).
-    const slots = n + (hot ? 3 : 0) + 1;
+    // Pick the column count that gives the roomiest cells.
+    const slots = n + (hot ? 3 : 0);
     let best = { cols: 1, rows: slots, score: -1 };
     for (let cols = 1; cols <= slots; cols += 1) {
       const rows = Math.ceil(slots / cols);
@@ -239,8 +245,6 @@ export class MemoryGraphView {
       taken[0][0] = taken[0][1] = taken[1][0] = taken[1][1] = true;
       cells.set(hot, { c: 0, r: 0, cs: 2, rs: 2 });
     }
-    taken[rows - 1][cols - 1] = true; // bottom-right stays free for the floating log
-    this.logSlot = { x: -W / 2 + (cols - 1) * cw, y: -H / 2 + (rows - 1) * ch, w: cw, h: ch };
     let i = 0;
     for (const cl of order) {
       if (cl.id === hot) continue;
@@ -254,7 +258,7 @@ export class MemoryGraphView {
     this.cellSlots = [];
     for (const cl of list) {
       const g = cells.get(cl.id) || { c: 0, r: 0, cs: 1, rs: 1 };
-      const x = -W / 2 + g.c * cw;
+      const x = -this.width / 2 + g.c * cw; // grid starts at the left edge; the log column is on the right
       const y = -H / 2 + g.r * ch;
       const w = cw * g.cs;
       const h = ch * g.rs;
@@ -322,20 +326,22 @@ export class MemoryGraphView {
     if (!cl?.cell) return false;
     const { x, y, w, h } = cl.cell;
     const H = this.height - TV_TOP;
-    const zoom = Math.max(0.6, Math.min(2.2, Math.min(this.width / (w * 1.3), H / (h * 1.3))));
+    const col = this.logColumnWidth;
+    const zoom = Math.max(0.6, Math.min(2.2, Math.min((this.width - col) / (w * 1.3), H / (h * 1.3))));
     const cx = x + w / 2;
     const cy = y + h / 2;
     this.focusedWs = wsId;
-    this.targetCamera = { x: -cx * zoom, y: TV_TOP / 2 - cy * zoom, zoom };
+    // Center the cell in the area left of the log column.
+    this.targetCamera = { x: -col / 2 - cx * zoom, y: TV_TOP / 2 - cy * zoom, zoom };
     this.markDirty();
     return true;
   }
 
-  /** Screen rect of the free bottom-right cell (fit view), where the floating log lives. */
+  /** Screen rect of the activity-log column along the right edge. */
   getLogSlotRect() {
-    if (!this.cellMode || !this.logSlot) return null;
-    const { x, y, w, h } = this.logSlot;
-    return { x: x + this.width / 2, y: y + this.height / 2 + TV_TOP / 2, w, h };
+    const col = this.logColumnWidth;
+    if (!col) return null;
+    return { x: this.width - col, y: TV_TOP, w: col, h: this.height - TV_TOP };
   }
 
   getNodeScreenPos(id) {
@@ -1636,6 +1642,15 @@ export class MemoryGraphView {
     const timeSec = performance.now() / 1000;
     ctx.clearRect(0, 0, this.width, this.height);
 
+    // Keep the activity-log column clean: nothing is drawn under it, even when zoomed in.
+    const logCol = this.logColumnWidth;
+    if (logCol) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, this.width - logCol, this.height);
+      ctx.clip();
+    }
+
     this.drawBackdrop(ctx);
 
     const activeId = this.hoveredId || this.selectedId;
@@ -1676,6 +1691,7 @@ export class MemoryGraphView {
 
     // Draw crisp screen-space pill labels on top
     this.drawLabels(ctx, activeId, neighborSet);
+    if (logCol) ctx.restore();
   }
 
   needsTvFrame(nowMs) {

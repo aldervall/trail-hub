@@ -371,6 +371,25 @@ a:focus-visible {
   padding: 0;
 }
 
+/* Column mode: full height along the right edge, newest entries at the bottom. */
+.tv-log.column {
+  top: 72px;
+  bottom: 18px;
+  right: 0;
+  padding: 10px 26px 0 22px;
+  border-left: 1px solid rgba(148, 179, 214, 0.06);
+  justify-content: flex-start;
+}
+
+.tv-log.column .tv-log-status {
+  white-space: normal;
+  line-height: 1.5;
+}
+
+.tv-log.column .tv-log-lines {
+  margin-top: auto;
+}
+
 .tv-log {
   display: flex;
   flex-direction: column;
