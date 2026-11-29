@@ -77,6 +77,9 @@
       </div>
     </header>
 
+    <!-- Which project the active tab changes: always visible under the menu -->
+    <div id="projectContext" class="project-context" aria-live="polite"></div>
+
     <main class="main">
       <!-- TAB 1: MEMORY GRAPH -->
       <section id="tab-graph" class="tab-panel active">
@@ -422,7 +425,7 @@
           <div class="card stack">
             <div class="row between">
               <div>
-                <h3>GitHub</h3>
+                <h3>GitHub <span class="pc-inline" data-project-name></span></h3>
                 <p class="muted sm">The local AI reviews pull requests with a comment (it never approves, blocks or pushes code) and can sweep files for bugs.</p>
               </div>
               <div id="ghActions" class="row gap-xs"></div>
@@ -443,7 +446,7 @@
           <div class="card stack">
             <div class="row between">
               <div>
-                <h3>MCP servers</h3>
+                <h3>MCP servers <span class="pc-inline" data-project-name></span></h3>
                 <p class="muted sm">Tools the local AI may use on this project. Only read-only tools are allowed until you switch others on.</p>
               </div>
               <button id="mcpAddBtn" class="btn primary sm">Install MCP server</button>
@@ -567,6 +570,6 @@
 
   <div id="toast" class="toast" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261129k"></script>
+  <script type="module" src="/js/app.js?v=20261129l"></script>
 </body>
 </html>

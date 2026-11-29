@@ -210,6 +210,7 @@ async function loadWorkspaces(selectSlug = null) {
   state.activeWorkspace = target;
   if (target) sel.value = target.slug;
   syncTvWorkspaceSelect();
+  renderProjectContext();
 }
 
 function syncTvWorkspaceSelect() {
@@ -226,6 +227,7 @@ function syncTvWorkspaceSelect() {
 
 $('workspaceSelect').addEventListener('change', async (e) => {
   state.activeWorkspace = state.workspaces.find((w) => w.slug === e.target.value) || null;
+  renderProjectContext({ flash: true });
   state.activeDeck = null;
   state.activeSlideIndex = 0;
   connectLiveStream();
@@ -284,7 +286,58 @@ function applyHashNavigation() {
   }
 }
 
+// ---------------- ACTIVE PROJECT CONTEXT ----------------
+
+const projectHue = (slug) => {
+  let h = 0;
+  for (const ch of String(slug || '')) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return h;
+};
+
+/** Makes it obvious which project the current tab reads and changes. */
+function renderProjectContext({ flash = false } = {}) {
+  const el = $('projectContext');
+  if (!el) return;
+  const ws = state.activeWorkspace;
+  const tabLabel = document.querySelector(`.nav-tab[data-tab="${state.activeTab}"]`)?.textContent || '';
+  const allGraph = state.activeTab === 'graph' && $('graphAllWs')?.checked;
+  if (!ws && !allGraph) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  document.querySelectorAll('[data-project-name]').forEach((n) => {
+    n.textContent = ws ? `· ${ws.name}` : '';
+  });
+  el.classList.toggle('all', Boolean(allGraph));
+  el.style.setProperty('--project-hue', String(projectHue(ws?.slug)));
+  if (allGraph) {
+    el.innerHTML = `<span class="pc-label">Viewing</span><span class="pc-name">All projects</span><span class="pc-hint">View only · pick one project to change it</span>`;
+    return;
+  }
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const meta = [ws.team_name, plural(ws.learning_count ?? 0, 'memory').replace(/memorys$/, 'memories'), plural((ws.repos || []).length, 'repo')]
+    .filter(Boolean)
+    .join(' · ');
+  el.innerHTML = `
+    <span class="pc-label">Project</span>
+    <span class="pc-name">${esc(ws.name)}</span>
+    <span class="pc-meta">${esc(meta)}</span>
+    <span class="pc-hint">${esc(tabLabel)} changes apply to this project</span>
+    <button id="pcSwitchBtn" class="btn ghost xs" type="button">Switch project</button>`;
+  $('pcSwitchBtn').addEventListener('click', () => {
+    const sel = $('workspaceSelect');
+    sel.focus();
+    sel.showPicker?.();
+  });
+  if (flash) {
+    el.classList.add('flash');
+    setTimeout(() => el.classList.remove('flash'), 700);
+  }
+}
+
 async function refreshActiveTab() {
+  renderProjectContext();
   if (!state.activeWorkspace && state.activeTab !== 'connect') return;
   if (state.activeTab === 'graph') await loadGraph();
   if (state.activeTab === 'memories') await loadMemories();
@@ -295,6 +348,8 @@ async function refreshActiveTab() {
 }
 
 // ---------------- GITHUB & TOOLS ----------------
+
+const projectName = () => state.activeWorkspace?.name || 'this project';
 
 async function loadIntegrationsTab() {
   const slug = state.activeWorkspace?.slug;
@@ -321,8 +376,8 @@ function renderGitHub(base, gh) {
   actions.innerHTML = !gh.configured
     ? '<span class="pill">GitHub App not configured on the hub</span>'
     : gh.can_manage
-      ? `<button id="ghConnectBtn" class="btn ${connected ? 'ghost' : 'primary'} sm">${connected ? 'Add repositories' : 'Connect GitHub'}</button>${
-          connected ? '<button id="ghDisconnectBtn" class="btn ghost sm">Disconnect</button>' : ''
+      ? `<button id="ghConnectBtn" class="btn ${connected ? 'ghost' : 'primary'} sm">${connected ? 'Add repositories' : `Connect GitHub to ${esc(projectName())}`}</button>${
+          connected ? `<button id="ghDisconnectBtn" class="btn ghost sm">Disconnect ${esc(projectName())}</button>` : ''
         }`
       : '';
   if (!gh.configured) {
@@ -372,7 +427,7 @@ function renderGitHub(base, gh) {
   });
   $('ghDisconnectBtn')?.addEventListener('click', async () => {
     await api(`${base}/github`, { method: 'DELETE' });
-    toast('GitHub disconnected from this project');
+    toast(`GitHub disconnected from ${projectName()}`);
     await loadIntegrationsTab();
   });
 }
@@ -420,6 +475,7 @@ async function loadFindings(base) {
 function renderMcp(base, data) {
   const el = $('mcpServers');
   $('mcpAddBtn').hidden = !data.can_manage;
+  $('mcpAddBtn').textContent = `Install MCP server on ${projectName()}`;
   $('mcpAddBtn').onclick = () => openMcpModal(base, data.can_install_stdio);
   if (!data.servers?.length) {
     el.innerHTML = `<div class="muted sm">${esc(data.error || 'No MCP servers on this project yet.')}</div>`;
@@ -495,7 +551,7 @@ function renderMcp(base, data) {
 
 function openMcpModal(base, canStdio) {
   openModal(
-    'Install MCP server',
+    `Install MCP server on ${projectName()}`,
     `<form id="mcpForm" class="stack sm">
       <label><span>Name</span><input name="name" required placeholder="e.g. fetch" /></label>
       <label><span>Type</span>
@@ -542,7 +598,11 @@ function openMcpModal(base, canStdio) {
           }
           const { server } = await api(`${base}/mcp-servers`, { method: 'POST', body });
           closeModal();
-          toast(server.status === 'ok' ? `Installed ${server.name}: ${server.tools.length} tool(s)` : `Installed, but the test failed: ${server.last_error}`);
+          toast(
+            server.status === 'ok'
+              ? `Installed ${server.name} on ${projectName()}: ${server.tools.length} tool(s)`
+              : `Installed on ${projectName()}, but the test failed: ${server.last_error}`,
+          );
           await loadIntegrationsTab();
         } catch (err) {
           toast(err instanceof SyntaxError ? 'Headers and environment must be valid JSON' : err.message);
@@ -644,6 +704,7 @@ function initGraphView() {
 
   $('graphSearch').addEventListener('input', (e) => state.graphView.setSearch(e.target.value));
   $('graphAllWs').addEventListener('change', () => {
+    renderProjectContext();
     connectLiveStream();
     loadGraph();
   });
