@@ -66,6 +66,8 @@ export function loadConfig(env = process.env) {
     staleConfidence: clamp01(env.CURATION_STALE_CONFIDENCE, 0.95),
     linkThreshold: clamp01(env.CURATION_LINK_THRESHOLD, 0.82),
     mergeThreshold: clamp01(env.CURATION_MERGE_THRESHOLD, 0.95),
+    // A proposed memory this similar to an existing one is not proposed again.
+    dedupThreshold: clamp01(env.CURATION_DEDUP_THRESHOLD, 0.9),
     maxAutoPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_AUTO_PER_PASS || '5', 10) || 0),
     maxLinksPerPass: Math.max(0, Number.parseInt(env.CURATION_MAX_LINKS_PER_PASS || '10', 10) || 0),
     promptChars: Math.max(2000, Number.parseInt(env.CURATION_PROMPT_CHARS || '9000', 10) || 9000),
@@ -110,6 +112,14 @@ export function loadConfig(env = process.env) {
     // are allowed; an empty value falls back to the repository owner.
     mention: String(env.GITHUB_MENTION || '').trim(),
   };
+  // Semgrep pre-scan for PR reviews (all projects). Quietly off if not installed.
+  const semgrep = {
+    enabled: env.SEMGREP_ENABLED !== '0' && env.SEMGREP_ENABLED !== 'false',
+    bin: String(env.SEMGREP_BIN || 'semgrep').trim(),
+    configs: String(env.SEMGREP_CONFIG || 'p/default').split(/[\s,]+/).filter(Boolean),
+    maxFiles: Math.max(1, Number.parseInt(env.SEMGREP_MAX_FILES || '12', 10) || 12),
+    timeoutMs: Math.max(5000, Number.parseInt(env.SEMGREP_TIMEOUT_MS || '90000', 10) || 90_000),
+  };
   github.enabled = Boolean(github.appId && github.appSlug && github.privateKey && github.webhookSecret);
 
   return {
@@ -143,6 +153,7 @@ export function loadConfig(env = process.env) {
     },
     ai: { localChat, embeddings, curation },
     github,
+    semgrep,
   };
 }
 
