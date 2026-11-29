@@ -11,6 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
+import { learnSystem, reviewSystem, sweepSystem } from './prompts.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
 
@@ -297,13 +298,7 @@ export function createGitHubReviewer(
       schema: FINDINGS_SCHEMA,
       tools: agentTools(ws, repoRow, headSha),
       onToolCall: onTool(ws, repo),
-      system: [
-        `You review pull requests for the "${ws.name}" project in ${repo}.`,
-        staticHits ? 'Semgrep static analysis already flagged lines in this diff: confirm each real one as a finding (keep its path and line) and drop false positives.' : '',
-        'Find real bugs, security problems and clear violations of the team memories. Ignore style nits.',
-        'Use line numbers from the new (+) side of the diff. Report at most 6 findings; it is fine to report none.',
-        'Give an honest confidence between 0 and 1.',
-      ].join(' '),
+      system: reviewSystem({ project: ws.name, repo, hasStatic: Boolean(staticHits) }),
       prompt: [
         `PR #${number}: ${pr.title}`,
         pr.body ? `Description: ${String(pr.body).slice(0, 1200)}` : '',
@@ -471,11 +466,7 @@ export function createGitHubReviewer(
         tools: agentTools(ws, repoRow, ref),
         onToolCall: onTool(ws, repoRow.full_name),
         maxSteps: 4,
-        system: [
-          `You audit files in ${repoRow.full_name} for the "${ws.name}" project.`,
-          'Report only concrete bugs, security problems or data-loss risks, with the line number. Ignore style.',
-          'Report at most 3 findings; reporting none is normal. Give an honest confidence between 0 and 1.',
-        ].join(' '),
+        system: sweepSystem({ project: ws.name, repo: repoRow.full_name }),
         prompt: `File ${path}:\n${excerpt}`,
       });
       for (const raw of (output?.findings || []).slice(0, 3)) {
@@ -753,8 +744,7 @@ export function createGitHubReviewer(
         schema: LEARNING_SCHEMA,
         tools: [],
         maxSteps: 1,
-        system:
-          'You turn a merged pull request into one durable team memory, or none. Never repeat something the team already remembers.',
+        system: learnSystem(),
         prompt: [
           `Merged PR ${repoRow.full_name}#${number}: ${pr.title}`,
           pr.body ? String(pr.body).slice(0, 1500) : '',
@@ -763,7 +753,6 @@ export function createGitHubReviewer(
           staticHits ? `Semgrep findings on added lines:\n${staticHits}` : '',
           known ? `Memories the team already has (do not duplicate):\n${known}` : '',
           diff ? `Diff:\n${diff}` : '',
-          'If it establishes a convention, gotcha or fix worth remembering that is NOT already covered above, return {"learning":{"title","body","confidence"}}; otherwise {"learning":null}.',
         ]
           .filter(Boolean)
           .join('\n\n'),

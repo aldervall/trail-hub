@@ -14,6 +14,7 @@ import { callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
 import { createGitHubReviewer } from './github-review.js';
+import { CURATION_RUBRIC, curationSystem } from './prompts.js';
 
 const KINDS = ['sharpen', 'merge', 'stale'];
 const DAY_MS = 86_400_000;
@@ -96,12 +97,7 @@ function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [], bodyCh
       return `${index + 1}. id=${item.id}\n   title: ${item.title}\n   body: ${excerpt}`;
     })
     .join('\n');
-  const systemPrompt = [
-    `You improve the memory notes of the "${workspace.name}" workspace.`,
-    'Propose only small, reviewable improvements. Never invent facts or remove safety rules.',
-    'Return JSON only. Use at most 5 suggestions.',
-    'Give every suggestion an honest confidence between 0 and 1; only use 0.9 or more when you are certain.',
-  ].join(' ');
+  const systemPrompt = curationSystem({ project: workspace.name });
   const prompt = [
     'Review these learnings for: sharper title/body wording, near-duplicates to merge, and clearly stale notes.',
     'For "sharpen", include the complete replacement title and body. Keep every fact, command and path.',
@@ -109,6 +105,7 @@ function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [], bodyCh
     'For "merge", include duplicate_of with the id of the canonical note to keep.',
     'For "stale", give a rationale; do not include new text.',
     'Only use learning ids from the list below.',
+    CURATION_RUBRIC,
     mergeHints.length
       ? `The embedder flags these pairs as near-duplicates (check them first):\n${mergeHints
           .map((h) => `- ${h.learning_id} looks like ${h.duplicate_of} (similarity ${h.score.toFixed(2)})`)
