@@ -125,9 +125,20 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
   }
   const onTool = (ws, repo) => (call) => {
     count('toolCalls', 1);
-    publish(ws, 'ai_tool', `Local AI used ${call.name}${call.ok ? '' : ' (failed)'} on ${repo}`, {
+    const a = call.args || {};
+    const action =
+      call.name === 'read_repo_file'
+        ? `read ${a.path || '?'}`
+        : call.name === 'list_repo_files'
+          ? `listed ${a.prefix || '/'}`
+          : call.name === 'search_memories'
+            ? `searched memories "${String(a.query || '').slice(0, 60)}"`
+            : call.mcp
+              ? `used ${call.mcp.server}/${call.mcp.tool}`
+              : `used ${call.name}`;
+    publish(ws, 'ai_tool', `Local AI ${action}${call.ok ? '' : ' (failed)'} — ${repo}`, {
       nodeIds: memNodes(ws, repo),
-      meta: { tool: call.name, ok: call.ok, ms: call.ms, mcp: call.mcp },
+      meta: { tool: call.name, ok: call.ok, ms: call.ms, mcp: call.mcp, repo, path: a.path || '' },
     });
   };
 
@@ -223,7 +234,16 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
     count('reviewed', 1);
     publish(ws, 'ai_github_review', `Reviewed ${repo}#${number}: ${inline.length} comment(s), ${findings.length - inline.length} to check`, {
       nodeIds: memNodes(ws, repo, guard.conflicts.map((c) => c.learning_id)),
-      meta: { repo, number, url, comments: inline.length, findings: findings.length, toolCalls: toolCalls.length },
+      meta: {
+        repo,
+        number,
+        url,
+        comments: inline.length,
+        findings: findings.length,
+        toolCalls: toolCalls.length,
+        files: [...patches.keys()].slice(0, 5),
+        path: inline[0] ? `${inline[0].path}:${inline[0].line}` : [...patches.keys()][0] || '',
+      },
     });
     return { reviewed: true, comments: inline.length, findings: findings.length, url };
   }
@@ -253,7 +273,7 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
     count('issues', 1);
     publish(ws, 'ai_github_issue', `Opened issue on ${repoRow.full_name}: ${f.title}`, {
       nodeIds: memNodes(ws, repoRow.full_name),
-      meta: { repo: repoRow.full_name, url: issue?.html_url || '' },
+      meta: { repo: repoRow.full_name, url: issue?.html_url || '', path: `${f.path}${f.line ? `:${f.line}` : ''}` },
     });
     return issue;
   }
@@ -281,6 +301,10 @@ export function createGitHubReviewer(db, config, { client, mcpPool = null, fetch
     for (const path of batch) {
       const file = await client.getFile(repoRow.installation_id, repoRow.full_name, path, ref);
       if (!file?.text) continue;
+      publish(ws, 'ai_github_scan', `Local AI audited ${path} — ${repoRow.full_name}`, {
+        nodeIds: memNodes(ws, repoRow.full_name),
+        meta: { repo: repoRow.full_name, path, bytes: file.size || file.text.length },
+      });
       const numbered = file.text
         .split('\n')
         .map((line, i) => `${i + 1}: ${line}`)

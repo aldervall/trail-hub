@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129k';
+import { MemoryGraphView } from './graph.js?v=20261129m';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -25,16 +25,6 @@ function esc(str) {
     .replace(/"/g, '&quot;');
 }
 
-function formatTimeAgo(iso) {
-  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso || '')) / 1000));
-  if (diffSec < 5) return 'just now';
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  return `${hrs}h ago`;
-}
-
 function toolLabel(ev) {
   if (ev.tool === 'check_diff' && Number(ev.meta?.conflicts || 0) > 0) return 'CONFLICT';
   const labels = {
@@ -50,14 +40,13 @@ function toolLabel(ev) {
     ai_github_review: 'AI REVIEW',
     ai_github_issue: 'AI ISSUE',
     ai_github_finding: 'AI SWEEP',
+    ai_github_scan: 'AI AUDIT',
     ai_tool: 'AI TOOL',
   };
   return labels[ev.tool] || String(ev.tool || 'event').replace(/_/g, ' ').toUpperCase();
 }
 
 // ── Local AI panel ───────────────────────────────────────────
-const AI_KIND_LABEL = { link: 'link', sharpen: 'sharpen', merge: 'merge', stale: 'archive', review: 'PR review', issue: 'issue' };
-
 function formatUntil(iso) {
   const ms = Date.parse(iso || '') - Date.now();
   if (!Number.isFinite(ms)) return '';
@@ -69,51 +58,34 @@ function formatUntil(iso) {
 }
 
 function renderAiPanel(data) {
-  const panel = $('tvAiPanel');
+  const el = $('tvLogStatus');
   if (!data || (!data.enabled?.embeddings && !data.enabled?.curation)) {
-    panel.hidden = true;
+    el.textContent = '';
     return;
   }
-  panel.hidden = false;
   const w = data.worker || {};
   const working = Boolean(w.running || w.current);
   const failing = !working && Number(w.consecutiveFailures || 0) > 0;
-  panel.classList.toggle('working', working);
-  panel.classList.toggle('error', failing);
-  panel.classList.toggle('idle', !working && !failing);
-  $('tvAiState').textContent = working ? 'WORKING' : failing ? 'RETRYING' : 'IDLE';
-
-  const answered = w.lastProvider?.model;
-  $('tvAiModels').textContent = [
-    answered ? `${answered} answering` : data.models?.chat,
-    data.models?.embeddings ? `embed ${data.models.embeddings.replace(/:latest$/, '')}` : '',
+  const model = w.lastProvider?.model || data.models?.chat || 'local model';
+  const phase = { embedding: 'embedding', linking: 'linking', curating: 'curating', reviewing: 'reviewing GitHub for' }[w.current?.phase] || 'working on';
+  const now = working
+    ? `${phase} ${w.current?.workspace || 'projects'}`
+    : failing
+      ? `retrying ${formatUntil(w.nextRunAt)}`
+      : `idle · next pass ${formatUntil(w.nextRunAt) || 'soon'}`;
+  const t = w.today || {};
+  const today = [
+    t.embedded ? `${t.embedded} embedded` : '',
+    t.links ? `${t.links} linked` : '',
+    t.autoApplied ? `${t.autoApplied} improved` : '',
+    t.reviewed ? `${t.reviewed} PRs` : '',
+    data.suggestions?.pending ? `${data.suggestions.pending} to review` : '',
   ]
     .filter(Boolean)
     .join(' · ');
-
-  const phase = { embedding: 'Embedding', linking: 'Linking', curating: 'Curating', reviewing: 'Reviewing GitHub for' }[w.current?.phase] || 'Working on';
-  $('tvAiNow').innerHTML = working
-    ? `${esc(phase)} <strong>${esc(w.current?.workspace || 'projects')}</strong>`
-    : failing
-      ? `Endpoint trouble · next try ${esc(formatUntil(w.nextRunAt))}`
-      : `Next pass ${esc(formatUntil(w.nextRunAt) || 'scheduled')} · ${esc(String(data.embedded || 0))} notes embedded`;
-
-  const t = w.today || {};
-  const stat = (n, label) => `<div class="tv-ai-stat"><b>${esc(String(n || 0))}</b><span>${esc(label)}</span></div>`;
-  $('tvAiCounters').innerHTML = [
-    stat(t.embedded, 'embedded'),
-    stat(t.links, 'linked'),
-    stat(t.autoApplied, 'improved'),
-    stat(t.reviewed, 'PRs'),
-    stat(data.suggestions?.pending, 'to review'),
-  ].join('');
-
-  const recent = (w.recent || []).slice(0, 3);
-  $('tvAiRecent').innerHTML = recent
-    .map(
-      (r) => `<div class="tv-ai-change"><em>${esc(AI_KIND_LABEL[r.kind] || r.kind)}</em><span>${esc(r.title)} · ${esc(formatTimeAgo(r.at))}</span></div>`,
-    )
-    .join('');
+  el.classList.toggle('working', working);
+  el.classList.toggle('failing', failing);
+  el.textContent = `LOCAL AI · ${model} · ${now}${today ? ` · today ${today}` : ''}`;
 }
 
 async function refreshAiPanel() {
@@ -131,11 +103,6 @@ function queueAiRefresh() {
     aiRefreshQueued = null;
     refreshAiPanel();
   }, 600);
-}
-
-function toolClass(ev) {
-  if (ev.tool === 'check_diff' && Number(ev.meta?.conflicts || 0) > 0) return 'check_diff_conflict';
-  return ev.tool || 'get_context';
 }
 
 async function api(path, opts = {}) {
@@ -308,71 +275,130 @@ async function loadGraph() {
   state.graphView.resize();
 }
 
-function renderSpotlight(ev) {
-  const el = $('tvSpotlight');
-  if (!ev) {
-    el.innerHTML = `<div class="tv-spotlight-head">
-      <span class="tv-badge idle">LISTENING LIVE</span>
-      <span class="tv-spotlight-meta">Start coding on your computer to watch memories illuminate</span>
-    </div>`;
+const AI_ACTOR = /^local ai$/i;
+
+function clockTime(iso) {
+  const d = new Date(iso || Date.now());
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+/** One log line: who did what to which file, in which project. */
+function describeEvent(ev) {
+  const meta = ev.meta || {};
+  const isAi = AI_ACTOR.test(ev.actor_name || '') || String(ev.tool || '').startsWith('ai_');
+  let action = String(ev.summary || ev.query || toolLabel(ev).toLowerCase()).replace(/^Local AI\s+/i, '');
+  if (ev.workspace_slug) action = action.replace(new RegExp(`\\s+(—|in|for)\\s+${ev.workspace_name || ev.workspace_slug}$`, 'i'), '');
+  const files = [meta.path, ...(Array.isArray(meta.files) ? meta.files : []), meta.file].filter(Boolean);
+  const file = files.find((f) => !action.includes(String(f))) || '';
+  return {
+    time: clockTime(ev.created_at),
+    actor: isAi ? 'Local AI' : ev.actor_name || 'Agent',
+    kind: isAi ? 'ai' : ev.tool === 'check_diff' && Number(meta.conflicts || 0) > 0 ? 'conflict' : 'agent',
+    action,
+    file: file ? String(file) : '',
+    title: meta.title && !action.includes(meta.title) ? meta.title : '',
+    project: ev.workspace_slug || ev.workspace_name || '',
+  };
+}
+
+function renderLog() {
+  const lines = state.events.slice(0, 7).reverse(); // newest at the bottom
+  const total = lines.length;
+  $('tvLogLines').innerHTML = lines
+    .map((ev, i) => {
+      const d = describeEvent(ev);
+      const age = total - 1 - i; // 0 = newest
+      const opacity = Math.max(0.18, 1 - age * 0.13);
+      return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
+        <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
+        <div class="what">${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
+      </li>`;
+    })
+    .join('');
+}
+
+/** Keep the log inside the free bottom-right cell of the project grid. */
+function placeLog() {
+  const el = $('tvLog');
+  const slot = state.graphView?.getLogSlotRect?.();
+  if (!slot || window.innerWidth < 900) {
+    el.style.width = '';
+    el.style.maxHeight = '';
     return;
   }
-  const hits = Array.isArray(ev.meta?.hits) ? ev.meta.hits : [];
-  const files = Array.isArray(ev.meta?.files) ? ev.meta.files : [];
-  el.innerHTML = `
-    <div class="tv-spotlight-head">
-      <span class="tv-badge ${esc(toolClass(ev))}">${esc(toolLabel(ev))}</span>
-      <span class="tv-spotlight-meta">${esc(ev.actor_name)} · ${esc(ev.repo || ev.workspace_name || ev.workspace_slug)} · ${esc(formatTimeAgo(ev.created_at))}</span>
-    </div>
-    ${ev.query ? `<div class="tv-spotlight-query">${esc(ev.query)}</div>` : ''}
-    ${ev.summary ? `<div class="tv-spotlight-summary">${esc(ev.summary)}</div>` : ''}
-    ${files.length ? `<div class="tv-spotlight-files">Files: ${esc(files.slice(0, 4).join(', '))}</div>` : ''}
-    ${
-      hits.length
-        ? `<div class="tv-hit-row">${hits
-            .slice(0, 4)
-            .map((h) => `<span class="tv-hit-chip ${esc(h.type || 'learning')}">${esc(h.title)}</span>`)
-            .join('')}</div>`
-        : ''
+  el.style.width = `${Math.max(320, Math.round(slot.w - 44))}px`;
+  el.style.maxHeight = `${Math.round(slot.h - 24)}px`;
+}
+
+/** Faint background ticker with the raw detail behind every event. */
+function renderBgLog() {
+  const rows = state.events.slice(0, 48).map((ev) => {
+    const m = ev.meta || {};
+    const detail = [
+      m.repo && `repo=${m.repo}`,
+      m.path && `path=${m.path}`,
+      Array.isArray(m.files) && m.files.length && `files=${m.files.slice(0, 3).join(',')}`,
+      m.tool && `tool=${m.tool}`,
+      m.ms && `${m.ms}ms`,
+      m.indexed && `indexed=${m.indexed}`,
+      m.model && `model=${m.model}`,
+      m.findings !== undefined && `findings=${m.findings}`,
+      ev.query && `q="${String(ev.query).slice(0, 60)}"`,
+      Array.isArray(ev.node_ids) && ev.node_ids.length && `nodes=${ev.node_ids.length}`,
+    ]
+      .filter(Boolean)
+      .join('  ');
+    return `${clockTime(ev.created_at)}  ${ev.workspace_slug || ''}  ${ev.tool}  ${ev.actor_name || ''}  ${detail}`;
+  });
+  $('tvBgLog').textContent = rows.join('\n');
+}
+
+let calloutTimer = null;
+let calloutRaf = null;
+function showCallout(ev) {
+  const el = $('tvCallout');
+  const ids = Array.isArray(ev.node_ids) ? ev.node_ids : [];
+  const target = ids.find((id) => id.startsWith('mem:')) || ids.find((id) => id.startsWith('repo:')) || ids.find((id) => id.startsWith('ws:'));
+  if (!target || !state.graphView) return;
+  const d = describeEvent(ev);
+  el.className = `tv-callout ${d.kind}`;
+  el.innerHTML = `<b>${esc(d.actor)}</b> · ${esc(d.action)}${d.file ? ` · <code>${esc(d.file)}</code>` : ''}`;
+  el.hidden = false;
+  if (calloutTimer) clearTimeout(calloutTimer);
+  if (calloutRaf) cancelAnimationFrame(calloutRaf);
+  const follow = () => {
+    const pos = state.graphView.getNodeScreenPos(target);
+    if (pos) {
+      el.style.transform = `translate(${Math.round(pos.x + pos.radius + 14)}px, ${Math.round(pos.y - 14)}px)`;
     }
-  `;
+    calloutRaf = requestAnimationFrame(follow);
+  };
+  follow();
+  calloutTimer = setTimeout(() => {
+    el.hidden = true;
+    cancelAnimationFrame(calloutRaf);
+    calloutRaf = null;
+  }, 8000);
 }
 
 function renderFeed() {
-  const list = state.events || [];
-  $('tvEventCounter').textContent = `${list.length} event${list.length === 1 ? '' : 's'}`;
-  const container = $('tvFeedList');
-  if (!list.length) {
-    container.innerHTML =
-      '<div class="tv-event-sub">No live events yet. Call get_context or press Test Pulse.</div>';
-    renderSpotlight(null);
-    return;
+  renderLog();
+  renderBgLog();
+  placeLog();
+}
+
+window.addEventListener('resize', () => requestAnimationFrame(placeLog));
+
+/** History makes the cells sort by real recent activity right away. */
+function seedActivity(events) {
+  const g = state.graphView;
+  if (!g?.activity) return;
+  for (const ev of events) {
+    const t = Date.parse(ev.created_at || '');
+    if (ev.workspace_id && Number.isFinite(t) && t > (g.activity.get(ev.workspace_id) || 0)) g.activity.set(ev.workspace_id, t);
   }
-
-  container.innerHTML = list
-    .slice(0, 4)
-    .map(
-      (ev) => `<button type="button" class="tv-event-btn" data-id="${esc(ev.id)}">
-        <div class="tv-event-top">
-          <span class="tv-badge ${esc(toolClass(ev))}">${esc(toolLabel(ev))}</span>
-          <span>${esc(formatTimeAgo(ev.created_at))}</span>
-        </div>
-        <div class="tv-event-summary">${esc(ev.summary || ev.query || ev.tool)}</div>
-        <div class="tv-event-sub">${esc(ev.actor_name)} · ${esc(ev.repo || ev.workspace_name || ev.workspace_slug)}</div>
-      </button>`,
-    )
-    .join('');
-
-  container.querySelectorAll('.tv-event-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const ev = state.events.find((x) => x.id === btn.dataset.id);
-      if (!ev) return;
-      renderSpotlight(ev);
-      state.graphView.triggerLiveEvent(ev);
-    });
-  });
-
-  renderSpotlight(list[0]);
+  g.refreshCells?.();
+  if (g.cellMode) g.computeCells();
 }
 
 function connectStream() {
@@ -406,6 +432,7 @@ function connectStream() {
       const data = JSON.parse(msg.data);
       state.events = data.history || [];
       renderFeed();
+      seedActivity(state.events);
     } catch {
       /* ignore */
     }
@@ -422,6 +449,7 @@ function connectStream() {
         await loadGraph();
       }
       state.graphView.triggerLiveEvent(ev);
+      if (ev.tool !== 'ai_working') showCallout(ev);
     } catch {
       /* ignore */
     }
@@ -475,6 +503,10 @@ async function startLiveMap() {
       if (state.events.length) renderFeed();
     }, 15000);
     setInterval(refreshAiPanel, 15000);
+    setInterval(() => {
+      state.graphView?.refreshCells?.();
+      placeLog();
+    }, 15000);
   }
 }
 

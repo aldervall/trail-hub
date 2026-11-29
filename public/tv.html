@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1600" />
   <title>Trail Live — TV Memory Map</title>
-  <link rel="stylesheet" href="/css/tv.css" />
+  <link rel="stylesheet" href="/css/tv.css?v=20261129m" />
 </head>
 <body>
   <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
@@ -75,37 +75,19 @@
       </div>
     </header>
 
-    <section class="tv-bottom-hud">
-      <div id="tvSpotlight" class="tv-spotlight">
-        <div class="tv-spotlight-head">
-          <span class="tv-badge idle">LISTENING LIVE</span>
-          <span class="tv-spotlight-meta">Start coding on your computer to watch memories illuminate</span>
-        </div>
-      </div>
+    <!-- Ambient detail: a very faint ticker of everything happening, behind the HUD -->
+    <div id="tvBgLog" class="tv-bg-log" aria-hidden="true"></div>
 
-      <div class="tv-hud-right">
-        <aside id="tvAiPanel" class="tv-ai-panel idle" hidden aria-live="polite">
-          <div class="tv-ai-head">
-            <span class="tv-ai-title"><span class="tv-ai-orb" aria-hidden="true"></span>LOCAL AI</span>
-            <span id="tvAiState" class="tv-ai-state">IDLE</span>
-          </div>
-          <div id="tvAiModels" class="tv-ai-models"></div>
-          <div id="tvAiNow" class="tv-ai-now"></div>
-          <div id="tvAiCounters" class="tv-ai-counters"></div>
-          <div id="tvAiRecent" class="tv-ai-recent"></div>
-        </aside>
+    <!-- Points at the node the current event touches while the camera is zoomed in -->
+    <div id="tvCallout" class="tv-callout" hidden></div>
 
-        <aside class="tv-feed-panel">
-          <div class="tv-feed-header">
-            <span>LIVE MEMORY TRAIL</span>
-            <span id="tvEventCounter" class="tv-feed-count">0 events</span>
-          </div>
-          <div id="tvFeedList" class="tv-feed-list"></div>
-        </aside>
-      </div>
+    <!-- Frameless floating log, bottom-right -->
+    <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
+      <div id="tvLogStatus" class="tv-log-status"></div>
+      <ol id="tvLogLines" class="tv-log-lines"></ol>
     </section>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261129k"></script>
+  <script type="module" src="/js/tv.js?v=20261129m"></script>
 </body>
 </html>

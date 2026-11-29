@@ -483,6 +483,8 @@ export async function runCurationForWorkspace(
             learning_id: learning.id,
             duplicate_of: duplicateOf || null,
             title: title || learning.title,
+            files: (learning.files || []).slice(0, 3),
+            repo: learning.repo || '',
           });
           continue;
         }
@@ -678,7 +680,11 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       for (const link of semantic.links.slice(0, 3)) remember(ws, 'link', `${link.from_title} ↔ ${link.to_title}`);
       publish(ws, 'ai_link', `Linked ${semantic.links.length} related memor${semantic.links.length === 1 ? 'y' : 'ies'} in ${ws.name}`, {
         nodeIds: memNodes(ws, semantic.links.flatMap((l) => [l.from, l.to]).slice(0, 40)),
-        meta: { links: semantic.links.length, graphChanged: true },
+        meta: {
+          links: semantic.links.length,
+          pairs: semantic.links.slice(0, 3).map((l) => [l.from_title, l.to_title]),
+          graphChanged: true,
+        },
       });
     }
 
@@ -697,7 +703,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       remember(ws, change.kind, change.title);
       publish(ws, AUTO_TOOL[change.kind] || 'ai_curation', `Local AI ${change.kind === 'stale' ? 'archived' : change.kind === 'merge' ? 'merged' : 'sharpened'} "${change.title}"`, {
         nodeIds: memNodes(ws, [change.learning_id, change.duplicate_of]),
-        meta: { kind: change.kind, suggestion_id: change.id, graphChanged: true },
+        meta: { kind: change.kind, suggestion_id: change.id, title: change.title, files: change.files || [], repo: change.repo || '', graphChanged: true },
       });
     }
     if (curation.suggested > 0) {

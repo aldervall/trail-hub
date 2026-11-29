@@ -90,6 +90,25 @@ function polygonPath(ctx, cx, cy, r, sides, rotation = -Math.PI / 2) {
   ctx.closePath();
 }
 
+// TV "All Projects" cell layout
+const TV_TOP = 64; // px reserved for the top bar
+const HOT_MS = 90_000; // a project stays "working" (big cell) this long after an event
+const ACTIVE_MS = 10 * 60_000; // projects idle longer than this are dimmed
+const HUB_TYPES = new Set(['repo', 'brand', 'deck']);
+const MEMORY_TYPES = new Set(['rule', 'learning', 'skill']);
+
+function relativeTime(ms) {
+  if (!ms) return 'no activity yet';
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 15) return 'active just now';
+  if (s < 60) return `active ${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `active ${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `active ${h}h ago`;
+  return `active ${Math.round(h / 24)}d ago`;
+}
+
 function hashUnit(str) {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
@@ -147,6 +166,10 @@ export class MemoryGraphView {
     this.tvDisplay = false;
     this.compactClusters = false;
     this.autoFollowResetTimer = null;
+    this.activity = new Map(); // workspaceId -> last activity ms
+    this.hotWs = null;
+    this.cellSlots = [];
+    this._cellsSettled = true;
     this._textWidthCache = new Map();
     this._dirty = true;
     this._orbitSettled = false;
@@ -171,7 +194,154 @@ export class MemoryGraphView {
     this.canvas.width = Math.floor(this.width * dpr);
     this.canvas.height = Math.floor(this.height * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.cellMode) {
+      this.computeCells();
+      if (!this.focusedWs) this.fitToScreen();
+    }
     this.markDirty();
+  }
+
+  /** TV "All Projects": every project gets its own cell in a grid that fills the screen. */
+  get cellMode() {
+    return this.tvDisplay && this.layout === 'constellation' && this.clusters.size > 1;
+  }
+
+  computeCells() {
+    const list = [...this.clusters.values()];
+    const n = list.length;
+    if (!n) return;
+    const W = this.width;
+    const H = Math.max(200, this.height - TV_TOP);
+    const now = Date.now();
+    const order = [...list].sort(
+      (a, b) => (this.activity.get(b.id) || 0) - (this.activity.get(a.id) || 0) || String(a.label).localeCompare(String(b.label)),
+    );
+    const lead = order[0];
+    const hot = n >= 4 && lead && now - (this.activity.get(lead.id) || 0) < HOT_MS ? lead.id : null;
+
+    // Pick the column count that gives the roomiest cells (+1 free slot for the log).
+    const slots = n + (hot ? 3 : 0) + 1;
+    let best = { cols: 1, rows: slots, score: -1 };
+    for (let cols = 1; cols <= slots; cols += 1) {
+      const rows = Math.ceil(slots / cols);
+      if (hot && (cols < 3 || rows < 2)) continue;
+      const cw = W / cols;
+      const ch = H / rows;
+      const score = Math.min(cw / 1.45, ch);
+      if (score > best.score) best = { cols, rows, score };
+    }
+    const { cols, rows } = best;
+    const cw = W / cols;
+    const ch = H / rows;
+    const taken = Array.from({ length: rows }, () => Array(cols).fill(false));
+    const cells = new Map();
+    if (hot) {
+      taken[0][0] = taken[0][1] = taken[1][0] = taken[1][1] = true;
+      cells.set(hot, { c: 0, r: 0, cs: 2, rs: 2 });
+    }
+    taken[rows - 1][cols - 1] = true; // bottom-right stays free for the floating log
+    this.logSlot = { x: -W / 2 + (cols - 1) * cw, y: -H / 2 + (rows - 1) * ch, w: cw, h: ch };
+    let i = 0;
+    for (const cl of order) {
+      if (cl.id === hot) continue;
+      while (i < rows * cols && taken[Math.floor(i / cols)][i % cols]) i += 1;
+      if (i >= rows * cols) break;
+      cells.set(cl.id, { c: i % cols, r: Math.floor(i / cols), cs: 1, rs: 1 });
+      taken[Math.floor(i / cols)][i % cols] = true;
+    }
+
+    this.hotWs = hot;
+    this.cellSlots = [];
+    for (const cl of list) {
+      const g = cells.get(cl.id) || { c: 0, r: 0, cs: 1, rs: 1 };
+      const x = -W / 2 + g.c * cw;
+      const y = -H / 2 + g.r * ch;
+      const w = cw * g.cs;
+      const h = ch * g.rs;
+      cl.cell = { x, y, w, h };
+      cl.cx = x + w / 2;
+      cl.cy = y + h / 2 + 14;
+      cl.R = Math.max(40, Math.min(w, h - 60) * 0.36);
+      this.cellSlots.push(cl.cell);
+    }
+
+    // Neat concentric rings: hub in the middle, repos/brand inside, memories outside.
+    const groups = new Map();
+    for (const node of this.nodes) {
+      if (!groups.has(node.workspaceId)) groups.set(node.workspaceId, []);
+      groups.get(node.workspaceId).push(node);
+    }
+    for (const [wsId, nodes] of groups) {
+      const cl = this.clusters.get(wsId);
+      if (!cl) continue;
+      const inner = nodes.filter((n) => HUB_TYPES.has(n.type));
+      const typeRank = { rule: 0, skill: 1, learning: 2 };
+      const outer = nodes
+        .filter((n) => n.type !== 'workspace' && !HUB_TYPES.has(n.type))
+        .sort((a, b) => (typeRank[a.type] ?? 3) - (typeRank[b.type] ?? 3) || String(a.label).localeCompare(String(b.label)));
+      for (const node of nodes) {
+        if (node.type === 'workspace') {
+          node.tx = cl.cx;
+          node.ty = cl.cy;
+        }
+      }
+      inner.forEach((node, k) => {
+        // Start below the hub: the chip under a repo then never covers the hub.
+        const a = Math.PI / 2 + (k / Math.max(1, inner.length)) * Math.PI * 2;
+        node.tx = cl.cx + Math.cos(a) * cl.R * 0.4;
+        node.ty = cl.cy + Math.sin(a) * cl.R * 0.4;
+      });
+      const twoRings = outer.length > 22;
+      outer.forEach((node, k) => {
+        const ring = twoRings && k % 2 ? 0.74 : 1;
+        const count = twoRings ? Math.ceil(outer.length / 2) : outer.length;
+        const idx = twoRings ? Math.floor(k / 2) : k;
+        const a = -Math.PI / 2 + ((idx + (ring < 1 ? 0.5 : 0)) / Math.max(1, count)) * Math.PI * 2;
+        node.tx = cl.cx + Math.cos(a) * cl.R * ring;
+        node.ty = cl.cy + Math.sin(a) * cl.R * ring;
+      });
+    }
+    this._cellsSettled = false;
+    this.markDirty();
+  }
+
+  /** Re-sort cells when a project cools down (called periodically by the TV). */
+  refreshCells() {
+    if (!this.cellMode) return;
+    const lead = [...this.activity.entries()].sort((a, b) => b[1] - a[1])[0];
+    const hot = this.clusters.size >= 4 && lead && Date.now() - lead[1] < HOT_MS ? lead[0] : null;
+    if (hot !== this.hotWs) {
+      this.computeCells();
+      if (!this.focusedWs) this.fitToScreen();
+    }
+    this.markDirty();
+  }
+
+  focusCell(wsId) {
+    const cl = this.clusters.get(wsId);
+    if (!cl?.cell) return false;
+    const { x, y, w, h } = cl.cell;
+    const H = this.height - TV_TOP;
+    const zoom = Math.max(0.6, Math.min(2.2, Math.min(this.width / (w * 1.3), H / (h * 1.3))));
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    this.focusedWs = wsId;
+    this.targetCamera = { x: -cx * zoom, y: TV_TOP / 2 - cy * zoom, zoom };
+    this.markDirty();
+    return true;
+  }
+
+  /** Screen rect of the free bottom-right cell (fit view), where the floating log lives. */
+  getLogSlotRect() {
+    if (!this.cellMode || !this.logSlot) return null;
+    const { x, y, w, h } = this.logSlot;
+    return { x: x + this.width / 2, y: y + this.height / 2 + TV_TOP / 2, w, h };
+  }
+
+  getNodeScreenPos(id) {
+    const n = this.nodeMap.get(id);
+    if (!n) return null;
+    return { ...this.worldToScreen(n.x, n.y), radius: n.radius * this.camera.zoom };
   }
 
   setTvDisplayMode(val) {
@@ -248,6 +418,22 @@ export class MemoryGraphView {
     });
 
     this.nodeMap = new Map(this.nodes.map((n) => [n.id, n]));
+
+    // Seed project activity from the newest memory, so cells sort sensibly before any live event.
+    for (const n of this.nodes) {
+      const t = Date.parse(n.meta?.updated_at || '');
+      if (Number.isFinite(t) && t > (this.activity.get(n.workspaceId) || 0)) this.activity.set(n.workspaceId, Math.min(t, Date.now() - HOT_MS));
+    }
+    if (this.cellMode) {
+      this.computeCells();
+      for (const n of this.nodes) {
+        if (!prevPos.has(n.id) || reposition) {
+          n.x = n.tx;
+          n.y = n.ty;
+        }
+      }
+    }
+
     this.edges = this.rawEdges
       .map((e) => {
         const sourceNode = this.nodeMap.get(e.source);
@@ -341,6 +527,7 @@ export class MemoryGraphView {
 
   setLayout(mode) {
     this.layout = mode === 'orbit' ? 'orbit' : 'constellation';
+    if (this.cellMode) this.computeCells();
     this.computeOrbitTargets();
     this.energy = 0.9;
     this._orbitSettled = false;
@@ -438,6 +625,10 @@ export class MemoryGraphView {
   triggerLiveEvent(event) {
     if (!event) return;
     this.markDirty();
+    if (event.workspace_id && this.clusters.has(event.workspace_id)) {
+      this.activity.set(event.workspace_id, Date.now());
+      if (this.cellMode) this.computeCells();
+    }
     const now = performance.now();
     const isConflict = event.tool === 'check_diff' && Number(event.meta?.conflicts || 0) > 0;
     const color = isConflict
@@ -516,7 +707,13 @@ export class MemoryGraphView {
     }
 
     // Auto-follow active trail on TV mode
-    if (this.autoFollow) {
+    if (this.autoFollow && this.cellMode && this.focusCell(event.workspace_id)) {
+      if (this.autoFollowResetTimer) clearTimeout(this.autoFollowResetTimer);
+      this.autoFollowResetTimer = setTimeout(() => {
+        this.focusedWs = null;
+        if (this.autoFollow) this.fitToScreen();
+      }, 9000);
+    } else if (this.autoFollow) {
       const focusIds = [...hitSet].filter((id) => !id.startsWith('ws:') && this.nodeMap.has(id));
       if (focusIds.length) {
         this.focusNodeSet(focusIds);
@@ -536,6 +733,12 @@ export class MemoryGraphView {
   }
 
   fitToScreen() {
+    if (this.cellMode) {
+      this.focusedWs = null;
+      this.targetCamera = { x: 0, y: TV_TOP / 2, zoom: 1 };
+      this.markDirty();
+      return;
+    }
     const vis = this.nodes.filter((n) => this.isVisible(n));
     if (!vis.length) {
       this.targetCamera = { x: 0, y: 0, zoom: 1 };
@@ -718,6 +921,20 @@ export class MemoryGraphView {
 
     if (this.frozen) return;
 
+    if (this.cellMode) {
+      let maxDelta = 0;
+      for (const n of this.nodes) {
+        if (n === this.draggingNode || !Number.isFinite(n.tx)) continue;
+        const dx = n.tx - n.x;
+        const dy = n.ty - n.y;
+        n.x += dx * 0.12;
+        n.y += dy * 0.12;
+        maxDelta = Math.max(maxDelta, Math.abs(dx) + Math.abs(dy));
+      }
+      this._cellsSettled = maxDelta < 0.3;
+      return;
+    }
+
     if (this.layout === 'orbit') {
       let maxDelta = 0;
       for (const n of this.nodes) {
@@ -857,7 +1074,76 @@ export class MemoryGraphView {
     }
   }
 
+  drawCells(ctx) {
+    const now = Date.now();
+    const line = 1 / this.camera.zoom;
+    for (const cl of this.clusters.values()) {
+      if (!cl.cell) continue;
+      const { x, y, w, h } = cl.cell;
+      const last = this.activity.get(cl.id) || 0;
+      const hot = cl.id === this.hotWs;
+      // Hairline cell divider; the working project gets a faint tint and a soft glow.
+      ctx.strokeStyle = 'rgba(148, 179, 214, 0.07)';
+      ctx.lineWidth = line;
+      ctx.strokeRect(x, y, w, h);
+      if (hot || now - last < HOT_MS) {
+        ctx.fillStyle = `rgba(${cl.tint}, 0.035)`;
+        ctx.fillRect(x, y, w, h);
+        ctx.beginPath();
+        ctx.arc(cl.cx, cl.cy, cl.R * 1.25, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${cl.tint}, 0.06)`;
+        ctx.fill();
+      }
+    }
+  }
+
+  /** Cell headers and idle dimming, drawn on top of the nodes. */
+  drawCellChrome(ctx, timeSec) {
+    const now = Date.now();
+    const counts = new Map();
+    for (const n of this.nodes) {
+      if (!counts.has(n.workspaceId)) counts.set(n.workspaceId, { mem: 0, repos: 0 });
+      const c = counts.get(n.workspaceId);
+      if (MEMORY_TYPES.has(n.type)) c.mem += 1;
+      if (n.type === 'repo') c.repos += 1;
+    }
+    for (const cl of this.clusters.values()) {
+      if (!cl.cell) continue;
+      const { x, y, w, h } = cl.cell;
+      const last = this.activity.get(cl.id) || 0;
+      const working = now - last < HOT_MS;
+      const idle = now - last > ACTIVE_MS;
+      if (idle) {
+        ctx.fillStyle = 'rgba(4, 8, 16, 0.45)';
+        ctx.fillRect(x, y, w, h);
+      }
+      const c = counts.get(cl.id) || { mem: 0, repos: 0 };
+      const pad = 20;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = idle ? 'rgba(241, 245, 249, 0.55)' : 'rgba(241, 245, 249, 0.95)';
+      ctx.font = `600 ${cl.id === this.hotWs ? 17 : 15}px system-ui, sans-serif`;
+      const name = String(cl.label || '');
+      ctx.fillText(name, x + pad, y + 30);
+      if (working) {
+        const nameW = ctx.measureText(name).width;
+        const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4);
+        ctx.beginPath();
+        ctx.arc(x + pad + nameW + 10, y + 25, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(56, 189, 248, ${0.55 + pulse * 0.45})`;
+        ctx.fill();
+      }
+      ctx.font = '500 11px system-ui, sans-serif';
+      if ('letterSpacing' in ctx) ctx.letterSpacing = '0.06em';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
+      const meta = `${c.mem} memories · ${c.repos} repo${c.repos === 1 ? '' : 's'} · ${relativeTime(last)}`.toUpperCase();
+      ctx.fillText(meta, x + pad, y + 50, w - pad * 2);
+      if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+    }
+  }
+
   drawClusterHalos(ctx) {
+    if (this.cellMode) return this.drawCells(ctx);
     const byWs = new Map();
     for (const n of this.nodes) {
       if (!this.isVisible(n)) continue;
@@ -1264,8 +1550,11 @@ export class MemoryGraphView {
       return 15;
     };
 
+    const cellMode = this.cellMode;
     const candidates = this.nodes
       .filter((n) => this.isVisible(n))
+      // Cells carry the project name; only repos (and what you point at) get a chip, so nothing overlaps.
+      .filter((n) => !cellMode || n.type === 'repo' || n.id === this.selectedId || n.id === this.hoveredId)
       .sort((a, b) => priority(b) - priority(a));
 
     const placed = [];
@@ -1381,6 +1670,8 @@ export class MemoryGraphView {
       ctx.restore();
     }
 
+    if (this.cellMode) this.drawCellChrome(ctx, timeSec);
+
     ctx.restore();
 
     // Draw crisp screen-space pill labels on top
@@ -1404,6 +1695,11 @@ export class MemoryGraphView {
       Math.abs(this.targetCamera.y - this.camera.y) > 0.2 ||
       Math.abs(this.targetCamera.zoom - this.camera.zoom) > 0.0015;
     if (camMoving) return true;
+    if (this.cellMode) {
+      if (!this._cellsSettled) return true;
+      const now = Date.now();
+      for (const t of this.activity.values()) if (now - t < HOT_MS) return true;
+    }
     if (!this.frozen) {
       if (this.layout === 'orbit' && !this._orbitSettled) return true;
       if (this.layout !== 'orbit' && this.energy >= 0.008) return true;
