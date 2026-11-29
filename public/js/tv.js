@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129p';
+import { MemoryGraphView } from './graph.js?v=20261129q';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -303,9 +303,9 @@ function describeEvent(ev) {
 
 function renderLog() {
   const column = $('tvLog').classList.contains('column');
-  const lines = state.events.slice(0, column ? 16 : 7).reverse(); // newest at the bottom
+  const lines = state.events.slice(0, column ? 8 : 6).reverse(); // newest at the bottom
   const total = lines.length;
-  const fade = column ? 0.06 : 0.13;
+  const fade = column ? 0.11 : 0.14;
   $('tvLogLines').innerHTML = lines
     .map((ev, i) => {
       const d = describeEvent(ev);

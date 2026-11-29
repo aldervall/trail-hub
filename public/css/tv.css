@@ -347,11 +347,13 @@ a:focus-visible {
   font-size: 12px;
   line-height: 1.55;
   color: rgba(241, 245, 249, 0.62);
+  font-style: italic;
   text-shadow: 0 1px 6px rgba(2, 5, 11, 0.9);
 }
 
 .tv-log-status {
-  margin-bottom: 6px;
+  margin-top: 10px;
+  font-style: normal;
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -373,7 +375,9 @@ a:focus-visible {
 
 /* Column mode: text floats over the projects along the right edge, no pane or divider. */
 .tv-log.column {
-  top: 72px;
+  /* Half the free height, anchored to the bottom-right. */
+  top: auto;
+  height: calc((100% - 90px) / 2);
   bottom: 18px;
   right: 0;
   padding: 10px 26px 0 22px;
