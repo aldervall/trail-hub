@@ -105,4 +105,23 @@ describe('Trail CLI API (/api/cli)', () => {
     assert.equal(gone.json.learnings, 0);
     assert.equal((await call('GET', '/api/cli/me')).status, 401);
   });
+
+  it('lists CLI devices with kind and IP, and renames them', async () => {
+    const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
+    const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
+    await call('GET', '/api/cli/me', null, { authorization: `Bearer ${token}` });
+    const list = (await call('GET', '/api/v1/tokens', null, { cookie })).json.tokens;
+    const dev = list.find((t) => token.startsWith(t.prefix));
+    assert.equal(dev.kind, 'cli');
+    assert.equal(dev.last_ip, '127.0.0.1');
+    assert.equal(dev.default_workspace_name, 'Small Hours');
+    assert.ok(dev.name);
+
+    assert.equal((await call('PATCH', `/api/v1/tokens/${dev.id}`, { name: '' }, { cookie })).status, 400);
+    const ren = await call('PATCH', `/api/v1/tokens/${dev.id}`, { name: 'Niklas laptop' }, { cookie });
+    assert.equal(ren.status, 200);
+    const after = (await call('GET', '/api/v1/tokens', null, { cookie })).json.tokens.find((t) => t.id === dev.id);
+    assert.equal(after.name, 'Niklas laptop');
+    assert.equal((await call('PATCH', '/api/v1/tokens/nope', { name: 'x' }, { cookie })).status, 404);
+  });
 });

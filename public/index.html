@@ -418,27 +418,24 @@
       <section id="tab-connect" class="tab-panel">
         <div class="connect-grid">
           <div class="card stack">
-            <div class="row between">
-              <div>
-                <h3>Device API Tokens</h3>
-                <p class="muted sm">Create one token per developer machine so you can revoke any device individually.</p>
-              </div>
+            <div>
+              <h3>Connect a machine</h3>
+              <p class="muted sm">For the active workspace. The Trail CLI gets a one-time sign-in command; other agents get an MCP token.</p>
             </div>
             <div class="row gap-sm">
-              <input id="newTokenName" class="input sm flex-1" placeholder="e.g. MacBook Pro, Linux Desktop" />
-              <button id="createTokenBtn" class="btn primary sm">Create Token</button>
+              <button id="createCliCodeBtn" class="btn primary sm">Sign in Trail CLI</button>
+              <input id="newTokenName" class="input sm flex-1" placeholder="MCP token name, e.g. MacBook Pro" />
+              <button id="createTokenBtn" class="btn ghost sm">Create MCP token</button>
             </div>
-            <div id="createdTokenBox" class="token-reveal" hidden></div>
-            <div id="tokensList" class="stack xs"></div>
+            <div id="connectReveal" class="token-reveal" hidden></div>
           </div>
 
           <div class="card stack">
             <div>
-              <h3>Trail CLI sign-in</h3>
-              <p class="muted sm">Generate a one-time code (valid 10 minutes) for the active workspace, then run the command on your laptop.</p>
+              <h3>Connected devices</h3>
+              <p class="muted sm">Every machine has its own token. Rename it to tell them apart, or revoke it to cut it off.</p>
             </div>
-            <div class="row gap-sm"><button id="createCliCodeBtn" class="btn primary sm">Generate CLI sign-in code</button></div>
-            <div id="cliCodeBox" class="token-reveal" hidden></div>
+            <div id="tokensList" class="stack xs"></div>
           </div>
 
           <div class="card stack">

@@ -2699,28 +2699,7 @@ async function loadConnectTab() {
   state.tokens = tokens;
   state.teams = teams;
 
-  $('tokensList').innerHTML = tokens.length
-    ? tokens
-        .map(
-          (t) => `<div class="token-row">
-            <div>
-              <b>${esc(t.name)}</b> <code class="muted xs">${esc(t.prefix)}…</code>
-              <div class="muted xs">Last used: ${t.last_used_at ? new Date(t.last_used_at).toLocaleString() : 'never'}</div>
-            </div>
-            <button class="btn danger xs" data-revoke="${esc(t.id)}">Revoke</button>
-          </div>`,
-        )
-        .join('')
-    : '<p class="muted sm">No device tokens yet. Create one for each dev machine.</p>';
-
-  $('tokensList').querySelectorAll('[data-revoke]').forEach((b) => {
-    b.addEventListener('click', async () => {
-      if (!confirm('Revoke this device token?')) return;
-      await api(`/api/v1/tokens/${encodeURIComponent(b.dataset.revoke)}`, { method: 'DELETE' });
-      toast('Token revoked');
-      await loadConnectTab();
-    });
-  });
+  renderDevices(tokens);
 
   if (state.activeWorkspace) {
     const snippets = await api(
@@ -2756,19 +2735,100 @@ async function loadConnectTab() {
   }
 }
 
-$('createTokenBtn').addEventListener('click', async () => {
-  const name = $('newTokenName').value.trim() || 'Dev Machine';
-  const created = await api('/api/v1/tokens', {
-    method: 'POST',
-    body: { name, workspace: state.activeWorkspace?.slug },
+function timeAgo(iso) {
+  if (!iso) return 'never';
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+function renderDevices(tokens) {
+  const list = $('tokensList');
+  if (!tokens.length) {
+    list.innerHTML = '<p class="muted sm">No connected devices yet.</p>';
+    return;
+  }
+  list.innerHTML = tokens
+    .map((t) => {
+      const where = t.hostname || t.last_ip;
+      const meta = [
+        where ? `<span title="${esc(t.last_ip)}">${esc(where)}</span>` : '',
+        t.default_workspace_name ? esc(t.default_workspace_name) : '',
+        `used ${timeAgo(t.last_used_at)}`,
+      ].filter(Boolean);
+      return `<div class="token-row" data-id="${esc(t.id)}">
+        <div class="flex-1">
+          <b class="device-name">${esc(t.name)}</b>
+          <span class="pill">${t.kind === 'cli' ? 'Trail CLI' : 'MCP'}</span>
+          <div class="muted xs">${meta.join(' · ')}</div>
+        </div>
+        <button class="btn ghost xs" data-rename>Rename</button>
+        <button class="btn danger xs" data-revoke>Revoke</button>
+      </div>`;
+    })
+    .join('');
+
+  list.querySelectorAll('.token-row').forEach((row) => {
+    const id = encodeURIComponent(row.dataset.id);
+    row.querySelector('[data-revoke]').addEventListener('click', async () => {
+      if (!confirm(`Revoke "${row.querySelector('.device-name').textContent}"? It loses access immediately.`)) return;
+      await api(`/api/v1/tokens/${id}`, { method: 'DELETE' });
+      toast('Device revoked');
+      await loadConnectTab();
+    });
+    row.querySelector('[data-rename]').addEventListener('click', () => {
+      const nameEl = row.querySelector('.device-name');
+      const input = Object.assign(document.createElement('input'), {
+        className: 'input xs',
+        value: nameEl.textContent,
+      });
+      nameEl.replaceWith(input);
+      input.focus();
+      input.select();
+      let done = false;
+      const save = async () => {
+        if (done) return;
+        done = true;
+        const name = input.value.trim();
+        if (name && name !== nameEl.textContent) {
+          await api(`/api/v1/tokens/${id}`, { method: 'PATCH', body: { name } });
+          toast('Device renamed');
+        }
+        await loadConnectTab();
+      };
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') save();
+        if (e.key === 'Escape') {
+          done = true;
+          loadConnectTab();
+        }
+      });
+      input.addEventListener('blur', save);
+    });
   });
-  $('newTokenName').value = '';
-  const box = $('createdTokenBox');
+}
+
+/** One reveal box for whatever was just created: label, secret values with copy buttons, a note. */
+function showReveal(title, items, note) {
+  const box = $('connectReveal');
   box.hidden = false;
-  box.innerHTML = `<b>Copy now (shown once):</b><br/><code>${esc(created.token)}</code>`;
-  await loadConnectTab();
-  toast(`Token created for ${name}`);
-});
+  box.innerHTML = `<b>${esc(title)}</b>${items
+    .map(
+      (it, i) => `<div class="row between gap-sm" style="margin-top:6px">
+        <code class="flex-1" style="word-break:break-all">${esc(it.value)}</code>
+        <button class="btn ghost xs" data-copy-reveal="${i}">Copy${it.label ? ` ${esc(it.label)}` : ''}</button>
+      </div>`,
+    )
+    .join('')}${note ? `<div class="muted xs" style="margin-top:6px">${esc(note)}</div>` : ''}`;
+  box.querySelectorAll('[data-copy-reveal]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(items[Number(b.dataset.copyReveal)].value);
+      toast('Copied to clipboard');
+    }),
+  );
+}
 
 $('createCliCodeBtn').addEventListener('click', async () => {
   if (!state.activeWorkspace) return toast('Select a workspace first');
@@ -2776,9 +2836,22 @@ $('createCliCodeBtn').addEventListener('click', async () => {
     method: 'POST',
     body: { workspace: state.activeWorkspace.slug },
   });
-  const box = $('cliCodeBox');
-  box.hidden = false;
-  box.innerHTML = `<b>One-time code (10 min):</b> <code>${esc(r.code)}</code><br/><b>Run on your laptop:</b><br/><code>${esc(r.command)}</code>`;
+  showReveal(
+    `Run on the machine to connect (${state.activeWorkspace.name})`,
+    [{ value: r.command }],
+    'One-time code, valid for 10 minutes. The device shows up below once it signs in.',
+  );
+});
+
+$('createTokenBtn').addEventListener('click', async () => {
+  const name = $('newTokenName').value.trim() || 'Dev Machine';
+  const created = await api('/api/v1/tokens', {
+    method: 'POST',
+    body: { name, workspace: state.activeWorkspace?.slug },
+  });
+  $('newTokenName').value = '';
+  showReveal(`MCP token for ${name}`, [{ value: created.token }], 'Shown once. Paste it into the MCP config below.');
+  await loadConnectTab();
 });
 
 $('createTeamBtn').addEventListener('click', async () => {

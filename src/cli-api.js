@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   authenticateRequest,
+  clientIp,
+  lookupHostname,
   findAccessibleWorkspace,
   generateApiToken,
   logActivity,
@@ -68,12 +70,15 @@ function repoKeys(db, workspaceId) {
 }
 
 /** Mint a workspace token for a machine and the payload the CLI stores in cloud.json. */
-function issueConnection(db, config, userId, ws, machine) {
+async function issueConnection(db, config, req, userId, ws, machine) {
   const tok = generateApiToken();
-  const name = `CLI · ${String(machine || 'laptop').slice(0, 60)}`;
+  const ip = clientIp(req, config);
+  const hostname = await lookupHostname(ip);
+  const name = String(machine || hostname.split('.')[0] || ip || 'Trail CLI').slice(0, 80);
   db.prepare(
-    'INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, default_workspace_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(randomUUID(), userId, name, tok.prefix, tok.hash, ws.id, nowIso());
+    `INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, default_workspace_id, created_at, kind, last_ip, hostname)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'cli', ?, ?)`,
+  ).run(randomUUID(), userId, name, tok.prefix, tok.hash, ws.id, nowIso(), ip, hostname);
   logActivity(db, {
     workspaceId: ws.id,
     userId,
@@ -225,7 +230,7 @@ export async function handleCliRequest(db, config, req, res, url) {
       if (!won.changes) return sendJson(res, 410, { error: 'That sign-in code was already used' });
       const ws = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(row.workspace_id);
       if (!ws) return sendJson(res, 410, { error: 'The workspace no longer exists' });
-      return sendJson(res, 200, issueConnection(db, config, row.user_id, ws, body.machine));
+      return sendJson(res, 200, await issueConnection(db, config, req, row.user_id, ws, body.machine));
     }
 
     if (path === '/api/cli/handoffs' && method === 'POST') {
@@ -268,7 +273,7 @@ export async function handleCliRequest(db, config, req, res, url) {
       if (!won.changes) return sendJson(res, 410, { error: 'That sign-in link was already used' });
       const ws = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(row.workspace_id);
       if (!ws) return sendJson(res, 410, { error: 'The workspace no longer exists' });
-      return sendJson(res, 200, issueConnection(db, config, row.user_id, ws, body.machine));
+      return sendJson(res, 200, await issueConnection(db, config, req, row.user_id, ws, body.machine));
     }
 
     if (path === '/api/cli/handoffs/progress' && method === 'POST') {

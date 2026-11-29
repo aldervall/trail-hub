@@ -11,6 +11,7 @@ import {
   hasAnyUsers,
   hashPassword,
   logActivity,
+  lookupHostname,
   parseCookies,
   uniqueSlug,
   verifyPassword,
@@ -302,7 +303,8 @@ export async function handleApiRequest(
     if (path === '/api/v1/tokens' && method === 'GET') {
       const rows = db
         .prepare(
-          `SELECT t.id, t.name, t.prefix, t.default_workspace_id, w.slug AS default_workspace_slug,
+          `SELECT t.id, t.name, t.prefix, t.kind, t.hostname, t.last_ip, t.default_workspace_id,
+                  w.slug AS default_workspace_slug, w.name AS default_workspace_name,
                   t.last_used_at, t.created_at
            FROM api_tokens t
            LEFT JOIN workspaces w ON w.id = t.default_workspace_id
@@ -310,6 +312,17 @@ export async function handleApiRequest(
            ORDER BY t.created_at DESC`,
         )
         .all(user.id);
+      // Fill in hostnames we haven't resolved yet (bounded, cached on the row).
+      await Promise.all(
+        rows
+          .filter((t) => t.last_ip && !t.hostname)
+          .map(async (t) => {
+            t.hostname = await lookupHostname(t.last_ip);
+            if (t.hostname) {
+              db.prepare('UPDATE api_tokens SET hostname = ? WHERE id = ?').run(t.hostname, t.id);
+            }
+          }),
+      );
       return sendJson(res, 200, { tokens: rows });
     }
 
@@ -338,6 +351,17 @@ export async function handleApiRequest(
     }
 
     const tokenMatch = path.match(/^\/api\/v1\/tokens\/([^/]+)$/);
+    if (tokenMatch && method === 'PATCH') {
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const name = String(body.name || '').trim().slice(0, 100);
+      if (!name) return sendJson(res, 400, { error: 'name is required' });
+      const info = db
+        .prepare('UPDATE api_tokens SET name = ? WHERE id = ? AND user_id = ?')
+        .run(name, decodeURIComponent(tokenMatch[1]), user.id);
+      if (!info.changes) return sendJson(res, 404, { error: 'Token not found' });
+      return sendJson(res, 200, { ok: true, name });
+    }
+
     if (tokenMatch && method === 'DELETE') {
       const info = db
         .prepare('DELETE FROM api_tokens WHERE id = ? AND user_id = ?')

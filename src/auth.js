@@ -5,7 +5,28 @@ import {
   scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
+import { reverse } from 'node:dns/promises';
 import { defaultBrand, nowIso, slugify } from './db.js';
+
+/** The caller's IP: the first X-Forwarded-For hop behind a trusted proxy, else the socket. */
+export function clientIp(req, config) {
+  const fwd = config?.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
+  return (fwd || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+}
+
+/** Best-effort reverse DNS for an IP, bounded so a slow resolver never holds a request. */
+export async function lookupHostname(ip, timeoutMs = 800) {
+  if (!ip) return '';
+  try {
+    const names = await Promise.race([
+      reverse(ip),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs)),
+    ]);
+    return String(names?.[0] || '').replace(/\.$/, '');
+  } catch {
+    return '';
+  }
+}
 
 export const SESSION_COOKIE = 'trail_session';
 
@@ -180,7 +201,11 @@ export function authenticateRequest(db, req, config) {
         )
         .get(hash);
       if (row) {
-        db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), row.token_id);
+        db.prepare('UPDATE api_tokens SET last_used_at = ?, last_ip = ? WHERE id = ?').run(
+          nowIso(),
+          clientIp(req, config),
+          row.token_id,
+        );
         return {
           user: {
             id: row.id,

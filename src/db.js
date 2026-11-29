@@ -297,6 +297,18 @@ export function openDatabase(dbPath) {
   if (!learningCols.has('scope')) {
     db.exec("ALTER TABLE learnings ADD COLUMN scope TEXT NOT NULL DEFAULT 'team';");
   }
+  const tokenCols = new Set(
+    db
+      .prepare('PRAGMA table_info(api_tokens)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!tokenCols.has('kind')) {
+    db.exec("ALTER TABLE api_tokens ADD COLUMN kind TEXT NOT NULL DEFAULT 'device';");
+    db.exec("ALTER TABLE api_tokens ADD COLUMN last_ip TEXT NOT NULL DEFAULT '';");
+    db.exec("ALTER TABLE api_tokens ADD COLUMN hostname TEXT NOT NULL DEFAULT '';");
+    db.exec("UPDATE api_tokens SET kind = 'cli' WHERE name LIKE 'CLI · %';");
+  }
   if (!learningCols.has('cli_path')) {
     db.exec("ALTER TABLE learnings ADD COLUMN cli_path TEXT NOT NULL DEFAULT '';");
     db.exec("ALTER TABLE learnings ADD COLUMN cli_hash TEXT NOT NULL DEFAULT '';");
