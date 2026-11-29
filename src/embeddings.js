@@ -11,7 +11,7 @@ import { listLearnings, rankLearnings } from './memory.js';
 const DEFAULT_EMBED = {
   enabled: true,
   baseUrl: 'http://10.10.0.5:11434/v1',
-  model: 'snowflake-arctic-embed2:latest',
+  model: 'snowflake-arctic-embed2-8k',
   timeoutMs: 60_000,
   batchSize: 16,
 };
@@ -31,7 +31,9 @@ export function learningText(item) {
   ]
     .filter(Boolean)
     .join('\n')
-    .slice(0, 12_000);
+    // ≈ 7.5k tokens: fits the 8192-token embedder window (Ollama silently
+    // truncates beyond num_ctx/num_batch, which default to 2048 for BERT).
+    .slice(0, 24_000);
 }
 
 function contentHash(text) {

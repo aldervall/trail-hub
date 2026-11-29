@@ -49,7 +49,7 @@ export function loadConfig(env = process.env) {
   const embeddings = {
     enabled: env.EMBEDDINGS_ENABLED !== '0' && env.EMBEDDINGS_ENABLED !== 'false',
     baseUrl: trimUrl(env.EMBEDDING_BASE_URL || 'http://10.10.0.5:11434/v1'),
-    model: (env.EMBEDDING_MODEL || 'snowflake-arctic-embed2:latest').trim(),
+    model: (env.EMBEDDING_MODEL || 'snowflake-arctic-embed2-8k').trim(),
     timeoutMs: Number.parseInt(env.EMBEDDING_TIMEOUT_MS || '60000', 10),
     batchSize: Math.max(1, Number.parseInt(env.EMBEDDING_BATCH_SIZE || '16', 10) || 16),
     intervalMs: Math.max(60_000, Number.parseInt(env.EMBEDDINGS_INTERVAL_MS || '300000', 10) || 300000),
