@@ -2,6 +2,16 @@ FROM node:24-slim
 
 WORKDIR /app
 
+# Claude Code CLI for the "Claude Code CLI" AI provider (base URL `local`).
+# Signed in with a long-lived token from `claude setup-token`, given as the
+# provider's key or CLAUDE_CODE_OAUTH_TOKEN in .env. No auto-updates in the image.
+ARG CLAUDE_CODE_VERSION=latest
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
+  && npm cache clean --force \
+  && claude --version
+ENV DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
 # Create non-root runtime user and data mount point
 RUN mkdir -p /data/uploads && chown -R node:node /app /data
 
@@ -21,4 +31,4 @@ VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3400) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-CMD ["sh", "-c", "mkdir -p /data/uploads && chown -R node:node /data && exec runuser -u node -- node src/server.js"]
+CMD ["sh", "-c", "mkdir -p /data/uploads && chown -R node:node /data && exec runuser -u node -- env HOME=/home/node node src/server.js"]

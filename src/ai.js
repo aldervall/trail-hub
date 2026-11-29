@@ -5,6 +5,8 @@ import {
   randomBytes,
   randomUUID,
 } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { nowIso } from './db.js';
 import { logActivity } from './auth.js';
 import { listLearnings } from './memory.js';
@@ -16,10 +18,13 @@ export const PROVIDER_PRESETS = {
     defaultBaseUrl: 'http://host.docker.internal:3411/agy/v1',
     defaultModel: 'gemini-4-neon-medium',
   },
+  // base_url `local` runs the `claude` CLI baked into the hub image, signed in with a
+  // `claude setup-token` token (provider key, or CLAUDE_CODE_OAUTH_TOKEN). A URL still
+  // points at the host CLI bridge (scripts/cli-bridge.js).
   'claude-code': {
     label: 'Claude Code CLI (claude)',
-    defaultBaseUrl: 'http://host.docker.internal:3411/claude/v1',
-    defaultModel: 'sonnet',
+    defaultBaseUrl: 'local',
+    defaultModel: 'haiku',
   },
   anthropic: {
     label: 'Anthropic (Claude)',
@@ -272,6 +277,85 @@ export function getLocalUsage(db, workspaceId) {
   };
 }
 
+/** A Claude Code provider that runs the `claude` CLI inside this container instead of via the host bridge. */
+export function isLocalClaude(provider) {
+  const base = String(provider?.base_url || '').trim().toLowerCase();
+  return provider?.provider_type === 'claude-code' && (base === '' || base === 'local');
+}
+
+const LOCAL_CLAUDE_MODELS = ['haiku', 'sonnet', 'opus'].map((id) => ({
+  id,
+  label: `Claude ${id[0].toUpperCase()}${id.slice(1)}`,
+  group: 'Claude Code',
+}));
+
+/** Prior turns as one prompt; the system prompt goes in `--system-prompt`. */
+function flattenTurns(turns) {
+  if (turns.length === 1 && turns[0].role !== 'assistant') return String(turns[0].content || '');
+  return turns
+    .map((m) => `${m.role === 'assistant' ? '[PREVIOUS ASSISTANT REPLY]' : '[USER]'}\n${String(m.content || '')}`)
+    .join('\n\n');
+}
+
+/**
+ * One headless `claude -p` call. The prompt goes on stdin (deck JSON can be past
+ * the 128 KB argv limit); no tools, MCP, slash commands or saved sessions.
+ * Auth: `token` (from `claude setup-token`) or CLAUDE_CODE_OAUTH_TOKEN in the env.
+ */
+export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, bin }) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-p',
+      '--output-format', 'text',
+      '--tools', '',
+      '--strict-mcp-config',
+      '--disable-slash-commands',
+      '--no-session-persistence',
+    ];
+    if (systemPrompt) args.push('--system-prompt', systemPrompt);
+    if (model && model !== 'default') args.push('--model', model);
+    const env = { ...process.env, DISABLE_AUTOUPDATER: '1' };
+    if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
+    if (!env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
+      reject(new Error('Claude Code is not signed in: run `claude setup-token` and save the token as this provider\'s key (or CLAUDE_CODE_OAUTH_TOKEN in the hub\'s .env)'));
+      return;
+    }
+
+    let out = '';
+    let err = '';
+    let timedOut = false;
+    const child = spawn(bin || process.env.CLAUDE_BIN || 'claude', args, {
+      cwd: tmpdir(),
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+    }, timeoutMs);
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(new Error(e.code === 'ENOENT' ? 'The claude CLI is not installed in this container' : e.message));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        const e = new Error('aborted');
+        e.name = 'AbortError';
+        reject(e);
+      } else if (code !== 0) {
+        reject(new Error((err || out || `claude exited with code ${code}`).trim().slice(0, 600)));
+      } else {
+        resolve(out.trim());
+      }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(prompt);
+  });
+}
+
 function bridgeRoot(provider) {
   // base_url looks like http://host.docker.internal:3411/agy/v1
   return provider.base_url.replace(/\/+$/, '');
@@ -280,6 +364,7 @@ function bridgeRoot(provider) {
 /** Models the provider can use. Local CLI bridges and OpenAI-style APIs expose GET /models. */
 export async function fetchProviderModels(provider, apiKey, fetchImpl = fetch) {
   const fallback = [{ id: provider.model, label: provider.model }];
+  if (isLocalClaude(provider)) return LOCAL_CLAUDE_MODELS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 60_000);
   try {
@@ -402,11 +487,17 @@ function extractJsonObject(text) {
 export async function callAiModel(
   providerRow,
   apiKey,
-  { systemPrompt, userPrompt, messages = null, timeoutMs = Number.parseInt(process.env.AI_TIMEOUT_MS || '240000', 10) },
+  {
+    systemPrompt,
+    userPrompt,
+    messages = null,
+    timeoutMs = Number.parseInt(process.env.AI_TIMEOUT_MS || '240000', 10),
+    claudeRunner = runLocalClaude,
+  },
   fetchImpl = fetch,
 ) {
   const type = providerRow.provider_type;
-  const baseUrl = providerRow.base_url.replace(/\/+$/, '');
+  const baseUrl = String(providerRow.base_url || '').replace(/\/+$/, '');
   const model = providerRow.model;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -416,6 +507,16 @@ export async function callAiModel(
       : [{ role: 'user', content: userPrompt }];
 
   try {
+    if (isLocalClaude(providerRow)) {
+      return await claudeRunner({
+        systemPrompt,
+        prompt: flattenTurns(turns),
+        model,
+        token: apiKey,
+        timeoutMs,
+      });
+    }
+
     if (type === 'anthropic') {
       if (!apiKey) throw new Error('Anthropic provider requires an API key');
       const r = await fetchImpl(`${baseUrl}/v1/messages`, {

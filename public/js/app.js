@@ -1452,7 +1452,7 @@ function openAiProviderModal() {
       <label><span>Provider Type</span>
         <select name="provider_type" id="aiTypeSel">
           <option value="antigravity-cli">Antigravity CLI (agy via host bridge)</option>
-          <option value="claude-code">Claude Code CLI (claude via host bridge)</option>
+          <option value="claude-code">Claude Code CLI (claude in the hub, setup-token)</option>
           <option value="anthropic">Anthropic (Claude API)</option>
           <option value="gemini">Google Gemini API</option>
           <option value="openai">OpenAI API</option>
@@ -1462,7 +1462,7 @@ function openAiProviderModal() {
       <label><span>Label</span><input name="name" id="aiNameInp" required value="Antigravity CLI (agy)" placeholder="e.g. Antigravity CLI / Claude Sonnet" /></label>
       <label><span>Base URL</span><input name="base_url" id="aiBaseInp" value="http://host.docker.internal:3411/agy/v1" placeholder="http://host.docker.internal:3411/agy/v1" /></label>
       <label><span>Model ID</span><input name="model" id="aiModelInp" required value="gemini-4-neon-medium" placeholder="gemini-4-neon-medium / sonnet / claude-sonnet-4-5" /></label>
-      <label><span>API Key or Bridge Token (encrypted at rest)</span><input name="api_key" type="password" placeholder="sk-ant-... / AIza... / bridge token" /></label>
+      <label><span>API Key or Bridge Token (encrypted at rest)</span><input name="api_key" type="password" placeholder="sk-ant-... / AIza... / bridge token / claude setup-token" /></label>
       <label><span>Scope</span>
         <select name="scope">
           <option value="team">Team-wide (available across all projects)</option>
@@ -1478,7 +1478,7 @@ function openAiProviderModal() {
     (body) => {
       const defaults = {
         'antigravity-cli': { name: 'Antigravity CLI (agy)', base: 'http://host.docker.internal:3411/agy/v1', model: 'gemini-4-neon-medium' },
-        'claude-code': { name: 'Claude Code CLI', base: 'http://host.docker.internal:3411/claude/v1', model: 'sonnet' },
+        'claude-code': { name: 'Claude Code CLI', base: 'local', model: 'haiku' },
         anthropic: { name: 'Anthropic Claude', base: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
         gemini: { name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
         openai: { name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
