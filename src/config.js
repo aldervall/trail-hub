@@ -36,7 +36,7 @@ export function loadConfig(env = process.env) {
   const localChat = {
     primary: {
       baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.7:11434/v1'),
-      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b-8k').trim(),
+      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b-16k').trim(),
     },
     fallback: {
       baseUrl: trimUrl(env.LOCAL_LLM_FALLBACK_URL || 'http://10.10.0.14:13305/v1'),

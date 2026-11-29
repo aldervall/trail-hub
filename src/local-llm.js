@@ -5,7 +5,7 @@
  */
 
 const DEFAULT_CHAT = {
-  primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b-8k' },
+  primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b-16k' },
   fallback: { baseUrl: 'http://10.10.0.14:13305/v1', model: 'Gemma-4-E2B-it-GGUF' },
   timeoutMs: 120_000,
 };
