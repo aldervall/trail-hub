@@ -58,3 +58,24 @@ describe('semgrep pre-scan', () => {
     assert.equal((await sg.scan([{ path: 'a.js', text: 'x' }])).available, false);
   });
 });
+
+describe('Semgrep in the posted review', async () => {
+  const { semgrepSection, semgrepPrompt } = await import('../src/github-review.js');
+  const hit = { path: 'src/parse.js', line: 2, severity: 'high', rule: 'audit.eval-detected', message: 'Detected eval().' };
+
+  it('lists findings with severity, location and rule', () => {
+    const text = semgrepSection({ ran: true, hits: [hit] });
+    assert.match(text, /Semgrep found 1 issue on added lines/);
+    assert.match(text, /\*\*HIGH\*\* `src\/parse\.js:2` — Detected eval\(\)\. \(`audit\.eval-detected`\)/);
+    assert.match(semgrepSection({ ran: true, hits: [hit, hit] }), /2 issues/);
+  });
+
+  it('says so when Semgrep ran clean, and stays silent when it did not run', () => {
+    assert.match(semgrepSection({ ran: true, hits: [] }), /Semgrep: no findings/);
+    assert.equal(semgrepSection({ ran: false, hits: [] }), '');
+  });
+
+  it('still gives the model compact prompt lines', () => {
+    assert.equal(semgrepPrompt([hit]), '- src/parse.js:2 [high] audit.eval-detected: Detected eval().');
+  });
+});

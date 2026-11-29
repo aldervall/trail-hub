@@ -122,6 +122,17 @@ function cleanFinding(raw, allowedPaths) {
   return { path, line, severity, title, body, confidence };
 }
 
+/** Semgrep hits as prompt lines for the model. */
+export const semgrepPrompt = (hits) => hits.map((f) => `- ${f.path}:${f.line} [${f.severity}] ${f.rule}: ${f.message}`).join('\n');
+
+/** The Semgrep part of the posted review: findings, or a note that it ran clean. '' if Semgrep did not run. */
+export function semgrepSection({ ran, hits }) {
+  if (!ran) return '';
+  if (!hits.length) return '_Semgrep: no findings on the lines this PR added._';
+  const lines = hits.map((f) => `- **${f.severity.toUpperCase()}** \`${f.path}:${f.line}\` — ${f.message.slice(0, 160)} (\`${f.rule}\`)`);
+  return `**Semgrep found ${hits.length} issue${hits.length === 1 ? '' : 's'} on added lines:**\n${lines.join('\n')}`;
+}
+
 /** Budgeted unified diff of a PR's files plus, per file, the lines a comment can attach to. */
 function buildDiff(files, total = DIFF_BUDGET) {
   const patches = new Map();
@@ -188,7 +199,7 @@ export function createGitHubReviewer(
 ) {
   const gh = config.github || {};
 
-  /** Semgrep findings on the lines this PR added, as prompt text ('' if none/unavailable). */
+  /** Semgrep findings on the lines this PR added: { ran, hits }. ran is false when Semgrep is off or missing. */
   async function staticFindings(repoRow, files, patches, headSha) {
     const candidates = files
       .filter((f) => f.status !== 'removed' && patches.has(f.filename) && CODE_RE.test(f.filename))
@@ -201,10 +212,9 @@ export function createGitHubReviewer(
         }),
       )
     ).filter(Boolean);
-    if (!loaded.length) return '';
-    const { findings } = await semgrep.scan(loaded);
-    const mine = findings.filter((f) => patches.get(f.path)?.has(f.line)).slice(0, 8);
-    return mine.map((f) => `- ${f.path}:${f.line} [${f.severity}] ${f.rule}: ${f.message}`).join('\n');
+    if (!loaded.length) return { ran: false, hits: [] };
+    const { available, findings } = await semgrep.scan(loaded);
+    return { ran: available, hits: findings.filter((f) => patches.get(f.path)?.has(f.line)).slice(0, 8) };
   }
   const queue = new Map(); // `${workspaceId}|${repo}|${number}` -> { workspaceId, repo, number }
 
@@ -288,7 +298,8 @@ export function createGitHubReviewer(
     const guard = checkDiffAgainstMemories({ diff, files: [...patches.keys()], learnings, repo: repoShortName(repo) });
 
     // Deterministic static analysis: the model verifies these instead of hunting.
-    const staticHits = await staticFindings(repoRow, files, patches, headSha).catch(() => '');
+    const stat = await staticFindings(repoRow, files, patches, headSha).catch(() => ({ ran: false, hits: [] }));
+    const staticHits = semgrepPrompt(stat.hits);
 
     const { output, toolCalls, provider } = await runToolAgent({
       db,
@@ -326,6 +337,7 @@ export function createGitHubReviewer(
       guard.conflicts.length
         ? `**Team memories this change may conflict with:**\n${guard.conflicts.map((c) => `- ${c.title}`).join('\n')}`
         : '',
+      semgrepSection(stat),
       inline.length ? '' : findings.length ? '_Findings not commented inline are tracked in Trail Hub and may be opened as GitHub issues._' : '',
     ]
       .filter(Boolean)
@@ -720,7 +732,7 @@ export function createGitHubReviewer(
       const files = (await client.getPullFiles(repoRow.installation_id, repoRow.full_name, number).catch(() => null)) || [];
       const { diff, patches } = buildDiff(files, LEARN_DIFF_BUDGET);
       const headSha = pr.head?.sha || '';
-      const staticHits = diff ? await staticFindings(repoRow, files, patches, headSha).catch(() => '') : '';
+      const staticHits = diff ? semgrepPrompt((await staticFindings(repoRow, files, patches, headSha).catch(() => ({ hits: [] }))).hits) : '';
       const reviewed = db
         .prepare("SELECT title, severity FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'pr_review' AND ref LIKE ? LIMIT 6")
         .all(ws.id, repoRow.full_name, `pr#${number}@%`)
