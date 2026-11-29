@@ -91,7 +91,7 @@ function polygonPath(ctx, cx, cy, r, sides, rotation = -Math.PI / 2) {
 }
 
 // TV "All Projects" cell layout
-const TV_TOP = 64; // px reserved for the top bar
+const TV_TOP = 54; // default px reserved for the top bar (the TV measures the real height)
 const HOT_MS = 90_000; // a project stays "working" (big cell) this long after an event
 const ACTIVE_MS = 10 * 60_000; // projects idle longer than this are dimmed
 const HUB_TYPES = new Set(['repo', 'brand', 'deck']);
@@ -172,8 +172,13 @@ export class MemoryGraphView {
     this.cellCounts = new Map(); // workspaceId -> { mem, repos }, rebuilt per setData
     this.onFrame = null; // called after every drawn frame (TV overlays follow the camera)
     this._lastDrawAt = 0;
-    // Adaptive render resolution for slow TV boxes: drop internal pixels when frames are slow.
-    this.renderScale = 1;
+    // TV rendering quality: a still picture is drawn at full device resolution (sharp);
+    // while things move, slow boxes may use a lower, adaptive resolution (smooth).
+    this.topInset = TV_TOP; // measured top-bar height on the TV
+    this.renderScale = 1; // current internal resolution factor
+    this.motionScale = 1; // learned factor used while animating
+    this.sharp = true; // the last frame was a full-resolution still
+    this._idleSince = 0;
     this._drawMsAvg = 0;
     this._scaleCheckAt = 0;
     this._cellsSettled = true;
@@ -192,10 +197,41 @@ export class MemoryGraphView {
     this._dirty = true;
   }
 
+  /** Pixel ratio for the canvas. TV: up to 2x when still (sharp), capped at 1x x adaptive scale in motion. */
+  pixelRatio() {
+    const device = window.devicePixelRatio || 1;
+    if (!this.tvDisplay) return Math.min(device, 2);
+    return this.sharp ? Math.min(device, 2) : Math.min(device, 1) * this.renderScale;
+  }
+
+  /** The TV tells the graph how tall its top bar really is (it wraps on narrow screens). */
+  setTopInset(px) {
+    const next = Math.max(30, Math.round(px));
+    if (Math.abs(next - this.topInset) < 2) return;
+    this.topInset = next;
+    if (this.cellMode) {
+      this.computeCells();
+      if (!this.focusedWs) this.fitToScreen();
+    }
+    this.markDirty();
+  }
+
+  /** Change only the backing-store resolution (no layout work), then redraw. */
+  applyPixelRatio() {
+    const dpr = this.pixelRatio();
+    const w = Math.floor(this.width * dpr);
+    const h = Math.floor(this.height * dpr);
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.markDirty();
+  }
+
   resize() {
     const rect = this.canvas.parentElement.getBoundingClientRect();
-    const maxDpr = this.tvDisplay ? 1 : 2;
-    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr) * (this.tvDisplay ? this.renderScale : 1);
+    const dpr = this.pixelRatio();
     this.width = Math.max(300, rect.width);
     this.height = Math.max(240, rect.height);
     this.canvas.width = Math.floor(this.width * dpr);
@@ -224,7 +260,7 @@ export class MemoryGraphView {
     const n = list.length;
     if (!n) return;
     const W = this.width; // the log floats over the grid; it reserves no space
-    const H = Math.max(200, this.height - TV_TOP);
+    const H = Math.max(200, this.height - this.topInset);
     const now = Date.now();
     const order = [...list].sort(
       (a, b) => (this.activity.get(b.id) || 0) - (this.activity.get(a.id) || 0) || String(a.label).localeCompare(String(b.label)),
@@ -296,12 +332,18 @@ export class MemoryGraphView {
           node.ty = cl.cy;
         }
       }
+      // Keep repos/brand clear of the hub: hub radius + node radius + a gap, never less than 0.45 R.
+      const innerScale = Math.max(0.55, Math.min(1, cl.R / 95));
+      const innerR = Math.max(cl.R * 0.45, (21 + 14) * innerScale + 16);
       inner.forEach((node, k) => {
         // Start below the hub: the chip under a repo then never covers the hub.
         const a = Math.PI / 2 + (k / Math.max(1, inner.length)) * Math.PI * 2;
-        node.tx = cl.cx + Math.cos(a) * cl.R * 0.4;
-        node.ty = cl.cy + Math.sin(a) * cl.R * 0.4;
+        node.tx = cl.cx + Math.cos(a) * innerR;
+        node.ty = cl.cy + Math.sin(a) * innerR;
       });
+      // Small cells (e.g. a 960x540 TV box): shrink the nodes so the rings never overlap.
+      const scale = Math.max(0.55, Math.min(1, cl.R / 95));
+      for (const node of nodes) node.radius = (node.baseRadius || node.radius) * scale;
       const twoRings = outer.length > 22;
       outer.forEach((node, k) => {
         const ring = twoRings && k % 2 ? 0.74 : 1;
@@ -332,12 +374,12 @@ export class MemoryGraphView {
     const cl = this.clusters.get(wsId);
     if (!cl?.cell) return false;
     const { x, y, w, h } = cl.cell;
-    const H = this.height - TV_TOP;
+    const H = this.height - this.topInset;
     const zoom = Math.max(0.6, Math.min(2.2, Math.min(this.width / (w * 1.3), H / (h * 1.3))));
     const cx = x + w / 2;
     const cy = y + h / 2;
     this.focusedWs = wsId;
-    this.targetCamera = { x: -cx * zoom, y: TV_TOP / 2 - cy * zoom, zoom };
+    this.targetCamera = { x: -cx * zoom, y: this.topInset / 2 - cy * zoom, zoom };
     this.markDirty();
     return true;
   }
@@ -346,7 +388,7 @@ export class MemoryGraphView {
   getLogSlotRect() {
     const col = this.logColumnWidth;
     if (!col) return null;
-    return { x: this.width - col, y: TV_TOP, w: col, h: this.height - TV_TOP };
+    return { x: this.width - col, y: this.topInset, w: col, h: this.height - this.topInset };
   }
 
   getNodeScreenPos(id) {
@@ -425,6 +467,7 @@ export class MemoryGraphView {
         vx: 0,
         vy: 0,
         radius: this.computeRadius(n),
+        baseRadius: this.computeRadius(n),
       };
     });
 
@@ -754,7 +797,7 @@ export class MemoryGraphView {
   fitToScreen() {
     if (this.cellMode) {
       this.focusedWs = null;
-      this.targetCamera = { x: 0, y: TV_TOP / 2, zoom: 1 };
+      this.targetCamera = { x: 0, y: this.topInset / 2, zoom: 1 };
       this.markDirty();
       return;
     }
@@ -1725,17 +1768,28 @@ export class MemoryGraphView {
     return false;
   }
 
+  /** True when frames are for movement (camera, cells, packets, pulses), not a one-off repaint. */
+  isAnimating(nowMs) {
+    const camMoving =
+      Math.abs(this.targetCamera.x - this.camera.x) > 0.5 ||
+      Math.abs(this.targetCamera.y - this.camera.y) > 0.5 ||
+      Math.abs(this.targetCamera.zoom - this.camera.zoom) > 0.003;
+    return camMoving || this.livePackets.length > 0 || this.nodePulses.size > 0 || !this._cellsSettled;
+  }
+
   /** Keep animation smooth on weak TV hardware by trading a little sharpness for frame time. */
   adaptRenderScale(drawMs, nowMs) {
     this._drawMsAvg = this._drawMsAvg ? this._drawMsAvg * 0.9 + drawMs * 0.1 : drawMs;
     if (nowMs < this._scaleCheckAt) return;
     this._scaleCheckAt = nowMs + 2000;
-    let next = this.renderScale;
+    if (this.sharp) return; // only motion frames teach the adaptive scale
+    let next = this.motionScale;
     if (this._drawMsAvg > 20 && next > 0.6) next = Math.max(0.6, next - 0.15);
     else if (this._drawMsAvg < 7 && next < 1) next = Math.min(1, next + 0.1);
-    if (next !== this.renderScale) {
+    if (next !== this.motionScale) {
+      this.motionScale = next;
       this.renderScale = next;
-      this.resize();
+      this.applyPixelRatio();
     }
   }
 
@@ -1745,7 +1799,26 @@ export class MemoryGraphView {
       const nowMs = performance.now();
       // TV boxes are slow: cap animation at ~30 frames/s and draw only when something changed.
       const tvReady = !this.tvDisplay || nowMs - this._lastDrawAt >= 31;
-      if (tvReady && (!this.tvDisplay || this.needsTvFrame(nowMs))) {
+      const wantFrame = !this.tvDisplay || this.needsTvFrame(nowMs);
+      if (this.tvDisplay) {
+        // Real movement (not the slow "working" dot) decides between smooth and sharp.
+        if (wantFrame && this.isAnimating(nowMs)) {
+          this._idleSince = 0;
+          if (this.sharp) {
+            this.sharp = false;
+            this.renderScale = this.motionScale;
+            this.applyPixelRatio();
+          }
+        } else if (!this.sharp) {
+          // Still for 0.6 s: draw one crisp full-resolution frame and keep it.
+          if (!this._idleSince) this._idleSince = nowMs;
+          else if (nowMs - this._idleSince > 600) {
+            this.sharp = true;
+            this.applyPixelRatio();
+          }
+        }
+      }
+      if (tvReady && (wantFrame || (this.tvDisplay && this._dirty))) {
         this._dirty = false;
         this._lastDrawAt = nowMs;
         this.stepPhysics();

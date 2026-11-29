@@ -486,6 +486,13 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.ok(ai.embedded >= 2);
       assert.ok(ai.worker);
       assert.equal(typeof ai.suggestions.pending, 'number');
+      // All-time totals for the TV top bar.
+      assert.ok(ai.totals.memories >= 2);
+      assert.ok(ai.totals.embedded >= 2);
+      assert.ok(ai.totals.links >= 1, 'auto links count');
+      assert.ok(ai.totals.improved >= 1, 'auto-applied sharpen/merge count');
+      assert.ok(ai.totals.improvedPct > 0 && ai.totals.improvedPct <= 100);
+      assert.ok(ai.totals.reviewedPct > 0 && ai.totals.reviewedPct <= 100);
     });
   });
 });

@@ -178,9 +178,9 @@ a:focus-visible {
 
 .tv-topbar {
   position: absolute;
-  top: 14px;
-  left: 18px;
-  right: 18px;
+  top: 8px;
+  left: 14px;
+  right: 14px;
   z-index: 10;
   display: flex;
   justify-content: space-between;
@@ -191,7 +191,80 @@ a:focus-visible {
   background: linear-gradient(180deg, rgba(5, 9, 18, 0.72), rgba(5, 9, 18, 0));
   border: 0;
   border-radius: 0;
-  padding: 7px 14px 12px;
+  padding: 4px 10px 8px;
+}
+
+/* Compact top bar: smaller controls so the project grid gets more room. */
+.tv-topbar .tv-brand-name { font-size: 14px; }
+.tv-topbar .tv-project-picker { padding: 2px 4px 2px 8px; border-radius: 8px; }
+.tv-topbar .tv-picker-label { font-size: 10px; }
+.tv-topbar .tv-select { font-size: 12.5px; padding: 3px 8px; min-width: 160px; }
+.tv-topbar .tv-live-pill { padding: 3px 8px; font-size: 10px; }
+.tv-topbar .tv-stats { font-size: 11.5px; }
+.tv-topbar .tv-clock { font-size: 13px; }
+.tv-topbar .tv-btn { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+
+/* What the local AI has done (all time), centered in the top bar. */
+.tv-ai-stats {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  justify-content: center;
+  align-items: baseline;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  color: rgba(203, 213, 225, 0.75);
+}
+
+.tv-ai-stats[hidden] { display: none; }
+
+.tv-ai-stat b {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #ede9fe;
+}
+
+.tv-ai-stats .sep { color: rgba(148, 163, 184, 0.45); }
+
+.tv-ai-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #c4b5fd;
+}
+
+.tv-ai-label i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a78bfa;
+  opacity: 0.55;
+}
+
+.tv-ai-label.working i { opacity: 1; box-shadow: 0 0 8px rgba(167, 139, 250, 0.8); }
+
+/* Narrow screens (many Android TV boxes are 960x540 CSS px): wrap the AI stats onto
+   their own slim row and drop the least important labels; every control stays. */
+@media (max-width: 1100px) {
+  .tv-topbar { flex-wrap: wrap; row-gap: 2px; }
+  .tv-topbar .tv-stats,
+  .tv-topbar .tv-picker-label { display: none; }
+  .tv-topbar .tv-brand-name { font-size: 13px; }
+  .tv-topbar .tv-select { min-width: 140px; }
+  .tv-ai-stats {
+    order: 3;
+    flex-basis: 100%;
+    justify-content: flex-start;
+    font-size: 11px;
+    padding-left: 2px;
+  }
 }
 
 .tv-topbar-left,

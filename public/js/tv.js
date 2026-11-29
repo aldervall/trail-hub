@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129s';
+import { MemoryGraphView } from './graph.js?v=20261129x';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -57,7 +57,35 @@ function formatUntil(iso) {
   return `in ${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
+const fmtPct = (n) => `${Number(n || 0).toLocaleString('en', { maximumFractionDigits: 1 })}%`;
+
+/** Top bar: what the local AI has actually done, all time. */
+function renderAiStats(data) {
+  const el = $('tvAiStats');
+  const t = data?.totals;
+  if (!t || (!data.enabled?.embeddings && !data.enabled?.curation)) {
+    el.hidden = true;
+    return;
+  }
+  const w = data.worker || {};
+  const working = Boolean(w.running || w.current);
+  const stat = (value, label, title) =>
+    `<span class="tv-ai-stat" title="${esc(title)}"><b>${esc(value)}</b> ${esc(label)}</span>`;
+  const parts = [
+    stat(`${t.embedded}/${t.memories}`, 'embedded', `${fmtPct(t.embeddedPct)} of active memories have a vector`),
+    stat(t.links, 'links', 'Related memories the AI linked'),
+    stat(t.improved, `improved · ${fmtPct(t.improvedPct)}`, 'Memories the AI rewrote, merged or archived (not undone), as a share of all it has touched'),
+    stat(fmtPct(t.reviewedPct), 'reviewed', 'Share of active memories the AI has reviewed at least once'),
+  ];
+  if (t.prs) parts.push(stat(t.prs, 'PRs', 'Pull requests the AI reviewed'));
+  if (t.issues) parts.push(stat(t.issues, 'issues', 'Issues the AI opened'));
+  el.innerHTML = `<span class="tv-ai-label${working ? ' working' : ''}"><i aria-hidden="true"></i>Local AI</span>${parts.join('<span class="sep">·</span>')}`;
+  el.hidden = false;
+}
+
 function renderAiPanel(data) {
+  renderAiStats(data);
+  syncTopInset();
   const el = $('tvLogStatus');
   if (!data || (!data.enabled?.embeddings && !data.enabled?.curation)) {
     el.textContent = '';
@@ -73,19 +101,10 @@ function renderAiPanel(data) {
     : failing
       ? `retrying ${formatUntil(w.nextRunAt)}`
       : `idle · next pass ${formatUntil(w.nextRunAt) || 'soon'}`;
-  const t = w.today || {};
-  const today = [
-    t.embedded ? `${t.embedded} embedded` : '',
-    t.links ? `${t.links} linked` : '',
-    t.autoApplied ? `${t.autoApplied} improved` : '',
-    t.reviewed ? `${t.reviewed} PRs` : '',
-    data.suggestions?.pending ? `${data.suggestions.pending} to review` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const pending = data.suggestions?.pending ? ` · ${data.suggestions.pending} to review` : '';
   el.classList.toggle('working', working);
   el.classList.toggle('failing', failing);
-  el.textContent = `LOCAL AI · ${model} · ${now}${today ? ` · today ${today}` : ''}`;
+  el.textContent = `LOCAL AI · ${model} · ${now}${pending}`;
 }
 
 async function refreshAiPanel() {
@@ -332,6 +351,12 @@ function renderLog() {
     .join('');
 }
 
+/** Cells start right under the top bar, whose height changes when it wraps on narrow screens. */
+function syncTopInset() {
+  const bar = document.querySelector('.tv-topbar');
+  if (bar && state.graphView?.setTopInset) state.graphView.setTopInset(bar.getBoundingClientRect().bottom + 4);
+}
+
 /** With the project grid, the log text flows freely over the projects along the right edge. */
 function placeLog() {
   const el = $('tvLog');
@@ -400,7 +425,12 @@ function renderFeed() {
   renderBgLog();
 }
 
-window.addEventListener('resize', () => requestAnimationFrame(placeLog));
+window.addEventListener('resize', () =>
+  requestAnimationFrame(() => {
+    syncTopInset();
+    placeLog();
+  }),
+);
 
 /** History makes the cells sort by real recent activity right away. */
 function seedActivity(events) {
@@ -502,6 +532,7 @@ async function startLiveMap() {
   }
 
   await loadGraph();
+  syncTopInset();
   connectStream();
   refreshAiPanel();
   setTimeout(() => state.graphView.fitToScreen(), 240);

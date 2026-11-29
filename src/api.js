@@ -588,6 +588,40 @@ export async function handleApiRequest(
               .get(...ids).c,
           )
         : 0;
+
+      // All-time totals of what the local AI actually did (survive restarts, unlike worker.today).
+      const totals = { memories: 0, embedded: 0, reviewed: 0, links: 0, improved: 0, improvedPct: 0, reviewedPct: 0, embeddedPct: 0, prs: 0, issues: 0 };
+      if (ids.size) {
+        const inWs = [...ids].map(() => '?').join(',');
+        const one = (sql) => Number(db.prepare(sql).get(...ids)?.c || 0);
+        totals.memories = one(
+          `SELECT COUNT(*) AS c FROM learnings WHERE workspace_id IN (${inWs}) AND status = 'active' AND scope != 'personal'`,
+        );
+        totals.embedded = one(
+          `SELECT COUNT(*) AS c FROM learning_embeddings e JOIN learnings l ON l.id = e.learning_id
+            WHERE e.workspace_id IN (${inWs}) AND l.status = 'active' AND l.scope != 'personal'`,
+        );
+        totals.reviewed = one(
+          `SELECT COUNT(*) AS c FROM learnings WHERE workspace_id IN (${inWs}) AND status = 'active' AND scope != 'personal' AND last_curated_at IS NOT NULL`,
+        );
+        totals.links = one(
+          `SELECT COUNT(*) AS c FROM learning_suggestions WHERE workspace_id IN (${inWs}) AND kind = 'link' AND status IN ('applied', 'auto_applied')`,
+        );
+        // Distinct memories the AI improved (rewritten, merged or archived and not undone).
+        totals.improved = one(
+          `SELECT COUNT(DISTINCT learning_id) AS c FROM learning_suggestions
+            WHERE workspace_id IN (${inWs}) AND kind IN ('sharpen', 'merge', 'stale') AND status IN ('applied', 'auto_applied')`,
+        );
+        totals.prs = one(`SELECT COUNT(*) AS c FROM github_findings WHERE workspace_id IN (${inWs}) AND kind = 'pr_summary'`);
+        totals.issues = one(
+          `SELECT COUNT(*) AS c FROM github_findings WHERE workspace_id IN (${inWs}) AND kind = 'sweep' AND status = 'posted'`,
+        );
+        const pct = (n, d) => (d ? Math.round((n / d) * 1000) / 10 : 0);
+        // Improved share counts against everything the AI has touched (active now + improved away).
+        totals.improvedPct = pct(totals.improved, totals.memories + totals.improved);
+        totals.reviewedPct = pct(totals.reviewed, totals.memories);
+        totals.embeddedPct = pct(totals.embedded, totals.memories);
+      }
       const worker = improvements?.status?.() || null;
       // Never leak other teams' project names through the shared worker state.
       const visible = (slug) => !slug || slugs.has(slug);
@@ -613,6 +647,7 @@ export async function handleApiRequest(
         },
         suggestions: counts,
         embedded,
+        totals,
         worker: safeWorker,
       });
     }
