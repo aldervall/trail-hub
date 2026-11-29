@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129q';
+import { MemoryGraphView } from './graph.js?v=20261129s';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 
@@ -264,6 +264,19 @@ function populateProjectDropdown() {
   sel.value = state.selectedWorkspace;
 }
 
+// An AI pass emits many graph-changing events in a row; reload at most every 3 s.
+let graphReloadTimer = null;
+let graphReloadedAt = 0;
+function scheduleGraphReload() {
+  if (graphReloadTimer) return;
+  const wait = Math.max(0, 3000 - (Date.now() - graphReloadedAt));
+  graphReloadTimer = setTimeout(async () => {
+    graphReloadTimer = null;
+    graphReloadedAt = Date.now();
+    await loadGraph().catch(() => {});
+  }, wait);
+}
+
 async function loadGraph() {
   const ws = state.selectedWorkspace || 'all';
   const data = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws)}&tags=1`);
@@ -354,7 +367,15 @@ function renderBgLog() {
 }
 
 let calloutTimer = null;
-let calloutRaf = null;
+let calloutTarget = null;
+
+/** Called by the graph after each drawn frame, so the callout costs nothing when nothing moves. */
+function followCallout() {
+  const el = $('tvCallout');
+  if (!calloutTarget || el.hidden) return;
+  const pos = state.graphView.getNodeScreenPos(calloutTarget);
+  if (pos) el.style.transform = `translate(${Math.round(pos.x + pos.radius + 14)}px, ${Math.round(pos.y - 14)}px)`;
+}
 function showCallout(ev) {
   const el = $('tvCallout');
   const ids = Array.isArray(ev.node_ids) ? ev.node_ids : [];
@@ -364,20 +385,12 @@ function showCallout(ev) {
   el.className = `tv-callout ${d.kind}`;
   el.innerHTML = `<b>${esc(d.actor)}</b> · ${esc(d.action)}${d.file ? ` · <code>${esc(d.file)}</code>` : ''}`;
   el.hidden = false;
+  calloutTarget = target;
+  followCallout();
   if (calloutTimer) clearTimeout(calloutTimer);
-  if (calloutRaf) cancelAnimationFrame(calloutRaf);
-  const follow = () => {
-    const pos = state.graphView.getNodeScreenPos(target);
-    if (pos) {
-      el.style.transform = `translate(${Math.round(pos.x + pos.radius + 14)}px, ${Math.round(pos.y - 14)}px)`;
-    }
-    calloutRaf = requestAnimationFrame(follow);
-  };
-  follow();
   calloutTimer = setTimeout(() => {
     el.hidden = true;
-    cancelAnimationFrame(calloutRaf);
-    calloutRaf = null;
+    calloutTarget = null;
   }, 8000);
 }
 
@@ -445,9 +458,7 @@ function connectStream() {
       state.events = [ev, ...state.events.filter((x) => x.id !== ev.id)].slice(0, 40);
       renderFeed();
       if (String(ev.tool || '').startsWith('ai_')) queueAiRefresh();
-      if (ev.meta?.graphChanged) {
-        await loadGraph();
-      }
+      if (ev.meta?.graphChanged) scheduleGraphReload();
       state.graphView.triggerLiveEvent(ev);
       if (ev.tool !== 'ai_working') showCallout(ev);
     } catch {
@@ -482,6 +493,7 @@ async function startLiveMap() {
       },
     });
     state.graphView.setTvDisplayMode(true);
+    state.graphView.onFrame = followCallout;
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
     $('tvAutoFollowBtn').classList.add('active');

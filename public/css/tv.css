@@ -339,6 +339,8 @@ a:focus-visible {
 /* ---------------- FLOATING LOG (bottom-right, no frame) ---------------- */
 .tv-log {
   position: absolute;
+  /* Own compositor layer: the canvas below repaints without re-rasterizing this text. */
+  will-change: transform;
   right: 26px;
   bottom: 18px;
   z-index: 9;
@@ -382,9 +384,7 @@ a:focus-visible {
   right: 0;
   padding: 10px 26px 0 22px;
   justify-content: flex-start;
-  text-shadow:
-    0 0 3px rgba(2, 5, 11, 0.95),
-    0 1px 10px rgba(2, 5, 11, 0.9);
+  text-shadow: 0 0 4px rgba(2, 5, 11, 0.95);
 }
 
 .tv-log.column .tv-log-status {
@@ -451,6 +451,7 @@ a:focus-visible {
 /* ---------------- BACKGROUND LOG (ambient detail) ---------------- */
 .tv-bg-log {
   position: absolute;
+  will-change: transform;
   inset: 128px 40vw 20px 24px;
   z-index: 1;
   pointer-events: none;

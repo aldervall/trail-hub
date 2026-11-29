@@ -169,6 +169,13 @@ export class MemoryGraphView {
     this.activity = new Map(); // workspaceId -> last activity ms
     this.hotWs = null;
     this.cellSlots = [];
+    this.cellCounts = new Map(); // workspaceId -> { mem, repos }, rebuilt per setData
+    this.onFrame = null; // called after every drawn frame (TV overlays follow the camera)
+    this._lastDrawAt = 0;
+    // Adaptive render resolution for slow TV boxes: drop internal pixels when frames are slow.
+    this.renderScale = 1;
+    this._drawMsAvg = 0;
+    this._scaleCheckAt = 0;
     this._cellsSettled = true;
     this._textWidthCache = new Map();
     this._dirty = true;
@@ -188,7 +195,7 @@ export class MemoryGraphView {
   resize() {
     const rect = this.canvas.parentElement.getBoundingClientRect();
     const maxDpr = this.tvDisplay ? 1 : 2;
-    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr) * (this.tvDisplay ? this.renderScale : 1);
     this.width = Math.max(300, rect.width);
     this.height = Math.max(240, rect.height);
     this.canvas.width = Math.floor(this.width * dpr);
@@ -422,6 +429,14 @@ export class MemoryGraphView {
     });
 
     this.nodeMap = new Map(this.nodes.map((n) => [n.id, n]));
+
+    this.cellCounts.clear();
+    for (const n of this.nodes) {
+      if (!this.cellCounts.has(n.workspaceId)) this.cellCounts.set(n.workspaceId, { mem: 0, repos: 0 });
+      const c = this.cellCounts.get(n.workspaceId);
+      if (MEMORY_TYPES.has(n.type)) c.mem += 1;
+      if (n.type === 'repo') c.repos += 1;
+    }
 
     // Seed project activity from the newest memory, so cells sort sensibly before any live event.
     for (const n of this.nodes) {
@@ -1104,13 +1119,7 @@ export class MemoryGraphView {
   /** Cell headers and idle dimming, drawn on top of the nodes. */
   drawCellChrome(ctx, timeSec) {
     const now = Date.now();
-    const counts = new Map();
-    for (const n of this.nodes) {
-      if (!counts.has(n.workspaceId)) counts.set(n.workspaceId, { mem: 0, repos: 0 });
-      const c = counts.get(n.workspaceId);
-      if (MEMORY_TYPES.has(n.type)) c.mem += 1;
-      if (n.type === 'repo') c.repos += 1;
-    }
+    const counts = this.cellCounts;
     for (const cl of this.clusters.values()) {
       if (!cl.cell) continue;
       const { x, y, w, h } = cl.cell;
@@ -1701,8 +1710,13 @@ export class MemoryGraphView {
     if (camMoving) return true;
     if (this.cellMode) {
       if (!this._cellsSettled) return true;
+      // The "working" dot only needs a gentle pulse: ~5 frames/s, not 60.
       const now = Date.now();
-      for (const t of this.activity.values()) if (now - t < HOT_MS) return true;
+      if (nowMs - this._lastDrawAt > 200) {
+        for (const t of this.activity.values()) if (now - t < HOT_MS) return true;
+      }
+      // Cells are placed directly; the force-layout energy does not apply here.
+      return false;
     }
     if (!this.frozen) {
       if (this.layout === 'orbit' && !this._orbitSettled) return true;
@@ -1711,14 +1725,34 @@ export class MemoryGraphView {
     return false;
   }
 
+  /** Keep animation smooth on weak TV hardware by trading a little sharpness for frame time. */
+  adaptRenderScale(drawMs, nowMs) {
+    this._drawMsAvg = this._drawMsAvg ? this._drawMsAvg * 0.9 + drawMs * 0.1 : drawMs;
+    if (nowMs < this._scaleCheckAt) return;
+    this._scaleCheckAt = nowMs + 2000;
+    let next = this.renderScale;
+    if (this._drawMsAvg > 20 && next > 0.6) next = Math.max(0.6, next - 0.15);
+    else if (this._drawMsAvg < 7 && next < 1) next = Math.min(1, next + 0.1);
+    if (next !== this.renderScale) {
+      this.renderScale = next;
+      this.resize();
+    }
+  }
+
   startLoop() {
     const tick = () => {
       this.tickCount++;
       const nowMs = performance.now();
-      if (!this.tvDisplay || this.needsTvFrame(nowMs)) {
+      // TV boxes are slow: cap animation at ~30 frames/s and draw only when something changed.
+      const tvReady = !this.tvDisplay || nowMs - this._lastDrawAt >= 31;
+      if (tvReady && (!this.tvDisplay || this.needsTvFrame(nowMs))) {
         this._dirty = false;
+        this._lastDrawAt = nowMs;
         this.stepPhysics();
+        const t0 = performance.now();
         this.draw();
+        if (this.tvDisplay) this.adaptRenderScale(performance.now() - t0, nowMs);
+        this.onFrame?.();
       }
       this.rafId = requestAnimationFrame(tick);
     };
