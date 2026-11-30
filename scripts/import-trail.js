@@ -177,7 +177,7 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
   const team = db.prepare('SELECT * FROM teams ORDER BY created_at ASC LIMIT 1').get();
   if (!team) throw new Error('Database has no teams yet.');
 
-  const summary = { workspacesCreated: 0, imported: 0, skipped: 0, repos: [] };
+  const summary = { workspacesCreated: 0, imported: 0, skipped: 0, failed: [], repos: [] };
 
   for (const repo of discovered) {
     const wsSlugWanted = slugify(workspaceOverride || repo.repoName);
@@ -223,7 +223,8 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
     let repoImported = 0;
     let repoSkipped = 0;
     for (const filePath of repo.files) {
-      const parsed = parseTrailMarkdown(readFileSync(filePath, 'utf8'), basename(filePath));
+      const parsed = readLearningFile(filePath, summary);
+      if (!parsed) continue;
       if (existingTitles.has(parsed.title.trim().toLowerCase())) {
         repoSkipped++;
         summary.skipped++;
@@ -259,6 +260,21 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
   return summary;
 }
 
+/**
+ * Reads and parses one learning file. A file that cannot be read (permissions,
+ * a file removed mid-import) is recorded in `summary.failed` and skipped, so one
+ * bad file does not abort the whole import.
+ */
+function readLearningFile(filePath, summary) {
+  try {
+    return parseTrailMarkdown(readFileSync(filePath, 'utf8'), basename(filePath));
+  } catch (err) {
+    summary.failed.push({ file: filePath, error: String(err?.message || err) });
+    console.error(`  ! skipped ${filePath}: ${err?.message || err}`);
+    return null;
+  }
+}
+
 export async function importViaHttp(baseUrl, token, discovered, { workspaceOverride = null } = {}) {
   const cleanUrl = baseUrl.replace(/\/+$/, '');
   const headers = {
@@ -279,7 +295,7 @@ export async function importViaHttp(baseUrl, token, discovered, { workspaceOverr
 
   const { workspaces } = await api('/api/v1/workspaces');
   const wsBySlug = new Map(workspaces.map((w) => [w.slug, w]));
-  const summary = { workspacesCreated: 0, imported: 0, skipped: 0, repos: [] };
+  const summary = { workspacesCreated: 0, imported: 0, skipped: 0, failed: [], repos: [] };
 
   for (const repo of discovered) {
     const wsSlugWanted = slugify(workspaceOverride || repo.repoName);
@@ -302,7 +318,8 @@ export async function importViaHttp(baseUrl, token, discovered, { workspaceOverr
     let repoImported = 0;
     let repoSkipped = 0;
     for (const filePath of repo.files) {
-      const parsed = parseTrailMarkdown(readFileSync(filePath, 'utf8'), basename(filePath));
+      const parsed = readLearningFile(filePath, summary);
+      if (!parsed) continue;
       if (existingTitles.has(parsed.title.trim().toLowerCase())) {
         repoSkipped++;
         summary.skipped++;
