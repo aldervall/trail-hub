@@ -257,7 +257,7 @@ export function createLlmHandler(
       } catch {
         /* usage logging must not hide the real error */
       }
-      const status = /limit|quota|rate|overloaded|\b429\b/i.test(msg) ? 429 : 502;
+      const status = err?.name === 'LocalAiOffError' ? 503 : /limit|quota|rate|overloaded|\b429\b/i.test(msg) ? 429 : 502;
       return sendJson(res, status, { error: { message: msg, type: 'upstream_error' } });
     }
   };

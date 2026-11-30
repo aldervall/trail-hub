@@ -1634,8 +1634,10 @@ function openAiSuggestionsModal() {
        <div id="aiStatus" class="muted sm">Loading configuration…</div>
        <div class="row gap-sm">
          <button id="runAiBtn" class="btn primary sm">Run improvement pass</button>
-         <span class="muted xs">Ollama first, Lemonade as backup. Only high-confidence changes apply on their own, and every one can be undone.</span>
+         <span class="muted xs">Calls are shared between the primary and its peers. Only high-confidence changes apply on their own, and every one can be undone.</span>
        </div>
+       <h4 class="sm">Local models</h4>
+       <div id="aiTargets" class="stack sm"></div>
        <h4 class="sm">To review</h4>
        <div id="aiSuggestions" class="stack sm"></div>
        <h4 class="sm">Applied by the local AI</h4>
@@ -1646,6 +1648,42 @@ function openAiSuggestionsModal() {
       const listEl = root.querySelector('#aiSuggestions');
       const autoEl = root.querySelector('#aiAutoApplied');
       const runBtn = root.querySelector('#runAiBtn');
+      const targetsEl = root.querySelector('#aiTargets');
+
+      // Kill switches: one per local model, plus one for all. Admins only; others just see the state.
+      function renderTargets(targets, paused) {
+        const isAdmin = state.user?.role === 'admin';
+        const anyOn = targets.some((t) => t.enabled);
+        targetsEl.innerHTML =
+          (paused ? '<div class="card muted sm">All local models are switched off. No local AI runs until one is switched on.</div>' : '') +
+          targets
+            .map(
+              (t) => `<div class="row between gap-sm">
+                <span class="sm"><span class="pill">${esc(t.role)}</span> ${esc(t.model)} <span class="muted xs">${esc(t.baseUrl)}</span></span>
+                <span class="row gap-xs">
+                  <span class="pill ${t.enabled ? '' : 'muted'}">${t.enabled ? 'on' : 'off'}</span>
+                  ${isAdmin ? `<button class="btn ${t.enabled ? 'ghost' : 'primary'} xs" data-switch="${esc(t.id)}" data-enable="${t.enabled ? 'false' : 'true'}">${t.enabled ? 'Stop' : 'Start'}</button>` : ''}
+                </span>
+              </div>`,
+            )
+            .join('') +
+          (isAdmin && targets.length > 1
+            ? `<div class="row gap-xs"><button class="btn ghost xs" data-switch="all" data-enable="${anyOn ? 'false' : 'true'}">${anyOn ? 'Stop all local AI' : 'Start all local AI'}</button></div>`
+            : '');
+        targetsEl.querySelectorAll('[data-switch]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+              await api(`${base}/switch`, { method: 'POST', body: { target: btn.dataset.switch, enabled: btn.dataset.enable === 'true' } });
+              toast(btn.dataset.enable === 'true' ? 'Local AI started' : 'Local AI stopped');
+              await render();
+            } catch (err) {
+              toast(err.message);
+              btn.disabled = false;
+            }
+          });
+        });
+      }
 
       async function render() {
         const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
@@ -1655,6 +1693,8 @@ function openAiSuggestionsModal() {
         ]);
         renderAutoApplied(autoApplied);
         const worker = status.worker || {};
+        renderTargets(status.chat.targets || [], Boolean(worker.chatPaused));
+        runBtn.disabled = Boolean(worker.chatPaused);
         const lastPass = worker.lastRunAt
           ? ` · last pass ${new Date(worker.lastRunAt).toLocaleString()}`
           : '';

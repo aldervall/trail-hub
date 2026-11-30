@@ -11,7 +11,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
-import { callLocalChat, parseJsonObject } from './local-llm.js';
+import { LocalAiOffError, allTargetsOff, callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
 import { createGitHubReviewer } from './github-review.js';
@@ -755,6 +755,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
         autoApplied += result.curation.autoApplied?.length || 0;
         links += result.semantic.links || 0;
       } catch (err) {
+        if (err instanceof LocalAiOffError) break; // switched off mid-pass: stop quietly, nothing is broken
         // One broken project must not stop the others.
         errors.push(`${ws.slug}: ${errorText(err)}`);
         publish(ws, 'ai_improvement_error', `Local AI could not review ${ws.name}: ${errorText(err)}`, {
@@ -812,9 +813,12 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     running = true;
     stats.lastRunAt = new Date().toISOString();
     try {
+      // Embeddings run on their own server; the chat passes need a local model that is switched on.
+      const chatOff = allTargetsOff(config);
+      const off = { skipped: true, reason: 'switched off', errors: [] };
       const embeddings = options.embeddings === false ? { skipped: true, errors: [] } : await indexAll();
-      const curation = options.curation === false ? { skipped: true, errors: [] } : await curateAll();
-      const github = options.github === false ? { skipped: true, errors: [] } : await githubAll();
+      const curation = options.curation === false ? { skipped: true, errors: [] } : chatOff ? off : await curateAll();
+      const github = options.github === false ? { skipped: true, errors: [] } : chatOff ? off : await githubAll();
       const errors = [...(embeddings.errors || []), ...(curation.errors || []), ...(github.errors || [])];
       const result = { embeddings, curation, github, errors };
       stats.runs += 1;
@@ -921,6 +925,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     if (stats.today.date !== today()) bump('embedded', 0);
     return {
       running: running || Boolean(stats.current),
+      chatPaused: allTargetsOff(config),
       embeddingIntervalMs,
       curationIntervalMs,
       retryMs,

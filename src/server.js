@@ -10,6 +10,7 @@ import { createOidcHandler } from './oidc.js';
 import { createLiveHub } from './live.js';
 import { handleCliRequest } from './cli-api.js';
 import { createLlmHandler } from './llm-api.js';
+import { loadLocalAiSwitches } from './local-ai-switches.js';
 import { createImprovementWorker } from './curation.js';
 import { createMcpPool } from './mcp-client.js';
 import { handleGitHubWebhook } from './integrations-api.js';
@@ -46,6 +47,7 @@ export function createApp(overrides = {}) {
     mcpPool,
     githubClient: overrides.githubClient || null,
   });
+  loadLocalAiSwitches(db, config);
   improvements.start();
   const startedAt = Date.now();
 

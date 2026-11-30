@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
 import { createLearning, listLearnings } from '../src/memory.js';
-import { callLocalChat, parseJsonObject } from '../src/local-llm.js';
+import { LocalAiOffError, callLocalChat, parseJsonObject } from '../src/local-llm.js';
+import { loadLocalAiSwitches } from '../src/local-ai-switches.js';
 import { embedTexts, indexLearnings, rankLearningsSemantic } from '../src/embeddings.js';
 import {
   applyLearningSuggestion,
@@ -523,5 +524,47 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal(settings.maxAutoPerPass, 10);
       assert.equal(settings.maxLinksPerPass, 20);
     });
+  });
+
+  it('lets only an admin switch local models off, remembers it, and pauses the worker', async () => {
+    const url = `${base}/api/v1/workspaces/${ws.slug}/curation`;
+    const post = (path, body) =>
+      fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+    const status = async () => (await fetch(`${url}/status`, { headers: { cookie } })).json();
+
+    assert.deepEqual((await status()).chat.targets.map((t) => [t.id, t.enabled]), [['primary', true], ['peer-1', true]]);
+
+    app.db.prepare("UPDATE users SET role = 'member'").run();
+    assert.equal((await post('/switch', { target: 'primary', enabled: false })).status, 403);
+    app.db.prepare("UPDATE users SET role = 'admin'").run();
+
+    assert.equal((await post('/switch', { target: 'primary', enabled: 'no' })).status, 400);
+    assert.equal((await post('/switch', { target: 'peer-9', enabled: false })).status, 400);
+
+    const off = await (await post('/switch', { target: 'primary', enabled: false })).json();
+    assert.deepEqual(off.targets.map((t) => t.enabled), [false, true]);
+    assert.equal(off.paused, false);
+
+    // Saved in the database, so a restarted hub (fresh config) starts with it still off.
+    const restarted = { ai: { localChat: { ...app.config.ai.localChat } } };
+    loadLocalAiSwitches(app.db, restarted);
+    assert.deepEqual((await status()).chat.targets.map((t) => t.enabled), [false, true]);
+    assert.equal(app.db.prepare("SELECT enabled FROM local_ai_switches WHERE target_id = 'primary'").get().enabled, 0);
+
+    const all = await (await post('/switch', { target: 'all', enabled: false })).json();
+    assert.equal(all.paused, true);
+    assert.equal((await status()).worker.chatPaused, true);
+    assert.equal((await post('/run', {})).status, 409);
+    await assert.rejects(callLocalChat({ prompt: 'hi', config: app.config, fetchImpl }), LocalAiOffError);
+    const shared = await fetch(`${base}/api/llm/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: 'gemma4:e2b', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(shared.status, 503);
+
+    const back = await (await post('/switch', { target: 'all', enabled: true })).json();
+    assert.deepEqual(back.targets.map((t) => t.enabled), [true, true]);
+    assert.equal((await status()).worker.chatPaused, false);
   });
 });

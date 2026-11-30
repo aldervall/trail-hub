@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { callLocalChat, orderedTargets, parseJsonObject, repairJson } from '../src/local-llm.js';
+import { LocalAiOffError, allTargetsOff, callLocalChat, localTargets, orderedTargets, parseJsonObject, repairJson, setTargetEnabled } from '../src/local-llm.js';
 
 describe('tolerant JSON from the small local model', () => {
   const good = '{"summary":"s","findings":[{"path":"a.js","line":1,"title":"t"},{"path":"b.js","line":2,"title":"u"}]}';
@@ -81,5 +81,74 @@ describe('round-robin across equivalent local servers', () => {
       assert.equal(r.provider.baseUrl, 'http://a/v1'); // b is down, a answers every time
     }
     assert.ok(seen.some((u) => u.startsWith('http://b/')), 'the peer was tried');
+  });
+});
+
+describe('kill switches for the local models', () => {
+  const makeConfig = () => ({
+    ai: {
+      localChat: {
+        primary: { baseUrl: 'http://a/v1', model: 'm' },
+        peers: [{ baseUrl: 'http://b/v1', model: 'm' }],
+      },
+    },
+  });
+  const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+
+  it('lists the models with ids and whether each one is on', () => {
+    const cfg = makeConfig();
+    assert.deepEqual(localTargets(cfg).map((t) => [t.id, t.role, t.enabled]), [['primary', 'primary', true], ['peer-1', 'peer', true]]);
+    setTargetEnabled(cfg, 'peer-1', false);
+    assert.deepEqual(localTargets(cfg).map((t) => t.enabled), [true, false]);
+    assert.equal(allTargetsOff(cfg), false);
+  });
+
+  it('never calls a model that is switched off, and the others keep working', async () => {
+    const cfg = makeConfig();
+    setTargetEnabled(cfg, 'primary', false);
+    const seen = [];
+    for (let i = 0; i < 4; i += 1) {
+      const r = await callLocalChat({ prompt: 'hi', config: cfg, fetchImpl: async (url) => (seen.push(url), ok()) });
+      assert.equal(r.provider.baseUrl, 'http://b/v1');
+    }
+    assert.ok(seen.every((u) => u.startsWith('http://b/')));
+    setTargetEnabled(cfg, 'primary', true);
+    const used = new Set();
+    for (let i = 0; i < 4; i += 1) used.add((await callLocalChat({ prompt: 'hi', config: cfg, fetchImpl: async () => ok() })).provider.baseUrl);
+    assert.equal(used.size, 2, 'both models take calls again');
+  });
+
+  it('refuses with LocalAiOffError when every model is off, without touching the network', async () => {
+    const cfg = makeConfig();
+    setTargetEnabled(cfg, 'all', false);
+    assert.equal(allTargetsOff(cfg), true);
+    let called = false;
+    await assert.rejects(
+      callLocalChat({ prompt: 'hi', config: cfg, fetchImpl: async () => ((called = true), ok()) }),
+      (err) => err instanceof LocalAiOffError && err.status === 503,
+    );
+    assert.equal(called, false);
+    setTargetEnabled(cfg, 'all', true);
+    assert.equal((await callLocalChat({ prompt: 'hi', config: cfg, fetchImpl: async () => ok() })).result, 'ok');
+  });
+
+  it('aborts the request a model is answering when it is switched off', async () => {
+    const cfg = makeConfig();
+    cfg.ai.localChat.peers = [];
+    let started;
+    const begun = new Promise((r) => (started = r));
+    const fetchImpl = (url, init) =>
+      new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason));
+        started();
+      });
+    const call = callLocalChat({ prompt: 'hi', config: cfg, fetchImpl });
+    await begun;
+    setTargetEnabled(cfg, 'all', false);
+    await assert.rejects(call, (err) => err instanceof LocalAiOffError);
+  });
+
+  it('rejects a model id that does not exist', () => {
+    assert.throws(() => setTargetEnabled(makeConfig(), 'peer-9', false), /Unknown local model/);
   });
 });

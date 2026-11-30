@@ -32,6 +32,8 @@ import {
   repoIdentity,
   updateLearning,
 } from './memory.js';
+import { allTargetsOff, localTargets } from './local-llm.js';
+import { saveLocalAiSwitch } from './local-ai-switches.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
 import { handleGitHubSetup, handleWorkspaceIntegrations } from './integrations-api.js';
@@ -1067,6 +1069,7 @@ export async function handleApiRequest(
             : null,
           worker: improvements?.status?.() || null,
           chat: {
+            targets: localTargets(config),
             primary: {
               baseUrl: config.ai?.localChat?.primary?.baseUrl || '',
               model: config.ai?.localChat?.primary?.model || '',
@@ -1076,7 +1079,27 @@ export async function handleApiRequest(
         });
       }
 
+      // Kill switch: stop (or resume) the local models, one by one or all at once. Admins only.
+      if (sub === '/curation/switch' && method === 'POST') {
+        if (user.role !== 'admin') return sendJson(res, 403, { error: 'Only an admin can switch the local AI on or off' });
+        const body = await readJsonBody(req);
+        const targetId = String(body.target || '');
+        if (!targetId || typeof body.enabled !== 'boolean') {
+          return sendJson(res, 400, { error: 'Send { "target": "primary" | "peer-1" | … | "all", "enabled": true | false }' });
+        }
+        let targets;
+        try {
+          targets = saveLocalAiSwitch(db, config, targetId, body.enabled, user);
+        } catch (err) {
+          return sendJson(res, err.status || 500, { error: err.message });
+        }
+        db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(randomUUID(), ws.id, user.id, 'local_ai_switch', targetId, `${body.enabled ? 'Switched on' : 'Switched off'} local AI: ${targetId}`, nowIso());
+        return sendJson(res, 200, { targets, paused: allTargetsOff(config) });
+      }
+
       if (sub === '/curation/run' && method === 'POST') {
+        if (allTargetsOff(config)) return sendJson(res, 409, { error: 'Local AI is switched off. Switch a model on first.' });
         if (!improvements?.runWorkspace) return sendJson(res, 503, { error: 'Local AI worker is not running' });
         const result = await improvements.runWorkspace(ws);
         if (liveHub) {
