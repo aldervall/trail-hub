@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../src/db.js';
@@ -80,6 +80,26 @@ Always return new state objects.`;
       assert.equal(alphaItems.length, 1);
       assert.deepEqual(alphaItems[0].files, ['src/a.js']);
       db.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips a learning file that cannot be read instead of aborting the import', () => {
+    const root = mkdtempSync(join(tmpdir(), 'trail-import-test-'));
+    try {
+      const dir = join(root, 'gamma-app', '.trail', 'learnings');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, '2026-11-01-ok.md'), '---\ntitle: "Readable"\n---\n\nFine.');
+      writeFileSync(join(dir, '2026-11-02-gone.md'), '---\ntitle: "Vanishes"\n---\n\nGone.');
+      const found = discoverTrailRepos([root]);
+      unlinkSync(join(dir, '2026-11-02-gone.md')); // discovered, then unreadable
+      const db = openDatabase(':memory:');
+      createUserWithStarterWorkspace(db, { username: 'nial', password: 'password123', displayName: 'Niklas' });
+      const run = importIntoDatabase(db, found);
+      assert.equal(run.imported, 1);
+      assert.equal(run.failed.length, 1);
+      assert.match(run.failed[0].file, /2026-11-02-gone\.md$/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
