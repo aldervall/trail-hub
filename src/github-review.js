@@ -186,6 +186,28 @@ const clipText = (text, n) => {
   return s.length > n ? `${s.slice(0, n)} …(truncated)` : s;
 };
 
+/**
+ * Read a file in line-based chunks of at most `budget` characters. When the file
+ * does not fit, the footer says which line to continue from, so the model can
+ * page through the whole file instead of silently seeing only the start of it.
+ */
+export function clipFileRange(text, startLine = 1, budget = FIX_FILE_BUDGET) {
+  const lines = String(text ?? '').split('\n');
+  const total = lines.length;
+  const first = Math.min(Math.max(Math.floor(Number(startLine)) || 1, 1), total);
+  let used = 0;
+  let end = first - 1;
+  while (end < total) {
+    const cost = lines[end].length + 1;
+    if (used + cost > budget && end >= first) break;
+    used += cost;
+    end += 1;
+  }
+  const chunk = lines.slice(first - 1, end).join('\n');
+  if (end >= total) return first === 1 ? chunk : `${chunk}\n(end of file, lines ${first}-${total} of ${total})`;
+  return `${chunk}\n…(truncated: showing lines ${first}-${end} of ${total}; call read_repo_file again with start_line=${end + 1} to continue)`;
+}
+
 /** Configured @mentions (comma/space separated), falling back to the repo owner. */
 export function mentionFor(config, repo) {
   const configured = String(config?.github?.mention || '')
@@ -285,9 +307,17 @@ export function createGitHubReviewer(
     const tools = agentTools(ws, repoRow, ref);
     const readFile = tools.find((t) => t.name === 'read_repo_file');
     if (readFile) {
-      readFile.run = async ({ path }) => {
+      readFile.parameters = {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          start_line: { type: 'integer', description: 'First line to read (1-based). Use it to continue a truncated file.' },
+        },
+        required: ['path'],
+      };
+      readFile.run = async ({ path, start_line: startLine }) => {
         const file = await client.getFile(repoRow.installation_id, repoRow.full_name, String(path || ''), ref);
-        return file ? clipText(file.text, FIX_FILE_BUDGET) : 'Not a file.';
+        return file ? clipFileRange(file.text, startLine, FIX_FILE_BUDGET) : 'Not a file.';
       };
     }
     return tools;
