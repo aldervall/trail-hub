@@ -272,6 +272,7 @@ describe('Trail Hub end-to-end', () => {
     const logoRes = await fetch(`${baseUrl}${upload.json.logo_url}`);
     assert.equal(logoRes.status, 200);
     assert.equal(logoRes.headers.get('content-type'), 'image/png');
+    assert.match(logoRes.headers.get('content-security-policy') || '', /sandbox/);
 
     const brand = await reqJson(`/api/v1/workspaces/${workspaceSlug}/brand`, {
       method: 'PUT',

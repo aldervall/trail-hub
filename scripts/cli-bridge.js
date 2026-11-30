@@ -351,9 +351,29 @@ export function createBridgeServer(overrides = {}) {
   });
 }
 
+export function checkBridgeExposure(config) {
+  if (config.token) return { ok: true };
+  if (['0.0.0.0', '::', ''].includes(config.host)) {
+    return {
+      ok: false,
+      message: `Refusing to listen on ${config.host || 'all interfaces'} without CLI_BRIDGE_TOKEN: the bridge would run local CLIs for anyone who can reach it.`,
+    };
+  }
+  return {
+    ok: true,
+    message: `CLI_BRIDGE_TOKEN is not set; the bridge accepts unauthenticated requests on ${config.host}. Set a token unless this interface is fully trusted.`,
+  };
+}
+
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
   const config = loadBridgeConfig();
+  const exposure = checkBridgeExposure(config);
+  if (!exposure.ok) {
+    console.error(`[trail-cli-bridge] ${exposure.message}`);
+    process.exit(1);
+  }
+  if (exposure.message) console.warn(`[trail-cli-bridge] WARNING: ${exposure.message}`);
   const server = createBridgeServer(config);
   server.listen(config.port, config.host, () => {
     console.log(
