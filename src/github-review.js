@@ -94,6 +94,36 @@ const sha = (...parts) => createHash('sha256').update(parts.join('\u0000')).dige
 const sevRank = (s) => SEVERITIES.indexOf(s);
 export const repoShortName = (fullName) => String(fullName).split('/').pop();
 
+/** The files the sweep audits, in the order it audits them. Shared with the TV folder view so they never drift apart. */
+export const sweepFiles = (tree) =>
+  (tree || [])
+    .filter((t) => CODE_RE.test(t.path) && !SKIP_RE.test(t.path) && (t.size || 0) <= MAX_FILE_BYTES)
+    .map((t) => t.path)
+    .sort();
+
+/**
+ * Per top-level folder: how many sweepable files it has and how many of them the
+ * current sweep lap has covered (the sweep walks the sorted list, `cursor` is the
+ * last path it finished). Biggest folders first.
+ */
+export function folderCoverage(paths, cursor = '', max = 8) {
+  const groups = new Map();
+  let audited = 0;
+  for (const p of paths) {
+    const slash = p.indexOf('/');
+    const key = slash < 0 ? '(root)' : p.slice(0, slash);
+    const g = groups.get(key) || { path: key, files: 0, audited: 0 };
+    g.files += 1;
+    if (cursor && p <= cursor) {
+      g.audited += 1;
+      audited += 1;
+    }
+    groups.set(key, g);
+  }
+  const folders = [...groups.values()].sort((a, b) => b.files - a.files || a.path.localeCompare(b.path)).slice(0, max);
+  return { files: paths.length, audited, folders };
+}
+
 /** Right-side line numbers a review comment may point at, from a unified patch. */
 export function commentableLines(patch) {
   const lines = new Set();
@@ -278,7 +308,7 @@ export function createGitHubReviewer(
               : `used ${call.name}`;
     publish(ws, 'ai_tool', `Local AI ${action}${call.ok ? '' : ' (failed)'} — ${repo}`, {
       nodeIds: memNodes(ws, repo),
-      meta: { tool: call.name, ok: call.ok, ms: call.ms, mcp: call.mcp, repo, path: a.path || '' },
+      meta: { tool: call.name, ok: call.ok, ms: call.ms, mcp: call.mcp, repo, path: a.path || a.prefix || '' },
     });
   };
 
@@ -309,6 +339,7 @@ export function createGitHubReviewer(
       fetchImpl,
       schema: FINDINGS_SCHEMA,
       task: `review PR #${number}`,
+      llmContext: { repo },
       tools: agentTools(ws, repoRow, headSha),
       onToolCall: onTool(ws, repo),
       system: reviewSystem({ project: ws.name, repo, hasStatic: Boolean(staticHits) }),
@@ -395,6 +426,7 @@ export function createGitHubReviewer(
       meta: {
         repo,
         number,
+        title: String(pr.title || '').slice(0, 120),
         url,
         comments: inline.length,
         findings: findings.length,
@@ -443,10 +475,7 @@ export function createGitHubReviewer(
     const perPass = gh.sweepFilesPerPass ?? 5;
     if (!perPass) return { swept: 0 };
     const ref = repoRow.default_branch || 'main';
-    const tree = (await client.getTree(repoRow.installation_id, repoRow.full_name, ref))
-      .filter((t) => CODE_RE.test(t.path) && !SKIP_RE.test(t.path) && (t.size || 0) <= MAX_FILE_BYTES)
-      .map((t) => t.path)
-      .sort();
+    const tree = sweepFiles(await client.getTree(repoRow.installation_id, repoRow.full_name, ref));
     if (!tree.length) return { swept: 0 };
     const start = tree.findIndex((p) => p > (repoRow.last_sweep_path || ''));
     const from = start < 0 ? 0 : start;
@@ -478,6 +507,7 @@ export function createGitHubReviewer(
         fetchImpl,
         schema: FINDINGS_SCHEMA,
         task: `audit ${path}`,
+        llmContext: { repo: repoRow.full_name, path },
         tools: agentTools(ws, repoRow, ref),
         onToolCall: onTool(ws, repoRow.full_name),
         maxSteps: 4,
@@ -571,6 +601,7 @@ export function createGitHubReviewer(
           fetchImpl,
           schema: FIX_SCHEMA,
           task: `fix issue #${number}`,
+          llmContext: { repo },
           tools: fixTools(ws, repoRow, base),
           onToolCall: onTool(ws, repo),
           maxSteps: 5,
@@ -759,6 +790,7 @@ export function createGitHubReviewer(
         fetchImpl,
         schema: LEARNING_SCHEMA,
         task: `learn from PR #${number}`,
+        llmContext: { repo: repoRow.full_name },
         tools: [],
         maxSteps: 1,
         system: learnSystem(),
@@ -855,11 +887,29 @@ export function createGitHubReviewer(
   // Every model call made for this project is traced against it (TV view).
   const runWorkspace = (ws, opts) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runWorkspaceInner(ws, opts));
 
+  // The folder view reads the repo tree often while a card is up: keep it for a while.
+  const treeCache = new Map();
+  const TREE_CACHE_MS = 10 * 60_000;
+
+  /** Folder coverage of the current sweep lap for the TV view. */
+  async function repoFolders(ws, repoRow) {
+    const ref = repoRow.default_branch || 'main';
+    const key = `${repoRow.installation_id}|${repoRow.full_name}|${ref}`;
+    let hit = treeCache.get(key);
+    if (!hit || Date.now() - hit.at > TREE_CACHE_MS) {
+      hit = { at: Date.now(), paths: sweepFiles(await client.getTree(repoRow.installation_id, repoRow.full_name, ref)) };
+      treeCache.set(key, hit);
+    }
+    const row = db.prepare('SELECT last_sweep_path FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, repoRow.full_name);
+    const cursor = row?.last_sweep_path || '';
+    return { repo: repoRow.full_name, branch: ref, cursor, ...folderCoverage(hit.paths, cursor) };
+  }
+
   function enqueue(repo, number) {
     const rows = db.prepare('SELECT workspace_id FROM github_repos WHERE full_name = ? AND enabled = 1 AND review_prs = 1').all(repo);
     for (const r of rows) queue.set(`${r.workspace_id}|${repo}|${number}`, { workspaceId: r.workspace_id, repo, number });
     return rows.length;
   }
 
-  return { runWorkspace, reviewPull, sweepRepo, fixIssues, openIssue, enqueue, pending: () => queue.size };
+  return { runWorkspace, reviewPull, sweepRepo, fixIssues, openIssue, repoFolders, enqueue, pending: () => queue.size };
 }

@@ -629,3 +629,106 @@ a:focus-visible {
 
 /* Verbose lines take more room: let the log use the free height. */
 .tv-log.column.verbose { height: calc((100% - 90px) * 0.78); }
+
+/* ---------------- GITHUB REPO CARDS (beside the memory ring) ---------------- */
+.tv-repo-cards {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  pointer-events: none;
+}
+
+.tv-repo-card {
+  --gh-bg: #0d1117;
+  --gh-border: #30363d;
+  --gh-text: #c9d1d9;
+  --gh-muted: #8b949e;
+  --gh-green: #3fb950;
+  --gh-blue: #58a6ff;
+  --gh-purple: #a371f7;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 268px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--gh-border);
+  border-radius: 8px;
+  background: rgba(13, 17, 23, 0.93);
+  color: var(--gh-text);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 10px 30px rgba(1, 4, 9, 0.6);
+  opacity: 0;
+  transition: opacity 400ms ease;
+  will-change: transform;
+}
+
+.tv-repo-card.show { opacity: 1; }
+.tv-repo-card.leaving { opacity: 0; }
+
+.tv-repo-card .rc-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  background: #161b22;
+  border-bottom: 1px solid var(--gh-border);
+}
+
+.tv-repo-card .rc-name { flex: 1 1 auto; min-width: 0; color: var(--gh-blue); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tv-repo-card .rc-name b { font-weight: 600; }
+.tv-repo-card .rc-branch {
+  padding: 0 7px;
+  border: 1px solid var(--gh-border);
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--gh-muted);
+}
+
+.tv-repo-card .rc-dot { width: 8px; height: 8px; border-radius: 50%; background: #484f58; }
+.tv-repo-card .rc-dot.on { background: var(--gh-green); box-shadow: 0 0 8px rgba(63, 185, 80, 0.8); animation: rcpulse 1.4s ease-in-out infinite; }
+@keyframes rcpulse { 50% { opacity: 0.45; } }
+
+.tv-repo-card .rc-ico { flex: none; margin-top: 2px; color: var(--gh-muted); }
+.tv-repo-card .ico-pr,
+.tv-repo-card .ico-merge { color: var(--gh-purple); }
+.tv-repo-card .ico-issue,
+.tv-repo-card .ico-check { color: var(--gh-green); }
+.tv-repo-card .ico-eye { color: var(--gh-blue); }
+.tv-repo-card .ico-folder { color: #54aeff; }
+.tv-repo-card .rc-head .ico-repo { color: var(--gh-muted); margin-top: 0; }
+.tv-repo-card .rc-ico.spin { animation: rcspin 1.6s linear infinite; transform-origin: 50% 50%; }
+@keyframes rcspin { to { transform: rotate(360deg); } }
+
+.tv-repo-card .rc-feed { list-style: none; margin: 0; padding: 4px 0; }
+.tv-repo-card .rc-feed li {
+  display: flex;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid rgba(48, 54, 61, 0.55);
+}
+.tv-repo-card .rc-feed li:last-child { border-bottom: 0; }
+.tv-repo-card .rc-feed li.quiet { opacity: 0.7; }
+.tv-repo-card .rc-feed li.run { background: rgba(56, 139, 253, 0.1); }
+.tv-repo-card .rc-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.tv-repo-card .rc-main { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tv-repo-card .rc-text small { display: block; color: var(--gh-muted); font-size: 10.5px; }
+.tv-repo-card .rc-text code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: #e6edf3; }
+.tv-repo-card time { flex: none; color: var(--gh-muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+
+.tv-repo-card .rc-folders { padding: 8px 10px 9px; border-top: 1px solid var(--gh-border); background: #0d1117; }
+.tv-repo-card .rc-crumb { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-bottom: 7px; color: var(--gh-muted); font-size: 11px; }
+.tv-repo-card .rc-crumb .rc-ico { margin: 0 2px 0 0; }
+.tv-repo-card .rc-crumb i { font-style: normal; opacity: 0.6; }
+.tv-repo-card .rc-crumb .cur { color: #e6edf3; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+.tv-repo-card .rc-bars { display: grid; gap: 4px; }
+.tv-repo-card .rc-bar { display: grid; grid-template-columns: 72px 1fr 32px; align-items: center; gap: 7px; color: var(--gh-muted); font-size: 10.5px; }
+.tv-repo-card .rc-bar .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tv-repo-card .rc-bar .b { height: 6px; border-radius: 3px; background: #21262d; overflow: hidden; }
+.tv-repo-card .rc-bar .b i { display: block; height: 100%; background: var(--gh-green); transition: width 600ms ease; }
+.tv-repo-card .rc-bar .p { text-align: right; font-variant-numeric: tabular-nums; }
+.tv-repo-card .rc-bar.here { color: #e6edf3; }
+.tv-repo-card .rc-bar.here .b i { background: var(--gh-blue); box-shadow: 0 0 6px rgba(88, 166, 255, 0.7); }
+.tv-repo-card .rc-foot { margin-top: 6px; color: var(--gh-muted); font-size: 10.5px; }

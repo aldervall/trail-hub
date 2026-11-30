@@ -36,6 +36,13 @@ describe('model-call tracing', () => {
     assert.equal(end.id, start.id);
   });
 
+  it('carries the repo and file a call is about', () => {
+    const { events, off } = collect();
+    runWithLlmContext({ workspaceId: 'w1', repo: 'acme/widget', path: 'src/db.js', task: 'audit src/db.js' }, () => traceCall({ model: 'm' }).end());
+    off();
+    assert.deepEqual(events.map((e) => [e.repo, e.path]), [['acme/widget', 'src/db.js'], ['acme/widget', 'src/db.js']]);
+  });
+
   it('clips long text and hides anything that looks like a secret', () => {
     const { events, off } = collect();
     const t = traceCall({ prompt: 'x'.repeat(1000) });

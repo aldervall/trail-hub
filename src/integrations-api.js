@@ -199,6 +199,18 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     return sendJson(res, 200, githubStatus(db, config, ws));
   }
 
+  // Folder coverage of the sweep for one repo (TV view). Reads the repo tree through the reviewer's cache.
+  if (sub === '/github/folders' && method === 'GET') {
+    const repo = new URL(req.url, 'http://x').searchParams.get('repo') || '';
+    const repoRow = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ? AND enabled = 1').get(ws.id, repo);
+    if (!repoRow || !improvements?.reviewer) return sendJson(res, 404, { error: 'Repository is not connected to this project' });
+    try {
+      return sendJson(res, 200, await improvements.reviewer.repoFolders(ws, repoRow));
+    } catch {
+      return sendJson(res, 502, { error: 'Could not read the repository tree from GitHub' });
+    }
+  }
+
   if (sub === '/github/findings' && method === 'GET') {
     const url = new URL(req.url, 'http://x');
     const status = url.searchParams.get('status') || 'pending';

@@ -109,6 +109,7 @@ export async function runToolAgent({
   tools = [],
   maxSteps = 6,
   task = '',
+  llmContext = {},
   timeoutMs = 240_000,
   fetchImpl = fetch,
   onToolCall = null,
@@ -141,7 +142,7 @@ export async function runToolAgent({
     const last = step === maxSteps || Date.now() > deadline - 30_000;
     const stepLabel = task ? (maxSteps > 1 ? `${task} · step ${step}/${maxSteps}` : task) : '';
     const reply = await runWithLlmContext(
-      { workspaceId: workspace?.id, workspaceSlug: workspace?.slug, ...(stepLabel ? { task: stepLabel } : {}) },
+      { workspaceId: workspace?.id, workspaceSlug: workspace?.slug, ...llmContext, ...(stepLabel ? { task: stepLabel } : {}) },
       () =>
         callLocalChat({
           messages,
