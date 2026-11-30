@@ -35,13 +35,19 @@ export function loadConfig(env = process.env) {
   };
   const localChat = {
     primary: {
-      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.7:11434/v1'),
-      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b-16k').trim(),
+      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.47:1234/v1'),
+      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'google/gemma-4-12b-qat').trim(),
     },
-    fallback: {
-      baseUrl: trimUrl(env.LOCAL_LLM_FALLBACK_URL || 'http://10.10.0.14:13305/v1'),
-      model: (env.LOCAL_LLM_FALLBACK_MODEL || 'Gemma-4-E2B-it-GGUF').trim(),
-    },
+    // Servers equivalent to the primary: calls are spread across primary + peers
+    // round-robin. LOCAL_LLM_PEER_URLS is comma-separated; set it empty to disable.
+    peers: (env.LOCAL_LLM_PEER_URLS ?? 'http://10.10.0.45:1234/v1')
+      .split(',')
+      .map((u) => trimUrl(u.trim()))
+      .filter(Boolean)
+      .map((baseUrl) => ({
+        baseUrl,
+        model: (env.LOCAL_LLM_PEER_MODEL || env.LOCAL_LLM_PRIMARY_MODEL || 'google/gemma-4-12b-qat').trim(),
+      })),
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
     // 'none' skips Gemma 4 thinking on JSON calls (empty answers on small windows); '' keeps it.
     reasoningEffort: (env.LOCAL_LLM_REASONING_EFFORT ?? 'none').trim(),

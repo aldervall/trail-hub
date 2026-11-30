@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { callLocalChat, parseJsonObject, repairJson } from '../src/local-llm.js';
+import { callLocalChat, orderedTargets, parseJsonObject, repairJson } from '../src/local-llm.js';
 
 describe('tolerant JSON from the small local model', () => {
   const good = '{"summary":"s","findings":[{"path":"a.js","line":1,"title":"t"},{"path":"b.js","line":2,"title":"u"}]}';
@@ -44,5 +44,42 @@ describe('tolerant JSON from the small local model', () => {
       callLocalChat({ prompt: 'x', jsonSchema: { type: 'object' }, config: { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'm' } } } }, fetchImpl }),
       /finish: length, 16 chars, ends "\{"summary":"half"/,
     );
+  });
+});
+
+describe('round-robin across equivalent local servers', () => {
+  const cfg = {
+    ai: {
+      localChat: {
+        primary: { baseUrl: 'http://a/v1', model: 'm' },
+        peers: [{ baseUrl: 'http://b/v1', model: 'm' }],
+      },
+    },
+  };
+  const hosts = (n) => orderedTargets(cfg, n).map((t) => t.baseUrl.slice(7, 8));
+
+  it('starts each call on the next server of the pool', () => {
+    assert.deepEqual(hosts(0), ['a', 'b']);
+    assert.deepEqual(hosts(1), ['b', 'a']);
+    assert.deepEqual(hosts(2), ['a', 'b']);
+  });
+
+  it('uses just the primary when there are no peers', () => {
+    const plain = { ai: { localChat: { primary: cfg.ai.localChat.primary } } };
+    assert.deepEqual(orderedTargets(plain, 5).map((t) => t.baseUrl), ['http://a/v1']);
+  });
+
+  it('spreads real calls across the servers and fails over when one is down', async () => {
+    const seen = [];
+    const fetchImpl = async (url) => {
+      seen.push(url);
+      if (url.startsWith('http://b/')) throw new Error('down');
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    };
+    for (let i = 0; i < 4; i += 1) {
+      const r = await callLocalChat({ prompt: 'hi', config: cfg, fetchImpl });
+      assert.equal(r.provider.baseUrl, 'http://a/v1'); // b is down, a answers every time
+    }
+    assert.ok(seen.some((u) => u.startsWith('http://b/')), 'the peer was tried');
   });
 });

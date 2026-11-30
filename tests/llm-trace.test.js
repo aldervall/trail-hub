@@ -52,17 +52,22 @@ describe('model-call tracing', () => {
     assert.match(events[1].response_excerpt, /^\[hidden/);
   });
 
-  it('traces each endpoint attempt, so a timeout before the fallback shows as two calls', async () => {
+  it('traces each endpoint attempt, so a failure before the next server shows as two calls', async () => {
     const { events, off } = collect();
-    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'm1' }, fallback: { baseUrl: 'http://b.test/v1', model: 'm2' } } } };
-    const fetchImpl = async (url) =>
-      String(url).startsWith('http://a.test')
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'm1' }, peers: [{ baseUrl: 'http://b.test/v1', model: 'm2' }] } } };
+    // Round-robin picks which server goes first, so fail whichever one that is.
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return calls === 1
         ? json({ error: { message: 'busy' } }, 503)
         : json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }], usage: { prompt_tokens: 3, completion_tokens: 1 } });
+    };
     await runWithLlmContext({ workspaceId: 'w1', task: 'curating memories' }, () => callLocalChat({ prompt: 'hi', config, fetchImpl }));
     off();
     const ends = events.filter((e) => e.type === 'llm_end');
-    assert.deepEqual(ends.map((e) => [e.model, e.ok, e.fallback]), [['m1', false, false], ['m2', true, true]]);
+    assert.deepEqual(ends.map((e) => [e.ok, e.fallback]), [[false, false], [true, true]]);
+    assert.notEqual(ends[0].model, ends[1].model);
     assert.match(ends[0].error, /busy/);
     assert.equal(ends[1].task, 'curating memories');
   });
