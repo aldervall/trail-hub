@@ -443,6 +443,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     const body = await r.json();
     assert.equal(body.repo, 'acme/widget');
     assert.equal(body.branch, 'main');
+    assert.equal(body.web_url, 'https://github.test', 'links on the TV point at the configured GitHub host');
     assert.equal(body.files, 1, 'node_modules is not part of the sweep');
     assert.deepEqual(body.folders.map((f) => f.path), ['src']);
     const other = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/folders?repo=acme/other`, { headers: { cookie } });

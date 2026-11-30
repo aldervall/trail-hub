@@ -205,7 +205,8 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     const repoRow = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ? AND enabled = 1').get(ws.id, repo);
     if (!repoRow || !improvements?.reviewer) return sendJson(res, 404, { error: 'Repository is not connected to this project' });
     try {
-      return sendJson(res, 200, await improvements.reviewer.repoFolders(ws, repoRow));
+      const folders = await improvements.reviewer.repoFolders(ws, repoRow);
+      return sendJson(res, 200, { ...folders, web_url: config.github?.webUrl || 'https://github.com' });
     } catch {
       return sendJson(res, 502, { error: 'Could not read the repository tree from GitHub' });
     }
