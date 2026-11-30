@@ -35,8 +35,8 @@ export function loadConfig(env = process.env) {
   };
   const localChat = {
     primary: {
-      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.7:11434/v1'),
-      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'gemma4:e2b-16k').trim(),
+      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.47:1234/v1'),
+      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'google/gemma-4-12b-qat').trim(),
     },
     fallback: {
       baseUrl: trimUrl(env.LOCAL_LLM_FALLBACK_URL || 'http://10.10.0.14:13305/v1'),
