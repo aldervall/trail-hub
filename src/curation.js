@@ -10,6 +10,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
+import { runWithLlmContext } from './llm-trace.js';
 import { callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
@@ -617,6 +618,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   const workspaces = () => db.prepare('SELECT id, slug, name FROM workspaces').all();
   const errorText = (err) => String(err?.message || err);
+  const inProject = (ws, task, fn) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug, task }, fn);
 
   function bump(field, n) {
     if (stats.today.date !== today()) {
@@ -729,7 +731,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     for (const ws of rows) {
       stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'embedding', since: new Date().toISOString() };
       try {
-        const result = await embedWorkspace(ws);
+        const result = await inProject(ws, 'embedding memories', () => embedWorkspace(ws));
         indexed += result.indexed || 0;
         if (result.error) errors.push(`${ws.slug}: ${result.error}`);
       } catch (err) {
@@ -748,7 +750,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     const rows = workspaces();
     for (const ws of rows) {
       try {
-        const result = await curateWorkspace(ws);
+        const result = await inProject(ws, 'curating memories', () => curateWorkspace(ws));
         suggested += result.curation.suggested || 0;
         autoApplied += result.curation.autoApplied?.length || 0;
         links += result.semantic.links || 0;
@@ -876,13 +878,13 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
   /** "Run now" for one project: embed, link and curate, with live TV events. */
   async function runWorkspace(workspace) {
     const embeddings = config?.ai?.embeddings?.enabled
-      ? await embedWorkspace(workspace)
+      ? await inProject(workspace, 'embedding memories', () => embedWorkspace(workspace))
       : { enabled: false, indexed: 0 };
     if (!config?.ai?.curation?.enabled) {
       return { embeddings, semantic: { links: 0 }, curation: { enabled: false, suggested: 0 } };
     }
     try {
-      const { semantic, curation } = await curateWorkspace(workspace);
+      const { semantic, curation } = await inProject(workspace, 'curating memories', () => curateWorkspace(workspace));
       return { embeddings, semantic, curation };
     } finally {
       if (!running) stats.current = null;

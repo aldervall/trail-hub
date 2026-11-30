@@ -571,3 +571,61 @@ a:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .tv-log-line { transition: none; }
 }
+
+/* ---------------- LOCAL MODEL (Ollama) ---------------- */
+.tv-topbar .tv-llm {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: rgba(148, 163, 184, 0.8);
+}
+
+.tv-topbar .tv-llm.working { color: #7dd3fc; }
+.tv-topbar .tv-llm.working::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
+}
+
+/* A finished model run in the log: same look as the other lines, tinted by outcome. */
+.tv-log-line.llm .who { color: rgba(125, 211, 252, 0.9); font-style: normal; }
+.tv-log-line.llm.err .who,
+.tv-log-line.llm.err .what { color: rgba(252, 165, 165, 0.9); }
+
+/* Verbose: what went in and what came out, dimmer and monospaced. */
+.tv-log-line .ex {
+  margin-top: 2px;
+  padding-left: 10px;
+  border-left: 2px solid rgba(125, 211, 252, 0.28);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-style: normal;
+  line-height: 1.4;
+  color: rgba(203, 213, 225, 0.6);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+.tv-log-line .ex span {
+  color: rgba(125, 211, 252, 0.8);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 9.5px;
+  margin-right: 4px;
+}
+
+.tv-log-line .ex.reply { border-left-color: rgba(196, 181, 253, 0.4); }
+.tv-log-line .ex.reply span { color: rgba(196, 181, 253, 0.9); }
+
+/* Verbose lines take more room: let the log use the free height. */
+.tv-log.column.verbose { height: calc((100% - 90px) * 0.78); }

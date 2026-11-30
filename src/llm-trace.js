@@ -1,0 +1,104 @@
+/**
+ * Live trace of every local-model call, so the TV view can show each Ollama run
+ * on the project it belongs to. Nothing here is persisted: events go to
+ * listeners (the live hub) and are gone.
+ *
+ * The project/task a call belongs to travels in an AsyncLocalStorage context, so
+ * callLocalChat does not need to know about workspaces. Listeners receive the
+ * prompt/response excerpts; the live hub only forwards them to viewers who asked
+ * for verbose mode.
+ */
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { secretReason } from './memory-guard.js';
+
+const store = new AsyncLocalStorage();
+const listeners = new Set();
+let seq = 0;
+
+export const PROMPT_EXCERPT = 240;
+export const RESPONSE_EXCERPT = 400;
+
+/** Subscribe to llm_start / llm_end events. Returns an unsubscribe function. */
+export function onLlmEvent(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** Run fn with a project and task label attached to every model call made inside it. */
+export function runWithLlmContext(context, fn) {
+  return store.run({ ...(store.getStore() || {}), ...context }, fn);
+}
+
+export const llmContext = () => store.getStore() || {};
+
+/** One flat, short excerpt; hides anything that looks like a secret. */
+export function excerpt(text, max) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!flat) return '';
+  const clipped = flat.length > max ? `${flat.slice(0, max)}…` : flat;
+  return secretReason(clipped) ? '[hidden: looks like a secret]' : clipped;
+}
+
+const hostOf = (url) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return String(url || '');
+  }
+};
+
+function emit(event) {
+  for (const listener of [...listeners]) {
+    try {
+      listener(event);
+    } catch {
+      /* telemetry must never break a model call */
+    }
+  }
+}
+
+/**
+ * Announce a model call and get back { end(result) }. kind is 'chat' or 'embed';
+ * embeddings carry no text. Safe to call with no listeners.
+ */
+export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '', prompt = '', attempt = 1, fallback = false } = {}) {
+  const ctx = store.getStore() || {};
+  const startedAt = Date.now();
+  const base = {
+    id: `llm-${startedAt.toString(36)}-${++seq}`,
+    kind,
+    model,
+    host: hostOf(endpoint),
+    effort,
+    attempt,
+    fallback,
+    workspace_id: ctx.workspaceId || '',
+    workspace_slug: ctx.workspaceSlug || '',
+    task: ctx.task || (kind === 'embed' ? 'embedding' : 'model call'),
+    started_at: new Date(startedAt).toISOString(),
+  };
+  emit({ type: 'llm_start', ...base, prompt_excerpt: kind === 'chat' ? excerpt(prompt, PROMPT_EXCERPT) : '' });
+  let ended = false;
+  return {
+    id: base.id,
+    end({ ok = true, error = '', promptTokens = 0, outputTokens = 0, finish = '', response = '' } = {}) {
+      if (ended) return;
+      ended = true;
+      const ms = Date.now() - startedAt;
+      emit({
+        type: 'llm_end',
+        ...base,
+        ok,
+        error: ok ? '' : String(error || '').slice(0, 200),
+        ms,
+        prompt_tokens: promptTokens,
+        output_tokens: outputTokens,
+        tokens_per_s: outputTokens && ms > 0 ? Math.round((outputTokens / ms) * 10_000) / 10 : 0,
+        finish,
+        prompt_excerpt: '',
+        response_excerpt: kind === 'chat' ? excerpt(response, RESPONSE_EXCERPT) : '',
+      });
+    },
+  };
+}

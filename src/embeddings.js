@@ -6,6 +6,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { traceCall } from './llm-trace.js';
 import { listLearnings, rankLearnings } from './memory.js';
 
 const DEFAULT_EMBED = {
@@ -47,6 +48,7 @@ export async function embedTexts(texts, { config, fetchImpl = fetch } = {}) {
   const endpoint = cfg.baseUrl.endsWith('/embeddings') ? cfg.baseUrl : `${cfg.baseUrl}/embeddings`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
+  const trace = traceCall({ kind: 'embed', model: cfg.model, endpoint });
   try {
     const r = await fetchImpl(endpoint, {
       method: 'POST',
@@ -61,7 +63,11 @@ export async function embedTexts(texts, { config, fetchImpl = fetch } = {}) {
     if (vectors.length !== input.length) {
       throw new Error(`Embedder returned ${vectors.length} vectors for ${input.length} inputs`);
     }
+    trace.end({ promptTokens: Number(data?.usage?.prompt_tokens || 0) });
     return vectors;
+  } catch (err) {
+    trace.end({ ok: false, error: err?.name === 'AbortError' ? `timeout after ${cfg.timeoutMs}ms` : err?.message });
+    throw err;
   } finally {
     clearTimeout(timer);
   }

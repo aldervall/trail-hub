@@ -838,6 +838,7 @@ export async function handleApiRequest(
         userId: user.id,
         workspaceIds: workspaces.map((w) => w.id),
         lastEventId,
+        verbose: url.searchParams.get('verbose') === '1',
       });
       return;
     }

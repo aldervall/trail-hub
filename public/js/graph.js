@@ -167,6 +167,7 @@ export class MemoryGraphView {
     this.compactClusters = false;
     this.autoFollowResetTimer = null;
     this.activity = new Map(); // workspaceId -> last activity ms
+    this.llm = new Map(); // workspaceId -> { calls: Map(id -> call), flash } for model calls running now
     this.hotWs = null;
     this.cellSlots = [];
     this.cellCounts = new Map(); // workspaceId -> { mem, repos }, rebuilt per setData
@@ -1136,6 +1137,117 @@ export class MemoryGraphView {
     }
   }
 
+  /** A model call started for a project (from the live stream). */
+  llmStart(call) {
+    if (!call?.workspace_id) return;
+    let st = this.llm.get(call.workspace_id);
+    if (!st) {
+      st = { calls: new Map(), flash: null };
+      this.llm.set(call.workspace_id, st);
+    }
+    st.calls.set(call.id, { ...call, t0: Date.parse(call.started_at) || Date.now() });
+    // A real model run makes its project "working"; tiny embedder calls should not reshuffle the grid.
+    if (call.kind !== 'embed' && this.clusters.has(call.workspace_id)) {
+      this.activity.set(call.workspace_id, Date.now());
+      if (this.cellMode) this.computeCells();
+    }
+    this.markDirty();
+  }
+
+  /** The call finished: drop it and flash the result for a few seconds. */
+  llmEnd(call) {
+    const st = this.llm.get(call?.workspace_id);
+    if (!st) return;
+    st.calls.delete(call.id);
+    const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
+    const text = call.ok
+      ? `${call.model} · ${call.task} · ${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}`
+      : `${call.model} · ${call.task} · failed: ${String(call.error || 'error').slice(0, 60)}`;
+    st.flash = { until: Date.now() + 4500, text, color: !call.ok ? '#f87171' : call.fallback ? '#fbbf24' : '#34d399' };
+    this.markDirty();
+  }
+
+  /** Replace everything with the calls the server says are running (on connect). */
+  llmReset(calls = []) {
+    this.llm.clear();
+    for (const call of calls) this.llmStart(call);
+  }
+
+  /** Spinning ring on the project's hub plus a chip with model, effort, task and a live timer. */
+  drawLlmActivity(ctx, timeSec) {
+    if (!this.llm.size) return;
+    const now = Date.now();
+    for (const [wsId, st] of this.llm) {
+      const cl = this.clusters.get(wsId);
+      if (!cl) continue;
+      const running = [...st.calls.values()].filter((c) => c.kind !== 'embed' || st.calls.size === 1);
+      const flash = st.flash && now < st.flash.until ? st.flash : null;
+      if (!st.calls.size && !flash) continue;
+
+      let color = '#38bdf8';
+      let text = '';
+      if (st.calls.size) {
+        const c = running[0] || [...st.calls.values()][0];
+        const secs = Math.max(0, Math.floor((now - c.t0) / 1000));
+        text = `${c.model}${c.effort ? ` · ${c.effort}` : ''} · ${c.task} · ${secs} s${st.calls.size > 1 ? `  +${st.calls.size - 1}` : ''}`;
+        const a = timeSec * 3.2;
+        ctx.save();
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = `rgba(56, 189, 248, 0.9)`;
+        ctx.beginPath();
+        ctx.arc(cl.cx, cl.cy, 36, a, a + Math.PI * 1.15);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+        ctx.beginPath();
+        ctx.arc(cl.cx, cl.cy, 36, a + Math.PI * 1.15, a + Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        color = flash.color;
+        text = flash.text;
+      }
+
+      const inCell = this.cellMode && cl.cell;
+      const maxW = inCell ? cl.cell.w - 40 : 460;
+      ctx.save();
+      ctx.font = '600 12px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const textW = Math.min(maxW - 26, ctx.measureText(text).width);
+      const w = textW + 26;
+      const h = 22;
+      const x = inCell ? cl.cell.x + 20 : cl.cx - w / 2;
+      // Outside the grid the chip sits under the project's lowest node, clear of the node labels.
+      let y = inCell ? cl.cell.y + 62 : cl.cy + 52;
+      if (!inCell) {
+        let low = cl.cy;
+        for (const n of this.nodes) if (n.workspaceId === wsId && Number.isFinite(n.y)) low = Math.max(low, n.y);
+        y = low + 46;
+      }
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(x, y, w, h, 11);
+      else ctx.rect(x, y, w, h);
+      ctx.fillStyle = 'rgba(8, 17, 32, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.7;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      const pulse = st.calls.size ? 0.55 + 0.45 * Math.sin(timeSec * 5) : 1;
+      ctx.beginPath();
+      ctx.arc(x + 11, y + h / 2, 3.4, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.globalAlpha = pulse;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(text, x + 21, y + h / 2 + 0.5, textW);
+      ctx.restore();
+    }
+  }
+
   drawCells(ctx) {
     const now = Date.now();
     const line = 1 / this.camera.zoom;
@@ -1727,6 +1839,7 @@ export class MemoryGraphView {
     }
 
     if (this.cellMode) this.drawCellChrome(ctx, timeSec);
+    this.drawLlmActivity(ctx, timeSec);
 
     ctx.restore();
 
@@ -1751,6 +1864,19 @@ export class MemoryGraphView {
       Math.abs(this.targetCamera.y - this.camera.y) > 0.2 ||
       Math.abs(this.targetCamera.zoom - this.camera.zoom) > 0.0015;
     if (camMoving) return true;
+    // A model call running now needs a live timer and a spinning ring (~10 frames/s).
+    for (const st of this.llm.values()) {
+      if (st.calls.size) {
+        if (nowMs - this._lastDrawAt > 90) return true;
+      } else if (st.flash) {
+        if (Date.now() < st.flash.until) {
+          if (nowMs - this._lastDrawAt > 200) return true;
+        } else {
+          st.flash = null; // one last frame to erase the result chip
+          return true;
+        }
+      }
+    }
     if (this.cellMode) {
       if (!this._cellsSettled) return true;
       // The "working" dot only needs a gentle pulse: ~5 frames/s, not 60.

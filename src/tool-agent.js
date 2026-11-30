@@ -6,6 +6,7 @@
  * playbook, including the tools they recommend (tags like `tool:<name>`).
  */
 
+import { runWithLlmContext } from './llm-trace.js';
 import { callLocalChat, parseJsonObject } from './local-llm.js';
 import { listLearnings } from './memory.js';
 import { rankLearningsSemantic } from './embeddings.js';
@@ -107,6 +108,7 @@ export async function runToolAgent({
   schema,
   tools = [],
   maxSteps = 6,
+  task = '',
   timeoutMs = 240_000,
   fetchImpl = fetch,
   onToolCall = null,
@@ -137,13 +139,18 @@ export async function runToolAgent({
 
   for (let step = 1; step <= maxSteps; step += 1) {
     const last = step === maxSteps || Date.now() > deadline - 30_000;
-    const reply = await callLocalChat({
-      messages,
-      tools: last ? null : spec,
-      config,
-      fetchImpl,
-      timeoutMs: Math.max(30_000, Math.min(config?.ai?.localChat?.timeoutMs || 120_000, deadline - Date.now())),
-    });
+    const stepLabel = task ? (maxSteps > 1 ? `${task} · step ${step}/${maxSteps}` : task) : '';
+    const reply = await runWithLlmContext(
+      { workspaceId: workspace?.id, workspaceSlug: workspace?.slug, ...(stepLabel ? { task: stepLabel } : {}) },
+      () =>
+        callLocalChat({
+          messages,
+          tools: last ? null : spec,
+          config,
+          fetchImpl,
+          timeoutMs: Math.max(30_000, Math.min(config?.ai?.localChat?.timeoutMs || 120_000, deadline - Date.now())),
+        }),
+    );
     provider = reply.provider || provider;
 
     if (reply.tool_calls?.length && !last) {

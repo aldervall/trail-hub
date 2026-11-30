@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1600" />
   <title>Trail Live — TV Memory Map</title>
-  <link rel="stylesheet" href="/css/tv.css?v=20261129x" />
+  <link rel="stylesheet" href="/css/tv.css?v=20261130b" />
 </head>
 <body>
   <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
@@ -68,9 +68,11 @@
       <div id="tvAiStats" class="tv-ai-stats" hidden aria-label="What the local AI has done"></div>
 
       <div class="tv-topbar-right">
+        <span id="tvLlm" class="tv-llm" hidden title="The local model: calls in flight (running or queued) and the last answer's speed"></span>
         <span id="tvStats" class="tv-stats">0 nodes</span>
         <span id="tvClock" class="tv-clock">--:--</span>
         <button id="tvAutoFollowBtn" class="tv-btn active" type="button">Auto-Follow: ON</button>
+        <button id="tvVerboseBtn" class="tv-btn" type="button" title="Show what the model is given and answers">Verbose: OFF</button>
         <button id="tvLayoutBtn" class="tv-btn" type="button">Layout: Constellation</button>
         <button id="tvFitBtn" class="tv-btn" type="button">Fit</button>
         <button id="tvPulseBtn" class="tv-btn" type="button" title="Trigger a lightweight test pulse">Test Pulse</button>
@@ -90,6 +92,6 @@
     </section>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261129x"></script>
+  <script type="module" src="/js/tv.js?v=20261130b"></script>
 </body>
 </html>
