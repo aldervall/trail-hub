@@ -11,6 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
+import { runWithLlmContext } from './llm-trace.js';
 import { learnSystem, reviewSystem, sweepSystem } from './prompts.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
@@ -307,6 +308,7 @@ export function createGitHubReviewer(
       workspace: ws,
       fetchImpl,
       schema: FINDINGS_SCHEMA,
+      task: `review PR #${number}`,
       tools: agentTools(ws, repoRow, headSha),
       onToolCall: onTool(ws, repo),
       system: reviewSystem({ project: ws.name, repo, hasStatic: Boolean(staticHits) }),
@@ -475,6 +477,7 @@ export function createGitHubReviewer(
         workspace: ws,
         fetchImpl,
         schema: FINDINGS_SCHEMA,
+        task: `audit ${path}`,
         tools: agentTools(ws, repoRow, ref),
         onToolCall: onTool(ws, repoRow.full_name),
         maxSteps: 4,
@@ -567,6 +570,7 @@ export function createGitHubReviewer(
           workspace: ws,
           fetchImpl,
           schema: FIX_SCHEMA,
+          task: `fix issue #${number}`,
           tools: fixTools(ws, repoRow, base),
           onToolCall: onTool(ws, repo),
           maxSteps: 5,
@@ -754,6 +758,7 @@ export function createGitHubReviewer(
         workspace: ws,
         fetchImpl,
         schema: LEARNING_SCHEMA,
+        task: `learn from PR #${number}`,
         tools: [],
         maxSteps: 1,
         system: learnSystem(),
@@ -804,7 +809,7 @@ export function createGitHubReviewer(
    * ones) for every project first, then 'work' (file sweeps and issue fixes).
    * With no phase both run, one after the other.
    */
-  async function runWorkspace(ws, { phase = 'all' } = {}) {
+  async function runWorkspaceInner(ws, { phase = 'all' } = {}) {
     const results = [];
     for (const repoRow of reposFor(ws.id)) {
       const result = { repo: repoRow.full_name, reviewed: 0, swept: 0, errors: [] };
@@ -846,6 +851,9 @@ export function createGitHubReviewer(
     }
     return results;
   }
+
+  // Every model call made for this project is traced against it (TV view).
+  const runWorkspace = (ws, opts) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runWorkspaceInner(ws, opts));
 
   function enqueue(repo, number) {
     const rows = db.prepare('SELECT workspace_id FROM github_repos WHERE full_name = ? AND enabled = 1 AND review_prs = 1').all(repo);

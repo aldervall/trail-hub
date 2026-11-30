@@ -1,6 +1,7 @@
-import { MemoryGraphView } from './graph.js?v=20261129x';
+import { MemoryGraphView } from './graph.js?v=20261130b';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
+const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';
 
 const state = {
   workspaces: [],
@@ -13,7 +14,17 @@ const state = {
   pairCode: '',
   pairSecret: '',
   reconnectAttempt: 0,
+  verbose: false,
+  llm: new Map(), // model calls running right now (llm id -> llm_start)
+  llmLog: [], // finished chat calls, newest first, for the log
+  llmTps: 0,
 };
+
+try {
+  state.verbose = localStorage.getItem(STORAGE_KEY_VERBOSE) === '1';
+} catch {
+  /* ignore */
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -333,22 +344,66 @@ function describeEvent(ev) {
   };
 }
 
+/** Events and finished model calls in one stream, newest first. */
+function logItems() {
+  const items = state.events.map((ev) => ({ at: Date.parse(ev.created_at || '') || 0, ev }));
+  for (const call of state.llmLog) items.push({ at: call.endedAt, call });
+  return items.sort((a, b) => b.at - a.at);
+}
+
+/** One model run: what ran, for which task, how long, and (verbose) what went in and out. */
+function llmLine(call, opacity) {
+  const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
+  const outcome = call.ok
+    ? `${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}${call.fallback ? ' · fallback' : ''}`
+    : `failed after ${secs}: ${call.error || 'error'}`;
+  const effort = call.effort ? ` · ${call.effort}` : '';
+  const extra = state.verbose
+    ? `${call.prompt_excerpt ? `<div class="ex"><span>prompt</span> ${esc(call.prompt_excerpt)}</div>` : ''}${
+        call.response_excerpt ? `<div class="ex reply"><span>model</span> ${esc(call.response_excerpt)}</div>` : ''
+      }`
+    : '';
+  return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}" style="opacity:${opacity.toFixed(2)}">
+        <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(call.model)}${esc(effort)}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
+        <div class="what">${esc(call.task)} → ${esc(outcome)}</div>${extra}
+      </li>`;
+}
+
 function renderLog() {
   const column = $('tvLog').classList.contains('column');
-  const lines = state.events.slice(0, column ? 8 : 6).reverse(); // newest at the bottom
+  $('tvLog').classList.toggle('verbose', state.verbose);
+  const max = (column ? 8 : 6) + (state.verbose ? 2 : 0);
+  const lines = logItems().slice(0, max).reverse(); // newest at the bottom
   const total = lines.length;
   const fade = column ? 0.11 : 0.14;
   $('tvLogLines').innerHTML = lines
-    .map((ev, i) => {
-      const d = describeEvent(ev);
+    .map((item, i) => {
       const age = total - 1 - i; // 0 = newest
       const opacity = Math.max(0.1, 1 - age * fade);
+      if (item.call) return llmLine(item.call, opacity);
+      const d = describeEvent(item.ev);
       return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
         <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
         <div class="what">${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
       </li>`;
     })
     .join('');
+}
+
+/** Top bar: is the model busy right now, and how fast was the last answer. */
+function renderLlmPill() {
+  const el = $('tvLlm');
+  const running = [...state.llm.values()];
+  if (!running.length && !state.llmTps) {
+    el.hidden = true;
+    return;
+  }
+  el.classList.toggle('working', running.length > 0);
+  el.textContent = running.length
+    ? `OLLAMA · ${running.length} in flight · ${running[0].model}`
+    : `OLLAMA · idle · last ${state.llmTps} tok/s`;
+  el.hidden = false;
+  syncTopInset();
 }
 
 /** Cells start right under the top bar, whose height changes when it wraps on narrow screens. */
@@ -452,7 +507,10 @@ function connectStream() {
   const ws = state.selectedWorkspace || 'all';
   setLiveStatus(false, 'CONNECTING');
 
-  const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}`);
+  // A new stream starts from what the server says is running.
+  state.llm = new Map();
+  state.llmLog = [];
+  const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}${state.verbose ? '&verbose=1' : ''}`);
   state.liveSource = es;
 
   es.addEventListener('open', () => {
@@ -474,8 +532,41 @@ function connectStream() {
     try {
       const data = JSON.parse(msg.data);
       state.events = data.history || [];
+      state.llm = new Map((data.llm_active || []).map((c) => [c.id, c]));
+      state.graphView?.llmReset(data.llm_active || []);
+      renderLlmPill();
       renderFeed();
       seedActivity(state.events);
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('llm_start', (msg) => {
+    try {
+      const call = JSON.parse(msg.data);
+      state.llm.set(call.id, call);
+      state.graphView?.llmStart(call);
+      renderLlmPill();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('llm_end', (msg) => {
+    try {
+      const call = JSON.parse(msg.data);
+      const started = state.llm.get(call.id);
+      state.llm.delete(call.id);
+      state.graphView?.llmEnd(call);
+      if (call.kind === 'chat') {
+        // The end event carries the answer; the question came with the start.
+        state.llmLog.unshift({ ...call, prompt_excerpt: started?.prompt_excerpt || '', endedAt: Date.now() });
+        state.llmLog.length = Math.min(state.llmLog.length, 30);
+        if (call.ok && call.tokens_per_s) state.llmTps = call.tokens_per_s;
+        renderFeed();
+      }
+      renderLlmPill();
     } catch {
       /* ignore */
     }
@@ -585,6 +676,24 @@ $('tvLayoutBtn').addEventListener('click', () => {
   state.graphView.setLayout(next);
   $('tvLayoutBtn').textContent = `Layout: ${next === 'orbit' ? 'Orbit' : 'Constellation'}`;
 });
+
+function syncVerboseButton() {
+  $('tvVerboseBtn').classList.toggle('active', state.verbose);
+  $('tvVerboseBtn').textContent = `Verbose: ${state.verbose ? 'ON' : 'OFF'}`;
+}
+
+$('tvVerboseBtn').addEventListener('click', () => {
+  state.verbose = !state.verbose;
+  try {
+    localStorage.setItem(STORAGE_KEY_VERBOSE, state.verbose ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+  syncVerboseButton();
+  connectStream(); // excerpts only flow on a verbose stream
+  renderFeed();
+});
+syncVerboseButton();
 
 $('tvFitBtn').addEventListener('click', () => state.graphView?.fitToScreen());
 

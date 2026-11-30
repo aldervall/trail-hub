@@ -4,6 +4,8 @@
  * returns a bad structured answer. Both are self-hosted, so no API key is sent.
  */
 
+import { traceCall } from './llm-trace.js';
+
 const DEFAULT_CHAT = {
   primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b-16k' },
   fallback: { baseUrl: 'http://10.10.0.14:13305/v1', model: 'Gemma-4-E2B-it-GGUF' },
@@ -105,6 +107,8 @@ export async function callLocalChat({
   for (const target of targets) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), limit);
+    let trace = null;
+    let seenText = '';
     try {
       const endpoint = target.baseUrl.endsWith('/chat/completions')
         ? target.baseUrl
@@ -128,6 +132,16 @@ export async function callLocalChat({
       const payload = { model: target.model, temperature, messages };
       if ((jsonSchema || tools?.length) && reasoningEffort) payload.reasoning_effort = reasoningEffort;
       if (tools?.length) payload.tools = tools;
+      const lastTurn = messages[messages.length - 1];
+      trace = traceCall({
+        kind: 'chat',
+        model: target.model,
+        endpoint,
+        effort: (jsonSchema || tools?.length) && reasoningEffort ? reasoningEffort : '',
+        prompt: typeof lastTurn?.content === 'string' ? lastTurn.content : '',
+        attempt: failed.length + 1,
+        fallback: failed.length > 0,
+      });
       const r = await fetchImpl(endpoint, {
         method: 'POST',
         signal: controller.signal,
@@ -141,6 +155,12 @@ export async function callLocalChat({
       const toolCalls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
       if (toolCalls.length) {
         const usage = data?.usage || {};
+        trace.end({
+          promptTokens: Number(usage.prompt_tokens || 0),
+          outputTokens: Number(usage.completion_tokens || 0),
+          finish: choice.finish_reason || '',
+          response: `calls ${toolCalls.map((c) => c.function?.name).filter(Boolean).join(', ')}`,
+        });
         return {
           result,
           tool_calls: toolCalls,
@@ -149,6 +169,7 @@ export async function callLocalChat({
           provider: { name: 'local', baseUrl: target.baseUrl, model: target.model },
         };
       }
+      seenText = result;
       if (!result) {
         const used = data?.usage?.total_tokens ? `, ${data.usage.total_tokens} tokens used` : '';
         throw new Error(`Empty chat completion (finish: ${choice.finish_reason || 'unknown'}${used})`);
@@ -164,6 +185,12 @@ export async function callLocalChat({
         }
       }
       const usage = data?.usage || {};
+      trace.end({
+        promptTokens: Number(usage.prompt_tokens || 0),
+        outputTokens: Number(usage.completion_tokens || 0),
+        finish: choice.finish_reason || '',
+        response: result,
+      });
       return {
         result,
         structured_output,
@@ -176,6 +203,7 @@ export async function callLocalChat({
     } catch (err) {
       const reason = err?.name === 'AbortError' ? `timeout after ${limit}ms` : String(err?.message || err);
       failed.push(`${target.baseUrl} (${target.model}): ${reason}`);
+      trace?.end({ ok: false, error: reason, response: seenText });
     } finally {
       clearTimeout(timer);
     }

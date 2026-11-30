@@ -1,8 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { sha256 } from './auth.js';
 import { nowIso, parseJson } from './db.js';
+import { onLlmEvent } from './llm-trace.js';
 
 const MAX_EVENTS_PER_WORKSPACE = 250;
+const LLM_ACTIVE_TTL_MS = 10 * 60 * 1000; // a call whose end never arrived stops showing after this
 const PAIRING_TTL_MS = 5 * 60 * 1000;
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -42,8 +44,13 @@ export function normalizePairCode(input) {
   return `${clean.slice(0, 3)}-${clean.slice(3)}`;
 }
 
+/** Metadata-only copy of a model-call event: no prompt or response text. */
+const withoutText = ({ prompt_excerpt, response_excerpt, ...rest }) => rest;
+
 export function createLiveHub(db) {
   const subscribers = new Set();
+  // Model calls running right now (llm id -> llm_start event). Never persisted.
+  const activeLlm = new Map();
 
   function writeSse(res, eventName, payload, id = null) {
     try {
@@ -206,7 +213,28 @@ export function createLiveHub(db) {
     return rows.map(serializeMemoryEvent);
   }
 
-  function subscribe(req, res, { userId, workspaceIds, lastEventId = '' }) {
+  function activeLlmFor(workspaceIds, verbose) {
+    const cutoff = Date.now() - LLM_ACTIVE_TTL_MS;
+    const out = [];
+    for (const [id, ev] of activeLlm) {
+      if (Date.parse(ev.started_at) < cutoff) activeLlm.delete(id);
+      else if (workspaceIds.has(ev.workspace_id)) out.push(verbose ? ev : withoutText(ev));
+    }
+    return out;
+  }
+
+  /** Model-call events stream live to the project's viewers only; excerpts need verbose mode. */
+  const stopLlm = onLlmEvent((ev) => {
+    if (!ev.workspace_id) return;
+    if (ev.type === 'llm_start') activeLlm.set(ev.id, ev);
+    else activeLlm.delete(ev.id);
+    for (const sub of [...subscribers]) {
+      if (!sub.workspaceIds.has(ev.workspace_id)) continue;
+      if (!writeSse(sub.res, ev.type, sub.verbose ? ev : withoutText(ev))) subscribers.delete(sub);
+    }
+  });
+
+  function subscribe(req, res, { userId, workspaceIds, lastEventId = '', verbose = false }) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -220,6 +248,7 @@ export function createLiveHub(db) {
       res,
       userId,
       workspaceIds: new Set(workspaceIds || []),
+      verbose: Boolean(verbose),
     };
     subscribers.add(sub);
 
@@ -235,6 +264,7 @@ export function createLiveHub(db) {
       workspaces: wsList,
       active_viewers: activeViewers,
       history,
+      llm_active: activeLlmFor(sub.workspaceIds, sub.verbose),
     });
 
     // If reconnecting with Last-Event-ID, replay missed events in chronological order
@@ -346,6 +376,8 @@ export function createLiveHub(db) {
   }
 
   function close() {
+    stopLlm();
+    activeLlm.clear();
     for (const sub of subscribers) {
       try {
         sub.res.end();
