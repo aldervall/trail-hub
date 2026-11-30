@@ -75,6 +75,8 @@ export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '
     fallback,
     workspace_id: ctx.workspaceId || '',
     workspace_slug: ctx.workspaceSlug || '',
+    repo: ctx.repo || '',
+    path: ctx.path || '',
     task: ctx.task || (kind === 'embed' ? 'embedding' : 'model call'),
     started_at: new Date(startedAt).toISOString(),
   };

@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261130b';
+import { MemoryGraphView } from './graph.js?v=20261130f';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';
@@ -18,6 +18,7 @@ const state = {
   llm: new Map(), // model calls running right now (llm id -> llm_start)
   llmLog: [], // finished chat calls, newest first, for the log
   llmTps: 0,
+  repos: new Map(), // owner/name -> what the AI is doing in that GitHub repo (cards)
 };
 
 try {
@@ -346,7 +347,7 @@ function describeEvent(ev) {
 
 /** Events and finished model calls in one stream, newest first. */
 function logItems() {
-  const items = state.events.map((ev) => ({ at: Date.parse(ev.created_at || '') || 0, ev }));
+  const items = state.events.filter((ev) => !isGithubEvent(ev)).map((ev) => ({ at: Date.parse(ev.created_at || '') || 0, ev }));
   for (const call of state.llmLog) items.push({ at: call.endedAt, call });
   return items.sort((a, b) => b.at - a.at);
 }
@@ -474,6 +475,223 @@ function showCallout(ev) {
   }, 8000);
 }
 
+
+// ── GitHub repo cards ────────────────────────────────────────
+const CARD_LINGER_MS = 20_000;
+const FOLDERS_REFRESH_MS = 60_000;
+
+/** Events that belong to a GitHub repo: they live on its card, not in the terminal log. */
+function isGithubEvent(ev) {
+  const tool = String(ev?.tool || '');
+  return Boolean(ev?.meta?.repo) && (tool.startsWith('ai_github_') || tool === 'ai_tool');
+}
+
+const stripLine = (p) => String(p || '').replace(/:\d+$/, '');
+function folderOf(path) {
+  const clean = stripLine(path).replace(/^\/+/, '');
+  if (!clean) return '';
+  const i = clean.lastIndexOf('/');
+  return i < 0 ? '/' : clean.slice(0, i);
+}
+
+/** One row for the card's GitHub-style feed. */
+function repoItem(ev) {
+  const m = ev.meta || {};
+  const at = Date.parse(ev.created_at || '') || Date.now();
+  switch (ev.tool) {
+    case 'ai_github_review':
+      return { at, icon: 'pr', text: `Reviewed #${m.number}${m.title ? ` ${m.title}` : ''}`, sub: `${m.comments || 0} comment${m.comments === 1 ? '' : 's'} · ${m.findings || 0} finding${m.findings === 1 ? '' : 's'}` };
+    case 'ai_github_scan':
+      return { at, icon: 'file', text: `Audited ${stripLine(m.path)}` };
+    case 'ai_github_finding':
+      return { at, icon: 'check', text: `Swept ${(m.files || []).length || ''} file${(m.files || []).length === 1 ? '' : 's'}`.replace('  ', ' '), sub: `${m.found || 0} finding${m.found === 1 ? '' : 's'} · ${m.opened || 0} issue${m.opened === 1 ? '' : 's'}` };
+    case 'ai_github_issue':
+      return { at, icon: 'issue', text: String(ev.summary || 'Opened an issue').replace(/^Opened issue on [^:]+:\s*/, 'Opened issue: ') };
+    case 'ai_github_fix':
+      return { at, icon: 'merge', text: `Opened fix PR on #${m.number}` };
+    case 'ai_github_handoff':
+      return { at, icon: 'comment', text: `Handed off issue #${m.number}` };
+    case 'ai_tool':
+      return {
+        at,
+        icon: 'eye',
+        text: m.tool === 'read_repo_file' ? `Read ${stripLine(m.path)}` : m.tool === 'list_repo_files' ? `Listed ${m.path || '/'}` : m.tool === 'search_memories' ? 'Searched memories' : `Used ${m.tool || 'a tool'}`,
+        quiet: true,
+      };
+    default:
+      return { at, icon: 'file', text: String(ev.summary || ev.tool) };
+  }
+}
+
+/** Remember a repo event for its card (history on connect and live events both come through here). */
+function noteRepoEvent(ev) {
+  if (!isGithubEvent(ev)) return;
+  const full = ev.meta.repo;
+  let rep = state.repos.get(full);
+  if (!rep) {
+    rep = { full, short: String(full).split('/').pop(), workspaceId: ev.workspace_id, slug: ev.workspace_slug, items: [], lastAt: 0, folder: '', folders: null, foldersAt: 0, loading: false };
+    state.repos.set(full, rep);
+  }
+  const item = repoItem(ev);
+  if (rep.items.some((x) => x.at === item.at && x.text === item.text)) return; // history replay
+  rep.items = [item, ...rep.items].sort((a, b) => b.at - a.at).slice(0, 6);
+  rep.lastAt = Math.max(rep.lastAt, item.at);
+  const path = ev.tool === 'ai_tool' && ev.meta.tool === 'list_repo_files' ? `${ev.meta.path || ''}/x` : ev.meta.path || (Array.isArray(ev.meta.files) ? ev.meta.files[0] : '');
+  if (path && item.at >= rep.lastAt) rep.folder = folderOf(path);
+}
+
+const runningFor = (full) => [...state.llm.values()].find((c) => c.repo === full) || null;
+const repoActive = (rep) => Boolean(runningFor(rep.full)) || Date.now() - rep.lastAt < CARD_LINGER_MS;
+
+const ICONS = {
+  repo: '<path d="M3 2.5A1.5 1.5 0 0 1 4.5 1H13v11H4.5a.5.5 0 0 0 0 1H13v2H4.5A2.5 2.5 0 0 1 2 12.5v-10z" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+  pr: '<circle cx="4" cy="3.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.2v5.6M12 10.8V6a2 2 0 0 0-2-2H8" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+  issue: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/>',
+  file: '<path d="M4 1.8h5l3 3V14H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 1.8v3h3" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+  eye: '<path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/>',
+  merge: '<circle cx="4" cy="3.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="8" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.2v5.6M5.6 4.5C9 4.5 10.5 6 10.5 8" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+  check: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.2 8.2l2 2 3.6-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  comment: '<path d="M2 3h12v8H8l-3 2.5V11H2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
+  folder: '<path d="M1.8 4h4.2l1.4 1.6h6.8V13H1.8z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
+};
+const icon = (name, cls = '') => `<svg class="rc-ico ico-${name} ${cls}" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+
+function ago(ms) {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  return m < 60 ? `${m}m` : `${Math.round(m / 60)}h`;
+}
+
+const pctOf = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+
+function renderRepoCard(rep) {
+  const [owner, name] = String(rep.full).includes('/') ? String(rep.full).split('/') : ['', rep.full];
+  const run = runningFor(rep.full);
+  const rows = [];
+  if (run) {
+    const secs = Math.max(0, Math.floor((Date.now() - (Date.parse(run.started_at) || Date.now())) / 1000));
+    rows.push(`<li class="run">${icon('eye', 'spin')}<span class="rc-text"><span class="rc-main">${esc(run.task)}${run.path ? ` <code>${esc(run.path)}</code>` : ''}</span><small>${esc(run.model)}${run.effort ? ` · ${esc(run.effort)}` : ''} · ${secs} s</small></span></li>`);
+  }
+  for (const it of rep.items.slice(0, run ? 4 : 5)) {
+    rows.push(`<li class="${it.quiet ? 'quiet' : ''}">${icon(it.icon)}<span class="rc-text"><span class="rc-main">${esc(it.text)}</span>${it.sub ? `<small>${esc(it.sub)}</small>` : ''}</span><time>${ago(it.at)}</time></li>`);
+  }
+  const f = rep.folders;
+  const here = rep.folder;
+  const crumb = here ? here.split('/').filter(Boolean) : [];
+  const folderHtml = `<div class="rc-folders">
+    <div class="rc-crumb">${icon('folder')}<span>${esc(name)}</span>${crumb.length ? crumb.map((c) => `<i>›</i><span class="cur">${esc(c)}</span>`).join('') : here === '/' ? '<i>›</i><span class="cur">(root)</span>' : ''}</div>
+    ${
+      f && f.folders?.length
+        ? `<div class="rc-bars">${f.folders
+            .map((d) => {
+              const p = pctOf(d.audited, d.files);
+              const isHere = here && (here === d.path || here.startsWith(`${d.path}/`) || (d.path === '(root)' && here === '/'));
+              return `<div class="rc-bar${isHere ? ' here' : ''}"><span class="n">${esc(d.path)}${d.path === '(root)' ? '' : '/'}</span><span class="b"><i style="width:${p}%"></i></span><span class="p">${p}%</span></div>`;
+            })
+            .join('')}</div>
+         <div class="rc-foot">sweep ${pctOf(f.audited, f.files)}% · ${f.audited} of ${f.files} files</div>`
+        : ''
+    }
+  </div>`;
+  return `<div class="rc-head">${icon('repo')}<span class="rc-name">${owner ? `<span>${esc(owner)}</span>/` : ''}<b>${esc(name)}</b></span>${rep.folders?.branch ? `<span class="rc-branch">${esc(rep.folders.branch)}</span>` : ''}<i class="rc-dot${run ? ' on' : ''}"></i></div>
+  <ul class="rc-feed">${rows.join('')}</ul>${folderHtml}`;
+}
+
+async function refreshFolders(rep) {
+  if (rep.loading || Date.now() - rep.foldersAt < FOLDERS_REFRESH_MS) return;
+  rep.loading = true;
+  rep.foldersAt = Date.now(); // also throttles retries after a failure
+  try {
+    rep.folders = await api(`/api/v1/workspaces/${encodeURIComponent(rep.slug)}/github/folders?repo=${encodeURIComponent(rep.full)}`);
+    renderRepoCards();
+  } catch {
+    /* the card still works without coverage */
+  } finally {
+    rep.loading = false;
+  }
+}
+
+const repoEls = new Map(); // owner/name -> card element
+let focusing = false;
+
+/** Create, update and retire the cards. Cheap enough to run once a second. */
+function renderRepoCards() {
+  const host = $('tvRepoCards');
+  if (!host) return;
+  const live = new Set();
+  for (const rep of state.repos.values()) {
+    if (!repoActive(rep)) continue;
+    live.add(rep.full);
+    let el = repoEls.get(rep.full);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'tv-repo-card';
+      host.appendChild(el);
+      repoEls.set(rep.full, el);
+    }
+    el.classList.remove('leaving');
+    if (!el.classList.contains('show')) requestAnimationFrame(() => el.classList.add('show')); // also when a fading card wakes up again
+    el.innerHTML = renderRepoCard(rep);
+    refreshFolders(rep);
+  }
+  for (const [full, el] of repoEls) {
+    if (live.has(full) || el.classList.contains('leaving')) continue;
+    el.classList.add('leaving');
+    el.classList.remove('show');
+    setTimeout(() => {
+      if (el.classList.contains('leaving')) {
+        el.remove();
+        repoEls.delete(full);
+      }
+    }, 700);
+  }
+  placeRepoCards();
+}
+
+/** Next to the repo, in the free space beside the memory ring, inside its project's cell and clear of the log. */
+function placeRepoCards() {
+  const g = state.graphView;
+  if (!g || !repoEls.size) return;
+  const logEl = $('tvLog');
+  const logBox = logEl.classList.contains('column') ? logEl.getBoundingClientRect() : null;
+  const topInset = $('tvMapScreen').querySelector('.tv-topbar')?.getBoundingClientRect().bottom || 0;
+  for (const [full, el] of repoEls) {
+    const rep = state.repos.get(full);
+    if (!rep) continue;
+    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short}`) || g.getNodeScreenPos(`ws:${rep.workspaceId}`);
+    if (!node) {
+      el.style.visibility = 'hidden';
+      continue;
+    }
+    el.style.visibility = '';
+    const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`) || node;
+    const cell = g.getCellScreenRect(rep.workspaceId) || { x: 0, y: topInset, w: window.innerWidth, h: window.innerHeight - topInset };
+    const w = el.offsetWidth || 260;
+    const h = el.offsetHeight || 200;
+    const margin = 12;
+    // Outside the project's disc, so the card never sits on the memory nodes.
+    const reach = Math.max(g.getClusterScreenRadius(rep.workspaceId), node.radius + 40) + 16;
+    const spot = (side) => {
+      const x = side === 'right' ? Math.min(cell.x + cell.w - w - margin, hub.x + reach) : Math.max(cell.x + margin, hub.x - reach - w);
+      const y = Math.min(cell.y + cell.h - h - margin, Math.max(cell.y + 74, node.y - h / 2));
+      return { x, y };
+    };
+    const hits = (p) => logBox && p.x < logBox.right && p.x + w > logBox.left && p.y < logBox.bottom && p.y + h > logBox.top;
+    const first = node.x >= hub.x ? 'right' : 'left';
+    let pos = spot(first);
+    if (hits(pos)) {
+      const other = spot(first === 'right' ? 'left' : 'right');
+      if (!hits(other)) pos = other;
+    }
+    el.style.transform = `translate(${Math.round(pos.x)}px, ${Math.round(pos.y)}px)`;
+  }
+}
+
+setInterval(() => {
+  if (state.repos.size) renderRepoCards();
+}, 1000);
+
 function renderFeed() {
   placeLog();
   renderLog();
@@ -510,6 +728,9 @@ function connectStream() {
   // A new stream starts from what the server says is running.
   state.llm = new Map();
   state.llmLog = [];
+  state.repos = new Map();
+  for (const el of repoEls.values()) el.remove();
+  repoEls.clear();
   const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}${state.verbose ? '&verbose=1' : ''}`);
   state.liveSource = es;
 
@@ -532,6 +753,7 @@ function connectStream() {
     try {
       const data = JSON.parse(msg.data);
       state.events = data.history || [];
+      for (const ev of [...state.events].reverse()) noteRepoEvent(ev);
       state.llm = new Map((data.llm_active || []).map((c) => [c.id, c]));
       state.graphView?.llmReset(data.llm_active || []);
       renderLlmPill();
@@ -548,6 +770,7 @@ function connectStream() {
       state.llm.set(call.id, call);
       state.graphView?.llmStart(call);
       renderLlmPill();
+      if (call.repo) renderRepoCards();
     } catch {
       /* ignore */
     }
@@ -567,6 +790,7 @@ function connectStream() {
         renderFeed();
       }
       renderLlmPill();
+      if (call.repo) renderRepoCards();
     } catch {
       /* ignore */
     }
@@ -577,11 +801,13 @@ function connectStream() {
     try {
       const ev = JSON.parse(msg.data);
       state.events = [ev, ...state.events.filter((x) => x.id !== ev.id)].slice(0, 40);
+      noteRepoEvent(ev);
       renderFeed();
+      renderRepoCards();
       if (String(ev.tool || '').startsWith('ai_')) queueAiRefresh();
       if (ev.meta?.graphChanged) scheduleGraphReload();
       state.graphView.triggerLiveEvent(ev);
-      if (ev.tool !== 'ai_working') showCallout(ev);
+      if (ev.tool !== 'ai_working' && !isGithubEvent(ev)) showCallout(ev);
     } catch {
       /* ignore */
     }
@@ -610,11 +836,21 @@ async function startLiveMap() {
   if (!state.graphView) {
     state.graphView = new MemoryGraphView($('tvGraphCanvas'), {
       onSelect: (node) => {
-        if (node) state.graphView.focusNode(node.id);
+        // focusNode() reports back through onSelect: do not focus again from inside it (stack overflow).
+        if (!node || focusing) return;
+        focusing = true;
+        try {
+          state.graphView.focusNode(node.id);
+        } finally {
+          focusing = false;
+        }
       },
     });
     state.graphView.setTvDisplayMode(true);
-    state.graphView.onFrame = followCallout;
+    state.graphView.onFrame = () => {
+      followCallout();
+      placeRepoCards();
+    };
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
     $('tvAutoFollowBtn').classList.add('active');

@@ -392,6 +392,21 @@ export class MemoryGraphView {
     return { x: this.width - col, y: this.topInset, w: col, h: this.height - this.topInset };
   }
 
+  /** Radius of a project's disc (the memory ring) in screen pixels. */
+  getClusterScreenRadius(workspaceId) {
+    const cl = this.clusters.get(workspaceId);
+    return cl?.R ? cl.R * 1.25 * this.camera.zoom : 0; // the drawn halo is 1.25 x R
+  }
+
+  /** A project's grid cell in screen pixels (null outside the cell grid). */
+  getCellScreenRect(workspaceId) {
+    const cl = this.clusters.get(workspaceId);
+    if (!this.cellMode || !cl?.cell) return null;
+    const { x, y, w, h } = cl.cell;
+    const a = this.worldToScreen(x, y);
+    return { x: a.x, y: a.y, w: w * this.camera.zoom, h: h * this.camera.zoom };
+  }
+
   getNodeScreenPos(id) {
     const n = this.nodeMap.get(id);
     if (!n) return null;

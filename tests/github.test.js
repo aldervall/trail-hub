@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
-import { commentableLines, mentionFor } from '../src/github-review.js';
+import { commentableLines, folderCoverage, mentionFor, sweepFiles } from '../src/github-review.js';
 import { loadConfig } from '../src/config.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -414,5 +414,40 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       reviewer.runWorkspace = original;
     }
     assert.deepEqual(phases, ['reviews', 'work']);
+  });
+  it('works out which folders the sweep has covered, with the same file filter as the sweep', () => {
+    const files = sweepFiles([
+      { path: 'src/b.js', size: 10 },
+      { path: 'src/a.js', size: 10 },
+      { path: 'src/big.js', size: 9_999_999 }, // too large: never swept
+      { path: 'node_modules/x/i.js', size: 10 }, // skipped directory
+      { path: 'docs/readme.md', size: 10 }, // not a code file
+      { path: 'tests/t.js', size: 10 },
+      { path: 'main.js', size: 10 },
+    ]);
+    assert.deepEqual(files, ['main.js', 'src/a.js', 'src/b.js', 'tests/t.js']);
+    const cov = folderCoverage(files, 'src/a.js');
+    assert.equal(cov.files, 4);
+    assert.equal(cov.audited, 2, 'main.js and src/a.js are at or before the cursor');
+    assert.deepEqual(cov.folders, [
+      { path: 'src', files: 2, audited: 1 },
+      { path: '(root)', files: 1, audited: 1 },
+      { path: 'tests', files: 1, audited: 0 },
+    ]);
+    assert.equal(folderCoverage(files, '').audited, 0, 'a new lap has covered nothing yet');
+  });
+
+  it('serves folder coverage for a connected repo and refuses others', async () => {
+    const r = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/folders?repo=acme/widget`, { headers: { cookie } });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.equal(body.repo, 'acme/widget');
+    assert.equal(body.branch, 'main');
+    assert.equal(body.files, 1, 'node_modules is not part of the sweep');
+    assert.deepEqual(body.folders.map((f) => f.path), ['src']);
+    const other = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/folders?repo=acme/other`, { headers: { cookie } });
+    assert.equal(other.status, 404);
+    const anon = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/folders?repo=acme/widget`);
+    assert.ok([401, 403].includes(anon.status), 'needs a session');
   });
 });
