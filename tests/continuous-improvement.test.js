@@ -90,6 +90,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
       },
       ai: {
         localChat: {
+          peers: [],
           primary: { baseUrl: 'http://primary.test/v1', model: 'gemma4:e2b' },
           fallback: { baseUrl: 'http://fallback.test/v1', model: 'Gemma-4-E2B-it-GGUF' },
           timeoutMs: 2000,

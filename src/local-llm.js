@@ -8,6 +8,7 @@ import { traceCall } from './llm-trace.js';
 
 const DEFAULT_CHAT = {
   primary: { baseUrl: 'http://10.10.0.47:1234/v1', model: 'google/gemma-4-12b-qat' },
+  peers: [{ baseUrl: 'http://10.10.0.45:1234/v1', model: 'google/gemma-4-12b-qat' }],
   fallback: { baseUrl: 'http://10.10.0.14:13305/v1', model: 'Gemma-4-E2B-it-GGUF' },
   timeoutMs: 120_000,
 };
@@ -79,9 +80,25 @@ function messageText(content) {
   return String(content || '');
 }
 
-function targetsFor(config) {
+let turn = 0;
+
+/**
+ * Order in which one call tries the endpoints. The primary and its peers are
+ * equivalent servers: each call starts at the next one in turn (round-robin),
+ * so concurrent calls spread across them, and the rest of the pool is still
+ * tried in order if that server fails. The fallback always comes last.
+ */
+export function orderedTargets(config, n = 0) {
   const cfg = config?.ai?.localChat || DEFAULT_CHAT;
-  return [cfg.primary, cfg.fallback].filter((t) => t?.baseUrl && t?.model);
+  const valid = (t) => t?.baseUrl && t?.model;
+  const pool = [cfg.primary, ...(Array.isArray(cfg.peers) ? cfg.peers : [])].filter(valid);
+  const start = pool.length ? ((n % pool.length) + pool.length) % pool.length : 0;
+  return [...pool.slice(start), ...pool.slice(0, start), cfg.fallback].filter(valid);
+}
+
+function targetsFor(config) {
+  turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
+  return orderedTargets(config, turn);
 }
 
 /**

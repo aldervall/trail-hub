@@ -207,7 +207,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       fetchImpl,
       github,
       ai: {
-        localChat: { primary: { baseUrl: 'http://primary.test/v1', model: 'gemma4:e2b-16k' }, fallback: {}, timeoutMs: 2000 },
+        localChat: { peers: [], primary: { baseUrl: 'http://primary.test/v1', model: 'gemma4:e2b-16k' }, fallback: {}, timeoutMs: 2000 },
         embeddings: { enabled: true, baseUrl: 'http://embed.test/v1', model: 'embed', timeoutMs: 2000, batchSize: 8 },
         curation: { enabled: false },
       },
