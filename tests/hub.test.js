@@ -689,3 +689,18 @@ describe('Trail Hub end-to-end', () => {
     assert.equal(crossTeamCreate.res.status, 403);
   });
 });
+
+describe('saveBase64Image size guard', () => {
+  it('rejects oversized payloads before decoding and accepts small ones', async () => {
+    const { saveBase64Image } = await import('../src/http-utils.js');
+    const dir = mkdtempSync(join(tmpdir(), 'trail-img-'));
+    try {
+      const big = `data:image/png;base64,${'A'.repeat(100)}`;
+      assert.throws(() => saveBase64Image(dir, big, 50), /under 4MB/);
+      const ok = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      assert.match(saveBase64Image(dir, ok), /^\/uploads\/.+\.png$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
