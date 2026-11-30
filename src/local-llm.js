@@ -7,7 +7,7 @@
 import { traceCall } from './llm-trace.js';
 
 const DEFAULT_CHAT = {
-  primary: { baseUrl: 'http://10.10.0.7:11434/v1', model: 'gemma4:e2b-16k' },
+  primary: { baseUrl: 'http://10.10.0.47:1234/v1', model: 'google/gemma-4-12b-qat' },
   fallback: { baseUrl: 'http://10.10.0.14:13305/v1', model: 'Gemma-4-E2B-it-GGUF' },
   timeoutMs: 120_000,
 };
