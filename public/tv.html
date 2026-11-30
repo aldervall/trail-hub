@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1600" />
   <title>Trail Live — TV Memory Map</title>
-  <link rel="stylesheet" href="/css/tv.css?v=20261130h" />
+  <link rel="stylesheet" href="/css/tv.css?v=20261130i" />
 </head>
 <body>
   <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
@@ -85,8 +85,9 @@
     <!-- Points at the node the current event touches while the camera is zoomed in -->
     <div id="tvCallout" class="tv-callout" hidden></div>
 
-    <!-- GitHub activity + folders, one card per repo the AI is working in right now -->
-    <div id="tvRepoCards" class="tv-repo-cards" aria-hidden="true"></div>
+    <!-- GitHub activity + folders, one folder map + GitHub log per repo, always on -->
+    <svg id="tvRepoLinks" class="tv-repo-links" aria-hidden="true"></svg>
+    <div id="tvRepoCards" class="tv-repo-cards"></div>
 
     <!-- Frameless floating log, bottom-right -->
     <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
@@ -95,6 +96,6 @@
     </section>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261130h"></script>
+  <script type="module" src="/js/tv.js?v=20261130i"></script>
 </body>
 </html>

@@ -1,4 +1,5 @@
-import { MemoryGraphView } from './graph.js?v=20261130h';
+import { MemoryGraphView } from './graph.js?v=20261130i';
+import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';
@@ -476,76 +477,21 @@ function showCallout(ev) {
 }
 
 
-// ── GitHub repo cards ────────────────────────────────────────
-const CARD_LINGER_MS = 20_000;
+// ── GitHub folder map (always on, one per repo) ─────────────
+const ACTIVE_MS = 20_000; // a repo counts as "being worked on" this long after its last event
 const FOLDERS_REFRESH_MS = 60_000;
+const MAP_W = 236;
+const MAP_H = 150;
+let focusing = false;
 
-/** Events that belong to a GitHub repo: they also feed that repo's card. */
+/** Events that belong to a GitHub repo: they also feed that repo's log rows. */
 function isGithubEvent(ev) {
   const tool = String(ev?.tool || '');
   return Boolean(ev?.meta?.repo) && (tool.startsWith('ai_github_') || tool === 'ai_tool');
 }
 
-const stripLine = (p) => String(p || '').replace(/:\d+$/, '');
-function folderOf(path) {
-  const clean = stripLine(path).replace(/^\/+/, '');
-  if (!clean) return '';
-  const i = clean.lastIndexOf('/');
-  return i < 0 ? '/' : clean.slice(0, i);
-}
-
-/** One row for the card's GitHub-style feed. */
-function repoItem(ev) {
-  const m = ev.meta || {};
-  const at = Date.parse(ev.created_at || '') || Date.now();
-  switch (ev.tool) {
-    case 'ai_github_review':
-      return { at, icon: 'pr', text: `Reviewed #${m.number}${m.title ? ` ${m.title}` : ''}`, sub: `${m.comments || 0} comment${m.comments === 1 ? '' : 's'} · ${m.findings || 0} finding${m.findings === 1 ? '' : 's'}` };
-    case 'ai_github_scan':
-      return { at, icon: 'file', text: `Audited ${stripLine(m.path)}` };
-    case 'ai_github_finding':
-      return { at, icon: 'check', text: `Swept ${(m.files || []).length || ''} file${(m.files || []).length === 1 ? '' : 's'}`.replace('  ', ' '), sub: `${m.found || 0} finding${m.found === 1 ? '' : 's'} · ${m.opened || 0} issue${m.opened === 1 ? '' : 's'}` };
-    case 'ai_github_issue':
-      return { at, icon: 'issue', text: String(ev.summary || 'Opened an issue').replace(/^Opened issue on [^:]+:\s*/, 'Opened issue: ') };
-    case 'ai_github_fix':
-      return { at, icon: 'merge', text: `Opened fix PR on #${m.number}` };
-    case 'ai_github_handoff':
-      return { at, icon: 'comment', text: `Handed off issue #${m.number}` };
-    case 'ai_tool':
-      return {
-        at,
-        icon: 'eye',
-        text: m.tool === 'read_repo_file' ? `Read ${stripLine(m.path)}` : m.tool === 'list_repo_files' ? `Listed ${m.path || '/'}` : m.tool === 'search_memories' ? 'Searched memories' : `Used ${m.tool || 'a tool'}`,
-        quiet: true,
-      };
-    default:
-      return { at, icon: 'file', text: String(ev.summary || ev.tool) };
-  }
-}
-
-/** Remember a repo event for its card (history on connect and live events both come through here). */
-function noteRepoEvent(ev) {
-  if (!isGithubEvent(ev)) return;
-  const full = ev.meta.repo;
-  let rep = state.repos.get(full);
-  if (!rep) {
-    rep = { full, short: String(full).split('/').pop(), workspaceId: ev.workspace_id, slug: ev.workspace_slug, items: [], lastAt: 0, folder: '', folders: null, foldersAt: 0, loading: false };
-    state.repos.set(full, rep);
-  }
-  const item = repoItem(ev);
-  if (rep.items.some((x) => x.at === item.at && x.text === item.text)) return; // history replay
-  rep.items = [item, ...rep.items].sort((a, b) => b.at - a.at).slice(0, 6);
-  rep.lastAt = Math.max(rep.lastAt, item.at);
-  const path = ev.tool === 'ai_tool' && ev.meta.tool === 'list_repo_files' ? `${ev.meta.path || ''}/x` : ev.meta.path || (Array.isArray(ev.meta.files) ? ev.meta.files[0] : '');
-  if (path && item.at >= rep.lastAt) rep.folder = folderOf(path);
-}
-
-const runningFor = (full) => [...state.llm.values()].find((c) => c.repo === full) || null;
-const repoActive = (rep) => Boolean(runningFor(rep.full)) || Date.now() - rep.lastAt < CARD_LINGER_MS;
-
 const ICONS = {
   github: '<path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>',
-  repo: '<path d="M3 2.5A1.5 1.5 0 0 1 4.5 1H13v11H4.5a.5.5 0 0 0 0 1H13v2H4.5A2.5 2.5 0 0 1 2 12.5v-10z" fill="none" stroke="currentColor" stroke-width="1.3"/>',
   pr: '<circle cx="4" cy="3.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.2v5.6M12 10.8V6a2 2 0 0 0-2-2H8" fill="none" stroke="currentColor" stroke-width="1.3"/>',
   issue: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/>',
   file: '<path d="M4 1.8h5l3 3V14H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 1.8v3h3" fill="none" stroke="currentColor" stroke-width="1.3"/>',
@@ -553,9 +499,14 @@ const ICONS = {
   merge: '<circle cx="4" cy="3.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="8" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.2v5.6M5.6 4.5C9 4.5 10.5 6 10.5 8" fill="none" stroke="currentColor" stroke-width="1.3"/>',
   check: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.2 8.2l2 2 3.6-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
   comment: '<path d="M2 3h12v8H8l-3 2.5V11H2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
-  folder: '<path d="M1.8 4h4.2l1.4 1.6h6.8V13H1.8z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
+  ext: '<path d="M5 11l6-6M6.5 5H11v4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
 };
-const icon = (name, cls = '') => `<svg class="rc-ico ico-${name} ${cls}" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+const icon = (name, cls = '') => `<svg class="rs-ico ico-${name} ${cls}" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+
+/** A link that opens the folder/file/PR on GitHub. */
+function ghLink(href, inner, cls = '') {
+  return href ? `<a class="gh-link ${cls}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${inner}${icon('ext', 'ext')}</a>` : inner;
+}
 
 function ago(ms) {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -564,133 +515,276 @@ function ago(ms) {
   return m < 60 ? `${m}m` : `${Math.round(m / 60)}h`;
 }
 
-const pctOf = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+function ensureRepo(full, info = {}) {
+  let rep = state.repos.get(full);
+  if (!rep) {
+    rep = { full, short: String(full).split('/').pop(), workspaceId: '', slug: '', web: '', branch: '', items: [], lastAt: 0, path: '', folders: null, foldersAt: 0, loading: false };
+    state.repos.set(full, rep);
+  }
+  for (const [k, v] of Object.entries(info)) if (v && !rep[k]) rep[k] = v;
+  return rep;
+}
 
-function renderRepoCard(rep) {
-  const [owner, name] = String(rep.full).includes('/') ? String(rep.full).split('/') : ['', rep.full];
-  const run = runningFor(rep.full);
-  const rows = [];
-  if (run) {
-    const secs = Math.max(0, Math.floor((Date.now() - (Date.parse(run.started_at) || Date.now())) / 1000));
-    rows.push(`<li class="run">${icon('eye', 'spin')}<span class="rc-text"><span class="rc-main">${esc(run.task)}${run.path ? ` <code>${esc(run.path)}</code>` : ''}</span><small>${esc(run.model)}${run.effort ? ` · ${esc(run.effort)}` : ''} · ${secs} s</small></span></li>`);
-  }
-  for (const it of rep.items.slice(0, run ? 4 : 5)) {
-    rows.push(`<li class="${it.quiet ? 'quiet' : ''}">${icon(it.icon)}<span class="rc-text"><span class="rc-main">${esc(it.text)}</span>${it.sub ? `<small>${esc(it.sub)}</small>` : ''}</span><time>${ago(it.at)}</time></li>`);
-  }
-  const f = rep.folders;
-  const here = rep.folder;
-  const crumb = here ? here.split('/').filter(Boolean) : [];
-  const folderHtml = `<div class="rc-folders">
-    <div class="rc-crumb">${icon('folder')}<span>${esc(name)}</span>${crumb.length ? crumb.map((c) => `<i>›</i><span class="cur">${esc(c)}</span>`).join('') : here === '/' ? '<i>›</i><span class="cur">(root)</span>' : ''}</div>
-    ${
-      f && f.folders?.length
-        ? `<div class="rc-bars">${f.folders
-            .map((d) => {
-              const p = pctOf(d.audited, d.files);
-              const isHere = here && (here === d.path || here.startsWith(`${d.path}/`) || (d.path === '(root)' && here === '/'));
-              return `<div class="rc-bar${isHere ? ' here' : ''}"><span class="n">${esc(d.path)}${d.path === '(root)' ? '' : '/'}</span><span class="b"><i style="width:${p}%"></i></span><span class="p">${p}%</span></div>`;
-            })
-            .join('')}</div>
-         <div class="rc-foot">sweep ${pctOf(f.audited, f.files)}% · ${f.audited} of ${f.files} files</div>`
-        : ''
+/** One row for the repo's GitHub log; links are resolved when drawn (the host and branch may load later). */
+function repoItem(ev) {
+  const m = ev.meta || {};
+  const at = Date.parse(ev.created_at || '') || Date.now();
+  const url = typeof m.url === 'string' && /^https?:\/\//.test(m.url) ? m.url : '';
+  switch (ev.tool) {
+    case 'ai_github_review':
+      return { at, icon: 'pr', text: `Reviewed #${m.number}${m.title ? ` ${m.title}` : ''}`, sub: `${m.comments || 0} comment${m.comments === 1 ? '' : 's'} · ${m.findings || 0} finding${m.findings === 1 ? '' : 's'}`, kind: 'pull', number: m.number, url };
+    case 'ai_github_scan':
+      return { at, icon: 'file', text: `Audited ${stripLine(m.path)}`, kind: 'file', path: m.path };
+    case 'ai_github_finding': {
+      const n = (m.files || []).length;
+      return { at, icon: 'check', text: `Swept ${n || ''} file${n === 1 ? '' : 's'}`.replace('  ', ' '), sub: `${m.found || 0} finding${m.found === 1 ? '' : 's'} · ${m.opened || 0} issue${m.opened === 1 ? '' : 's'}` };
     }
-  </div>`;
-  return `<div class="rc-head">${icon('github')}<span class="rc-name">${owner ? `<span>${esc(owner)}</span>/` : ''}<b>${esc(name)}</b></span>${rep.folders?.branch ? `<span class="rc-branch">${esc(rep.folders.branch)}</span>` : ''}<i class="rc-dot${run ? ' on' : ''}"></i></div>
-  <ul class="rc-feed">${rows.join('')}</ul>${folderHtml}`;
+    case 'ai_github_issue':
+      return { at, icon: 'issue', text: String(ev.summary || 'Opened an issue').replace(/^Opened issue on [^:]+:\s*/, 'Opened issue: '), url };
+    case 'ai_github_fix':
+      return { at, icon: 'merge', text: `Opened fix PR on #${m.number}`, url };
+    case 'ai_github_handoff':
+      return { at, icon: 'comment', text: `Handed off issue #${m.number}`, url };
+    case 'ai_tool':
+      return {
+        at,
+        icon: 'eye',
+        text: m.tool === 'read_repo_file' ? `Read ${stripLine(m.path)}` : m.tool === 'list_repo_files' ? `Listed ${m.path || '/'}` : m.tool === 'search_memories' ? 'Searched memories' : `Used ${m.tool || 'a tool'}`,
+        kind: m.tool === 'read_repo_file' ? 'file' : m.tool === 'list_repo_files' ? 'dir' : '',
+        path: m.path,
+        quiet: true,
+      };
+    default:
+      return { at, icon: 'file', text: String(ev.summary || ev.tool) };
+  }
+}
+
+const stripLine = (p) => String(p || '').replace(/:\d+$/, '');
+
+/** Remember a repo event (history on connect and live events both come through here). */
+function noteRepoEvent(ev) {
+  if (!isGithubEvent(ev)) return;
+  const rep = ensureRepo(ev.meta.repo, { slug: ev.workspace_slug, workspaceId: ev.workspace_id });
+  const item = repoItem(ev);
+  if (rep.items.some((x) => x.at === item.at && x.text === item.text)) return; // history replay
+  rep.items = [item, ...rep.items].sort((a, b) => b.at - a.at).slice(0, 6);
+  const newest = item.at >= rep.lastAt;
+  rep.lastAt = Math.max(rep.lastAt, item.at);
+  const path = ev.tool === 'ai_tool' && ev.meta.tool === 'list_repo_files' ? `${ev.meta.path || ''}/x` : ev.meta.path || (Array.isArray(ev.meta.files) ? ev.meta.files[0] : '');
+  if (path && newest) rep.path = path;
+}
+
+const runningFor = (full) => [...state.llm.values()].find((c) => c.repo === full) || null;
+const repoActive = (rep) => Boolean(runningFor(rep.full)) || Date.now() - rep.lastAt < ACTIVE_MS;
+
+/** Every enabled repo of the projects in view gets its map, before anything has happened in it. */
+async function loadRepos() {
+  const sel = state.selectedWorkspace || 'all';
+  const list = sel === 'all' ? state.workspaces : state.workspaces.filter((w) => w.slug === sel);
+  await Promise.all(
+    list.map(async (w) => {
+      try {
+        const gh = await api(`/api/v1/workspaces/${encodeURIComponent(w.slug)}/github`);
+        for (const r of gh.repos || []) if (r.enabled) ensureRepo(r.full_name, { slug: w.slug, workspaceId: w.id, branch: r.default_branch });
+      } catch {
+        /* GitHub is optional */
+      }
+    }),
+  );
+  renderRepoMaps();
 }
 
 async function refreshFolders(rep) {
-  if (rep.loading || Date.now() - rep.foldersAt < FOLDERS_REFRESH_MS) return;
+  if (rep.loading || !rep.slug || Date.now() - rep.foldersAt < FOLDERS_REFRESH_MS) return;
   rep.loading = true;
   rep.foldersAt = Date.now(); // also throttles retries after a failure
   try {
-    rep.folders = await api(`/api/v1/workspaces/${encodeURIComponent(rep.slug)}/github/folders?repo=${encodeURIComponent(rep.full)}`);
-    renderRepoCards();
+    const data = await api(`/api/v1/workspaces/${encodeURIComponent(rep.slug)}/github/folders?repo=${encodeURIComponent(rep.full)}`);
+    rep.folders = data;
+    rep.web = data.web_url || rep.web;
+    rep.branch = data.branch || rep.branch;
+    renderRepoMaps();
   } catch {
-    /* the card still works without coverage */
+    /* the log rows still work without the map */
   } finally {
     rep.loading = false;
   }
 }
 
-const repoEls = new Map(); // owner/name -> card element
-let focusing = false;
+const repoEls = new Map(); // owner/name -> strip element
 
-/** Create, update and retire the cards. Cheap enough to run once a second. */
-function renderRepoCards() {
+/** The strip's markup: header, treemap with the working folder lit, and the GitHub log rows. */
+function repoMapHtml(rep, active) {
+  const urls = githubUrls(rep.web, rep.full, rep.branch);
+  const run = runningFor(rep.full);
+  const here = active && rep.path ? topFolder(rep.path) : '';
+  const file = active && rep.path ? baseName(rep.path) : '';
+  const f = rep.folders;
+  const blocks = f ? layoutTreemap(f.folders || [], { w: MAP_W, h: MAP_H }) : [];
+  const map = blocks
+    .map((b) => {
+      const isHere = here && b.path === here;
+      const label = b.path === '(root)' ? b.path : `${b.path}/`;
+      const style = `left:${b.x.toFixed(0)}px;top:${b.y.toFixed(0)}px;width:${b.w.toFixed(0)}px;height:${b.h.toFixed(0)}px`;
+      const inner = `<span class="fill" style="height:${b.pct}%"></span>${isHere && file ? `<span class="chip">${esc(file)}</span>` : ''}<span class="t"><span>${esc(label)}</span><span>${b.pct}%</span></span>`;
+      return b.merged
+        ? `<span class="rs-blk" style="${style}" title="${b.pct}% swept">${inner}</span>`
+        : `<a class="rs-blk gh-link${isHere ? ' here' : ''}" data-folder="${esc(b.path)}" href="${esc(urls.tree(b.path))}" target="_blank" rel="noopener noreferrer" style="${style}" title="${esc(label)} · ${b.pct}% swept">${inner}</a>`;
+    })
+    .join('');
+  const rows = [];
+  if (run) {
+    const target = run.path ? ghLink(urls.blob(run.path), `<code>${esc(run.path)}</code>`) : '';
+    rows.push(`<li class="live">${icon('eye')}<i class="rs-mark"></i><span class="rs-tx">${esc(run.task)} ${target}<small>${esc(run.model)}${run.effort ? ` · ${esc(run.effort)}` : ''} · <span class="rs-secs" data-start="${Date.parse(run.started_at) || Date.now()}">0</span> s</small></span><time>now</time></li>`);
+  }
+  for (const [i, it] of rep.items.slice(0, run ? 2 : 3).entries()) {
+    const href = it.url || (it.kind === 'file' && it.path ? urls.blob(it.path) : it.kind === 'dir' ? urls.tree(it.path) : it.kind === 'pull' && it.number ? urls.pull(it.number) : '');
+    const live = !run && i === 0 && active;
+    rows.push(`<li class="${live ? 'live' : it.quiet ? 'quiet' : ''}">${icon(it.icon)}${live ? '<i class="rs-mark"></i>' : ''}<span class="rs-tx">${ghLink(href, esc(it.text))}${it.sub ? `<small>${esc(it.sub)}</small>` : ''}</span><time data-at="${it.at}">${ago(it.at)}</time></li>`);
+  }
+  const sweep = f ? `sweep ${f.files ? Math.round((f.audited / f.files) * 100) : 0}% · ${f.audited}/${f.files}` : '';
+  return `<div class="rs-head">${icon('github')}${ghLink(urls.repo, esc(rep.short))}<span class="rs-sweep">${sweep}</span></div>
+    ${f ? `<div class="rs-map" style="width:${MAP_W}px;height:${MAP_H}px">${map}</div>` : ''}
+    <ul class="rs-log">${rows.join('')}</ul>`;
+}
+
+/** Create/update the maps. Re-draws a strip only when what it shows changed, so keyboard focus on a link survives. */
+function renderRepoMaps() {
   const host = $('tvRepoCards');
   if (!host) return;
   const live = new Set();
   for (const rep of state.repos.values()) {
-    if (!repoActive(rep)) continue;
+    if (!rep.folders && !rep.items.length) {
+      refreshFolders(rep);
+      continue; // nothing to show yet
+    }
     live.add(rep.full);
+    const active = repoActive(rep);
+    const run = runningFor(rep.full);
+    const sig = JSON.stringify([active, run?.id, run?.path, rep.path, rep.web, rep.branch, rep.items.slice(0, 3).map((i) => [i.at, i.text]), rep.folders?.folders?.map((d) => [d.path, d.audited]), rep.folders?.audited]);
     let el = repoEls.get(rep.full);
     if (!el) {
       el = document.createElement('div');
-      el.className = 'tv-repo-card';
+      el.className = 'rs-strip';
       host.appendChild(el);
       repoEls.set(rep.full, el);
     }
-    el.classList.remove('leaving');
-    if (!el.classList.contains('show')) requestAnimationFrame(() => el.classList.add('show')); // also when a fading card wakes up again
-    el.innerHTML = renderRepoCard(rep);
+    if (el.dataset.sig !== sig) {
+      el.dataset.sig = sig;
+      el.innerHTML = repoMapHtml(rep, active);
+    }
+    el.classList.toggle('active', active);
+    for (const t of el.querySelectorAll('time[data-at]')) t.textContent = ago(Number(t.dataset.at));
+    for (const s of el.querySelectorAll('.rs-secs')) s.textContent = Math.max(0, Math.floor((Date.now() - Number(s.dataset.start)) / 1000));
     refreshFolders(rep);
   }
   for (const [full, el] of repoEls) {
-    if (live.has(full) || el.classList.contains('leaving')) continue;
-    el.classList.add('leaving');
-    el.classList.remove('show');
-    setTimeout(() => {
-      if (el.classList.contains('leaving')) {
-        el.remove();
-        repoEls.delete(full);
-      }
-    }, 700);
+    if (live.has(full)) continue;
+    el.remove();
+    repoEls.delete(full);
   }
-  placeRepoCards();
+  placeRepoMaps();
 }
 
-/** Next to the repo, in the free space beside the memory ring, inside its project's cell and clear of the log. */
-function placeRepoCards() {
+const linkEls = new Map(); // owner/name -> { flow, glow, flow2, glow2, dotA, dotB }
+const SVGNS = 'http://www.w3.org/2000/svg';
+function linkSet(full) {
+  let set = linkEls.get(full);
+  if (set) return set;
+  const svg = $('tvRepoLinks');
+  const g = document.createElementNS(SVGNS, 'g');
+  const mk = (tag, attrs) => {
+    const e = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    g.appendChild(e);
+    return e;
+  };
+  const line = { fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+  set = {
+    g,
+    glow: mk('path', { ...line, stroke: 'rgba(56,189,248,.25)', 'stroke-width': 3 }),
+    flow: mk('path', { ...line, stroke: '#38bdf8', 'stroke-width': 1.4, class: 'rs-flow' }),
+    glow2: mk('path', { ...line, stroke: 'rgba(56,189,248,.25)', 'stroke-width': 3 }),
+    flow2: mk('path', { ...line, stroke: '#38bdf8', 'stroke-width': 1.4, class: 'rs-flow' }),
+    dot: mk('circle', { r: 3.2, fill: '#38bdf8' }),
+  };
+  svg.appendChild(g);
+  linkEls.set(full, set);
+  return set;
+}
+
+/** Beside the memory ring, outside its disc, inside the project's cell and clear of the log; then the two connector lines. */
+function placeRepoMaps() {
   const g = state.graphView;
-  if (!g || !repoEls.size) return;
+  if (!g) return;
   const logEl = $('tvLog');
   const logBox = logEl.classList.contains('column') ? logEl.getBoundingClientRect() : null;
   const topInset = $('tvMapScreen').querySelector('.tv-topbar')?.getBoundingClientRect().bottom || 0;
   for (const [full, el] of repoEls) {
     const rep = state.repos.get(full);
     if (!rep) continue;
-    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short}`) || g.getNodeScreenPos(`ws:${rep.workspaceId}`);
-    if (!node) {
+    const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`);
+    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short}`) || hub;
+    if (!hub) {
       el.style.visibility = 'hidden';
       continue;
     }
     el.style.visibility = '';
-    const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`) || node;
     const cell = g.getCellScreenRect(rep.workspaceId) || { x: 0, y: topInset, w: window.innerWidth, h: window.innerHeight - topInset };
-    const w = el.offsetWidth || 260;
-    const h = el.offsetHeight || 200;
+    const w = el.offsetWidth || MAP_W;
+    const h = el.offsetHeight || 260;
     const margin = 12;
-    // Outside the project's disc, so the card never sits on the memory nodes.
-    const reach = Math.max(g.getClusterScreenRadius(rep.workspaceId), node.radius + 40) + 16;
-    const spot = (side) => {
-      const x = side === 'right' ? Math.min(cell.x + cell.w - w - margin, hub.x + reach) : Math.max(cell.x + margin, hub.x - reach - w);
-      const y = Math.min(cell.y + cell.h - h - margin, Math.max(cell.y + 74, node.y - h / 2));
-      return { x, y };
-    };
-    const hits = (p) => logBox && p.x < logBox.right && p.x + w > logBox.left && p.y < logBox.bottom && p.y + h > logBox.top;
-    const first = node.x >= hub.x ? 'right' : 'left';
-    let pos = spot(first);
-    if (hits(pos)) {
-      const other = spot(first === 'right' ? 'left' : 'right');
-      if (!hits(other)) pos = other;
+    const reach = Math.max(g.getClusterScreenRadius(rep.workspaceId), 120) + 16;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const y = clamp(hub.y - 160, cell.y + 70, cell.y + cell.h - h - margin);
+    const spots = [clamp(hub.x + reach, cell.x + margin, cell.x + cell.w - w - margin), clamp(hub.x - reach - w, cell.x + margin, cell.x + cell.w - w - margin)];
+    const hits = (x) => logBox && x < logBox.right && x + w > logBox.left && y < logBox.bottom && y + h > logBox.top;
+    const x = hits(spots[0]) && !hits(spots[1]) ? spots[1] : spots[0];
+    el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+
+    // Connectors: repo node -> the live log row -> the folder it is working in (around the map, never across other blocks).
+    const set = linkSet(full);
+    const marker = el.classList.contains('active') ? el.querySelector('.rs-mark') : null;
+    if (!marker || !node) {
+      set.g.style.display = 'none';
+      continue;
     }
-    el.style.transform = `translate(${Math.round(pos.x)}px, ${Math.round(pos.y)}px)`;
+    set.g.style.display = '';
+    const m = marker.getBoundingClientRect();
+    const mx = m.left + m.width / 2;
+    const my = m.top + m.height / 2;
+    const d1 = `M ${node.x + node.radius + 2} ${node.y - 5} L ${mx} ${my}`;
+    set.glow.setAttribute('d', d1);
+    set.flow.setAttribute('d', d1);
+    const blk = el.querySelector('.rs-blk.here');
+    const map = el.querySelector('.rs-map');
+    if (blk && map) {
+      const mr = map.getBoundingClientRect();
+      const b = blk.getBoundingClientRect();
+      const left = b.left + b.width / 2 < mr.left + mr.width / 2;
+      const gx = left ? mr.left - 8 : mr.right + 8;
+      const chan = mr.bottom + 10;
+      const ty = b.top + b.height / 2;
+      const ex = left ? b.left : b.right;
+      const d2 = `M ${mx} ${my} L ${mx} ${chan} L ${gx} ${chan} L ${gx} ${ty} L ${ex} ${ty}`;
+      set.glow2.setAttribute('d', d2);
+      set.flow2.setAttribute('d', d2);
+      set.dot.setAttribute('cx', ex);
+      set.dot.setAttribute('cy', ty);
+      set.glow2.style.display = set.flow2.style.display = set.dot.style.display = '';
+    } else {
+      set.glow2.style.display = set.flow2.style.display = set.dot.style.display = 'none';
+    }
+  }
+  for (const [full, set] of linkEls) {
+    if (repoEls.has(full)) continue;
+    set.g.remove();
+    linkEls.delete(full);
   }
 }
 
 setInterval(() => {
-  if (state.repos.size) renderRepoCards();
+  if (state.repos.size) renderRepoMaps();
 }, 1000);
 
 function renderFeed() {
@@ -732,6 +826,9 @@ function connectStream() {
   state.repos = new Map();
   for (const el of repoEls.values()) el.remove();
   repoEls.clear();
+  for (const set of linkEls.values()) set.g.remove();
+  linkEls.clear();
+  loadRepos();
   const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}${state.verbose ? '&verbose=1' : ''}`);
   state.liveSource = es;
 
@@ -771,7 +868,7 @@ function connectStream() {
       state.llm.set(call.id, call);
       state.graphView?.llmStart(call);
       renderLlmPill();
-      if (call.repo) renderRepoCards();
+      if (call.repo) renderRepoMaps();
     } catch {
       /* ignore */
     }
@@ -791,7 +888,7 @@ function connectStream() {
         renderFeed();
       }
       renderLlmPill();
-      if (call.repo) renderRepoCards();
+      if (call.repo) renderRepoMaps();
     } catch {
       /* ignore */
     }
@@ -804,7 +901,7 @@ function connectStream() {
       state.events = [ev, ...state.events.filter((x) => x.id !== ev.id)].slice(0, 40);
       noteRepoEvent(ev);
       renderFeed();
-      renderRepoCards();
+      renderRepoMaps();
       if (String(ev.tool || '').startsWith('ai_')) queueAiRefresh();
       if (ev.meta?.graphChanged) scheduleGraphReload();
       state.graphView.triggerLiveEvent(ev);
@@ -850,7 +947,7 @@ async function startLiveMap() {
     state.graphView.setTvDisplayMode(true);
     state.graphView.onFrame = () => {
       followCallout();
-      placeRepoCards();
+      placeRepoMaps();
     };
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
