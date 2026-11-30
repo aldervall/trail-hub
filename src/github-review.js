@@ -798,13 +798,19 @@ export function createGitHubReviewer(
   }
 
   /** Called by the improvement worker for every project with GitHub connected. */
-  async function runWorkspace(ws) {
+  /**
+   * One project's GitHub work, in two phases so a slow sweep in one project never
+   * keeps a new PR in another waiting: 'reviews' (open PRs, learning from merged
+   * ones) for every project first, then 'work' (file sweeps and issue fixes).
+   * With no phase both run, one after the other.
+   */
+  async function runWorkspace(ws, { phase = 'all' } = {}) {
     const results = [];
     for (const repoRow of reposFor(ws.id)) {
       const result = { repo: repoRow.full_name, reviewed: 0, swept: 0, errors: [] };
       try {
         ensureRepoOnWorkspace(db, ws.id, repoShortName(repoRow.full_name));
-        if (repoRow.review_prs) {
+        if (phase !== 'work' && repoRow.review_prs) {
           const queued = [...queue.values()].filter((q) => q.workspaceId === ws.id && q.repo === repoRow.full_name).map((q) => q.number);
           const open = ((await client.listOpenPulls(repoRow.installation_id, repoRow.full_name)) || []).map((p) => p.number);
           const numbers = [...new Set([...queued, ...open])].slice(0, gh.maxPRsPerPass ?? DEFAULT_MAX_PRS_PER_PASS);
@@ -819,16 +825,18 @@ export function createGitHubReviewer(
           }
           await learnFromMerged(ws, repoRow).catch((err) => result.errors.push(`learn: ${err.message}`));
         }
-        const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= (gh.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
-        if (repoRow.sweep && due) result.swept = (await sweepRepo(ws, repoRow)).swept;
-        if (gh.autoFix !== false && repoRow.auto_fix) {
-          try {
-            const fixes = await fixIssues(ws, repoRow);
-            result.prs = fixes.prs;
-            result.handoffs = fixes.handoffs;
-            result.errors.push(...fixes.errors);
-          } catch (err) {
-            result.errors.push(`fix: ${err.message}`);
+        if (phase !== 'reviews') {
+          const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= (gh.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
+          if (repoRow.sweep && due) result.swept = (await sweepRepo(ws, repoRow)).swept;
+          if (gh.autoFix !== false && repoRow.auto_fix) {
+            try {
+              const fixes = await fixIssues(ws, repoRow);
+              result.prs = fixes.prs;
+              result.handoffs = fixes.handoffs;
+              result.errors.push(...fixes.errors);
+            } catch (err) {
+              result.errors.push(`fix: ${err.message}`);
+            }
           }
         }
       } catch (err) {

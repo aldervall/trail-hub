@@ -95,7 +95,7 @@ function renderAiPanel(data) {
   const working = Boolean(w.running || w.current);
   const failing = !working && Number(w.consecutiveFailures || 0) > 0;
   const model = w.lastProvider?.model || data.models?.chat || 'local model';
-  const phase = { embedding: 'embedding', linking: 'linking', curating: 'curating', reviewing: 'reviewing GitHub for' }[w.current?.phase] || 'working on';
+  const phase = { embedding: 'embedding', linking: 'linking', curating: 'curating', reviewing: 'reviewing GitHub for', sweeping: 'sweeping files in' }[w.current?.phase] || 'working on';
   const now = working
     ? `${phase} ${w.current?.workspace || 'projects'}`
     : failing
