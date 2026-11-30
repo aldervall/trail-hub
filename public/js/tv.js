@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261130f';
+import { MemoryGraphView } from './graph.js?v=20261130h';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';
@@ -347,7 +347,7 @@ function describeEvent(ev) {
 
 /** Events and finished model calls in one stream, newest first. */
 function logItems() {
-  const items = state.events.filter((ev) => !isGithubEvent(ev)).map((ev) => ({ at: Date.parse(ev.created_at || '') || 0, ev }));
+  const items = state.events.map((ev) => ({ at: Date.parse(ev.created_at || '') || 0, ev }));
   for (const call of state.llmLog) items.push({ at: call.endedAt, call });
   return items.sort((a, b) => b.at - a.at);
 }
@@ -480,7 +480,7 @@ function showCallout(ev) {
 const CARD_LINGER_MS = 20_000;
 const FOLDERS_REFRESH_MS = 60_000;
 
-/** Events that belong to a GitHub repo: they live on its card, not in the terminal log. */
+/** Events that belong to a GitHub repo: they also feed that repo's card. */
 function isGithubEvent(ev) {
   const tool = String(ev?.tool || '');
   return Boolean(ev?.meta?.repo) && (tool.startsWith('ai_github_') || tool === 'ai_tool');
@@ -544,6 +544,7 @@ const runningFor = (full) => [...state.llm.values()].find((c) => c.repo === full
 const repoActive = (rep) => Boolean(runningFor(rep.full)) || Date.now() - rep.lastAt < CARD_LINGER_MS;
 
 const ICONS = {
+  github: '<path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>',
   repo: '<path d="M3 2.5A1.5 1.5 0 0 1 4.5 1H13v11H4.5a.5.5 0 0 0 0 1H13v2H4.5A2.5 2.5 0 0 1 2 12.5v-10z" fill="none" stroke="currentColor" stroke-width="1.3"/>',
   pr: '<circle cx="4" cy="3.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4 5.2v5.6M12 10.8V6a2 2 0 0 0-2-2H8" fill="none" stroke="currentColor" stroke-width="1.3"/>',
   issue: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/>',
@@ -594,7 +595,7 @@ function renderRepoCard(rep) {
         : ''
     }
   </div>`;
-  return `<div class="rc-head">${icon('repo')}<span class="rc-name">${owner ? `<span>${esc(owner)}</span>/` : ''}<b>${esc(name)}</b></span>${rep.folders?.branch ? `<span class="rc-branch">${esc(rep.folders.branch)}</span>` : ''}<i class="rc-dot${run ? ' on' : ''}"></i></div>
+  return `<div class="rc-head">${icon('github')}<span class="rc-name">${owner ? `<span>${esc(owner)}</span>/` : ''}<b>${esc(name)}</b></span>${rep.folders?.branch ? `<span class="rc-branch">${esc(rep.folders.branch)}</span>` : ''}<i class="rc-dot${run ? ' on' : ''}"></i></div>
   <ul class="rc-feed">${rows.join('')}</ul>${folderHtml}`;
 }
 

@@ -697,7 +697,7 @@ a:focus-visible {
 .tv-repo-card .ico-check { color: var(--gh-green); }
 .tv-repo-card .ico-eye { color: var(--gh-blue); }
 .tv-repo-card .ico-folder { color: #54aeff; }
-.tv-repo-card .rc-head .ico-repo { color: var(--gh-muted); margin-top: 0; }
+.tv-repo-card .rc-head .ico-github { color: #e6edf3; margin-top: 0; }
 .tv-repo-card .rc-ico.spin { animation: rcspin 1.6s linear infinite; transform-origin: 50% 50%; }
 @keyframes rcspin { to { transform: rotate(360deg); } }
 
