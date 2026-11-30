@@ -788,15 +788,18 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       .all();
     let reviewed = 0;
     const errors = [];
-    for (const ws of rows) {
-      stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'reviewing', since: new Date().toISOString() };
-      try {
-        for (const r of await reviewer.runWorkspace(ws)) {
-          reviewed += r.reviewed;
-          errors.push(...r.errors.map((e) => `${ws.slug}/${r.repo}: ${e}`));
+    // Every project's PR reviews first, then the slow sweeps and fixes.
+    for (const phase of ['reviews', 'work']) {
+      for (const ws of rows) {
+        stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: phase === 'reviews' ? 'reviewing' : 'sweeping', since: new Date().toISOString() };
+        try {
+          for (const r of await reviewer.runWorkspace(ws, { phase })) {
+            reviewed += r.reviewed;
+            errors.push(...r.errors.map((e) => `${ws.slug}/${r.repo}: ${e}`));
+          }
+        } catch (err) {
+          errors.push(`${ws.slug}: ${errorText(err)}`);
         }
-      } catch (err) {
-        errors.push(`${ws.slug}: ${errorText(err)}`);
       }
     }
     return { reviewed, workspaces: rows.length, errors };

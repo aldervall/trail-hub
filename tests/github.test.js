@@ -400,4 +400,19 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(cfg.github.sweepIntervalMs, 900_000);
     assert.equal(cfg.github.maxFixesPerPass, 5);
   });
+  it('reviews every project\'s PRs before it starts any sweep or fix', async () => {
+    const reviewer = app.improvements.reviewer;
+    const original = reviewer.runWorkspace;
+    const phases = [];
+    reviewer.runWorkspace = (w, opts) => {
+      phases.push(opts?.phase);
+      return original(w, opts);
+    };
+    try {
+      await runGithubPass();
+    } finally {
+      reviewer.runWorkspace = original;
+    }
+    assert.deepEqual(phases, ['reviews', 'work']);
+  });
 });
