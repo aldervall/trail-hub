@@ -20,6 +20,10 @@ public class GenArt {
     private static final Color MUTED = new Color(148, 163, 184);
 
     public static void main(String[] args) throws Exception {
+        if (args.length < 1) {
+            System.err.println("Usage: GenArt <res-dir>");
+            System.exit(1);
+        }
         File resDir = new File(args[0]);
 
         int[][] densities = {

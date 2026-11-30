@@ -131,7 +131,15 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
         `${repoPath(fullName)}/contents/${path.split('/').map(encodeURIComponent).join('/')}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
       );
       if (!data || Array.isArray(data) || data.type !== 'file') return null;
-      return { path: data.path, size: data.size, sha: data.sha, text: Buffer.from(data.content || '', 'base64').toString('utf8') };
+      let content = data.content;
+      // The contents API leaves `content` empty (encoding "none") for files over 1 MB;
+      // the blob API serves those, so fall back to it rather than returning empty text.
+      if (!content && data.size > 0 && data.sha) {
+        const blob = await as(installationId, 'GET', `${repoPath(fullName)}/git/blobs/${encodeURIComponent(data.sha)}`);
+        if (blob?.encoding !== 'base64' || !blob.content) return null;
+        content = blob.content;
+      }
+      return { path: data.path, size: data.size, sha: data.sha, text: Buffer.from(content || '', 'base64').toString('utf8') };
     },
     listOpenPulls: (installationId, fullName) =>
       as(installationId, 'GET', `${repoPath(fullName)}/pulls?state=open&per_page=20&sort=updated&direction=desc`),

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
-import { commentableLines, folderCoverage, mentionFor, sweepFiles } from '../src/github-review.js';
+import { clipFileRange, commentableLines, folderCoverage, mentionFor, sweepFiles } from '../src/github-review.js';
 import { loadConfig } from '../src/config.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -375,6 +375,17 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     await runGithubPass();
     assert.equal(prs.length, 1, 'an unchanged issue is not fixed twice');
     assert.equal(comments.length, 2);
+  });
+
+  it('pages a large file by line so the fix model can read all of it', () => {
+    const text = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join('\n');
+    assert.equal(clipFileRange(text, 1, 100_000), text);
+    const first = clipFileRange(text, 1, 200);
+    assert.match(first, /truncated: showing lines 1-\d+ of 100; call read_repo_file again with start_line=(\d+)/);
+    const next = Number(first.match(/start_line=(\d+)/)[1]);
+    assert.ok(clipFileRange(text, next, 200).startsWith(`line ${next}\n`));
+    assert.match(clipFileRange(text, 95, 200), /end of file, lines 95-100 of 100/);
+    assert.ok(clipFileRange('x'.repeat(500), 1, 10).startsWith('x'.repeat(500))); // one long line still makes progress
   });
 
   it('maps patch hunks to the lines GitHub accepts comments on', () => {
