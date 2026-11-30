@@ -122,6 +122,8 @@ export function createApp(overrides = {}) {
     // Uploaded brand assets
     if (path.startsWith('/uploads/') && req.method === 'GET') {
       const rel = path.slice('/uploads/'.length);
+      // Uploads may include user-supplied SVG; never let a direct visit run script.
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
       if (serveStaticFile(res, config.uploadsDir, rel)) return;
       return sendText(res, 404, 'Not found');
     }

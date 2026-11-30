@@ -104,6 +104,10 @@ export function saveBase64Image(uploadsDir, dataUrl, maxBytes = 4 * 1024 * 1024)
   const [, mime, b64] = match;
   const ext = ALLOWED_IMAGE_MIMES[mime];
   if (!ext) throw new Error(`Unsupported image type: ${mime}`);
+  // Reject oversized input before decoding so we never allocate for it.
+  if (b64.length > Math.ceil(maxBytes / 3) * 4 + 4) {
+    throw new Error('Image must be non-empty and under 4MB');
+  }
   const buf = Buffer.from(b64, 'base64');
   if (!buf.length || buf.length > maxBytes) {
     throw new Error('Image must be non-empty and under 4MB');

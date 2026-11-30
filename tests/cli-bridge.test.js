@@ -1,6 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  checkBridgeExposure,
   createBridgeServer,
   flattenMessagesToPrompt,
   modelQuotaGroup,
@@ -156,5 +157,20 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(modelQuotaGroup('gpt-oss-120b-medium'), 'Claude and GPT models');
     assert.equal(parseAgyModels('Fetching available models...\n').length, 0);
     assert.equal(parseAgyUsage('garbage\nGemini Models\tWeekly Limit Remaining\t50%\t').length, 1);
+  });
+});
+
+describe('checkBridgeExposure', () => {
+  it('refuses all-interface binds without a token', () => {
+    assert.equal(checkBridgeExposure({ host: '0.0.0.0', token: '' }).ok, false);
+    assert.equal(checkBridgeExposure({ host: '::', token: '' }).ok, false);
+  });
+  it('warns but allows a specific interface without a token', () => {
+    const r = checkBridgeExposure({ host: '172.17.0.1', token: '' });
+    assert.equal(r.ok, true);
+    assert.ok(r.message);
+  });
+  it('is silent when a token is set', () => {
+    assert.deepEqual(checkBridgeExposure({ host: '0.0.0.0', token: 'x' }), { ok: true });
   });
 });
