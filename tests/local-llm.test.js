@@ -53,21 +53,20 @@ describe('round-robin across equivalent local servers', () => {
       localChat: {
         primary: { baseUrl: 'http://a/v1', model: 'm' },
         peers: [{ baseUrl: 'http://b/v1', model: 'm' }],
-        fallback: { baseUrl: 'http://f/v1', model: 'f' },
       },
     },
   };
   const hosts = (n) => orderedTargets(cfg, n).map((t) => t.baseUrl.slice(7, 8));
 
-  it('starts each call on the next server and keeps the fallback last', () => {
-    assert.deepEqual(hosts(0), ['a', 'b', 'f']);
-    assert.deepEqual(hosts(1), ['b', 'a', 'f']);
-    assert.deepEqual(hosts(2), ['a', 'b', 'f']);
+  it('starts each call on the next server of the pool', () => {
+    assert.deepEqual(hosts(0), ['a', 'b']);
+    assert.deepEqual(hosts(1), ['b', 'a']);
+    assert.deepEqual(hosts(2), ['a', 'b']);
   });
 
-  it('behaves like the old primary-then-fallback chain without peers', () => {
-    const plain = { ai: { localChat: { primary: cfg.ai.localChat.primary, fallback: cfg.ai.localChat.fallback } } };
-    assert.deepEqual(orderedTargets(plain, 5).map((t) => t.baseUrl), ['http://a/v1', 'http://f/v1']);
+  it('uses just the primary when there are no peers', () => {
+    const plain = { ai: { localChat: { primary: cfg.ai.localChat.primary } } };
+    assert.deepEqual(orderedTargets(plain, 5).map((t) => t.baseUrl), ['http://a/v1']);
   });
 
   it('spreads real calls across the servers and fails over when one is down', async () => {

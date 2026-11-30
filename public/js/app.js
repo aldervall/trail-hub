@@ -1674,7 +1674,7 @@ function openAiSuggestionsModal() {
             status.curation.enabled
               ? `${status.curation.batchSize} notes/pass, ≤${status.curation.maxAutoPerPass} edits, ≤${status.curation.maxLinksPerPass} links`
               : '',
-            `Chat: ${status.chat.primary.model} → ${status.chat.fallback.model}`,
+            `Chat: ${[status.chat.primary.model, ...(status.chat.peers || []).map((p) => p.model)].join(' + ')}`,
           ]
             .filter(Boolean)
             .join(' · ') +

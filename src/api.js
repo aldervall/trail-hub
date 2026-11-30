@@ -676,7 +676,6 @@ export async function handleApiRequest(
         },
         models: {
           chat: config.ai?.localChat?.primary?.model || '',
-          fallback: config.ai?.localChat?.fallback?.model || '',
           embeddings: config.ai?.embeddings?.model || '',
         },
         suggestions: counts,
@@ -1072,10 +1071,7 @@ export async function handleApiRequest(
               baseUrl: config.ai?.localChat?.primary?.baseUrl || '',
               model: config.ai?.localChat?.primary?.model || '',
             },
-            fallback: {
-              baseUrl: config.ai?.localChat?.fallback?.baseUrl || '',
-              model: config.ai?.localChat?.fallback?.model || '',
-            },
+            peers: (config.ai?.localChat?.peers || []).map((p) => ({ baseUrl: p.baseUrl || '', model: p.model || '' })),
           },
         });
       }

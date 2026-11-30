@@ -90,9 +90,8 @@ describe('Continuous improvement with self-hosted local AI', () => {
       },
       ai: {
         localChat: {
-          peers: [],
           primary: { baseUrl: 'http://primary.test/v1', model: 'gemma4:e2b' },
-          fallback: { baseUrl: 'http://fallback.test/v1', model: 'Gemma-4-E2B-it-GGUF' },
+          peers: [{ baseUrl: 'http://peer.test/v1', model: 'Gemma-4-E2B-it-GGUF' }],
           timeoutMs: 2000,
         },
         embeddings: {
@@ -146,7 +145,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('falls back to Lemonade when Ollama fails', async () => {
+  it('moves on to the peer server when the primary fails', async () => {
     const seen = [];
     const payloads = [];
     const chainFetch = async (url, init) => {
@@ -165,9 +164,9 @@ describe('Continuous improvement with self-hosted local AI', () => {
       config: app.config,
       fetchImpl: chainFetch,
     });
-    assert.equal(seen.length, 2);
-    assert.match(seen[0], /primary\.test\/v1\/chat\/completions/);
-    assert.match(seen[1], /fallback\.test\/v1\/chat\/completions/);
+    // Round-robin picks the starting server; either way the peer is what answers.
+    assert.match(seen.at(-1), /peer\.test\/v1\/chat\/completions/);
+    assert.equal(result.provider.baseUrl, 'http://peer.test/v1');
     assert.deepEqual(result.structured_output, { ok: true });
     assert.equal(result.provider.model, 'Gemma-4-E2B-it-GGUF');
     // JSON calls skip Gemma 4 thinking so a small context window still fits the answer.
@@ -212,7 +211,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
     ).json();
     assert.equal(status.embeddings.model, 'snowflake-arctic-embed2:latest');
     assert.equal(status.chat.primary.model, 'gemma4:e2b');
-    assert.equal(status.chat.fallback.model, 'Gemma-4-E2B-it-GGUF');
+    assert.equal(status.chat.peers[0].model, 'Gemma-4-E2B-it-GGUF');
     assert.equal(status.curation.batchSize, 20);
     assert.equal(status.curation.promptChars, 9000);
     assert.equal(status.github.maxPRsPerPass, 3);
