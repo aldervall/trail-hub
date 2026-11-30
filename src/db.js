@@ -461,6 +461,15 @@ export function openDatabase(dbPath) {
       updated_at TEXT NOT NULL,
       UNIQUE (workspace_id, name)
     );
+
+    -- Admin kill switches for the local chat models (primary, peer-1, …). A row
+    -- per model; only the ones switched off matter, and they survive restarts.
+    CREATE TABLE IF NOT EXISTS local_ai_switches (
+      target_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Existing installs keep working: an empty command_json falls back to the

@@ -81,6 +81,19 @@ function messageText(content) {
 
 let turn = 0;
 
+const chatConfig = (config) => config?.ai?.localChat || DEFAULT_CHAT;
+const isTarget = (t) => Boolean(t?.baseUrl && t?.model);
+
+/** The primary and its peers, each with a stable id: `primary`, `peer-1`, `peer-2`, … */
+function poolOf(config) {
+  const cfg = chatConfig(config);
+  const peers = Array.isArray(cfg.peers) ? cfg.peers : [];
+  return [
+    { ...cfg.primary, id: 'primary', role: 'primary' },
+    ...peers.map((p, i) => ({ ...p, id: `peer-${i + 1}`, role: 'peer' })),
+  ].filter(isTarget);
+}
+
 /**
  * Order in which one call tries the endpoints. The primary and its peers are
  * equivalent servers: each call starts at the next one in turn (round-robin),
@@ -88,16 +101,70 @@ let turn = 0;
  * tried in order if that server fails.
  */
 export function orderedTargets(config, n = 0) {
-  const cfg = config?.ai?.localChat || DEFAULT_CHAT;
-  const valid = (t) => t?.baseUrl && t?.model;
-  const pool = [cfg.primary, ...(Array.isArray(cfg.peers) ? cfg.peers : [])].filter(valid);
+  const pool = poolOf(config);
   const start = pool.length ? ((n % pool.length) + pool.length) % pool.length : 0;
   return [...pool.slice(start), ...pool.slice(0, start)];
 }
 
+// Kill switches, kept per config object so two hubs in one process (tests) stay apart.
+const switchState = new WeakMap();
+function switchesFor(config) {
+  const key = chatConfig(config);
+  let state = switchState.get(key);
+  if (!state) {
+    state = { off: new Set(), inflight: new Map() };
+    switchState.set(key, state);
+  }
+  return state;
+}
+
+/** Thrown when every local model has been switched off by an admin. */
+export class LocalAiOffError extends Error {
+  constructor() {
+    super('Local AI is switched off');
+    this.name = 'LocalAiOffError';
+    this.status = 503;
+  }
+}
+
+/** Every configured model with whether it may run: [{ id, role, baseUrl, model, enabled }]. */
+export function localTargets(config) {
+  const { off } = switchesFor(config);
+  return poolOf(config).map((t) => ({ id: t.id, role: t.role, baseUrl: t.baseUrl, model: t.model, enabled: !off.has(t.id) }));
+}
+
+/** True when models are configured but every one of them is switched off. */
+export function allTargetsOff(config) {
+  const targets = localTargets(config);
+  return targets.length > 0 && targets.every((t) => !t.enabled);
+}
+
+/**
+ * Switch one model (`primary`, `peer-1`, …) or `all` on or off. Switching off also
+ * aborts the requests that model is answering right now. Returns the new states.
+ */
+export function setTargetEnabled(config, id, enabled) {
+  const state = switchesFor(config);
+  const ids = id === 'all' ? poolOf(config).map((t) => t.id) : [id];
+  const known = new Set(poolOf(config).map((t) => t.id));
+  for (const one of ids) {
+    if (!known.has(one)) throw Object.assign(new Error(`Unknown local model "${one}"`), { status: 400 });
+  }
+  for (const one of ids) {
+    if (enabled) {
+      state.off.delete(one);
+    } else {
+      state.off.add(one);
+      for (const controller of state.inflight.get(one) || []) controller.abort(new Error('switched off by an admin'));
+    }
+  }
+  return localTargets(config);
+}
+
 function targetsFor(config) {
   turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
-  return orderedTargets(config, turn);
+  const { off } = switchesFor(config);
+  return orderedTargets(config, turn).filter((t) => !off.has(t.id));
 }
 
 /**
@@ -116,13 +183,20 @@ export async function callLocalChat({
   fetchImpl = fetch,
 } = {}) {
   const targets = targetsFor(config);
-  if (!targets.length) throw new Error('No local chat endpoint is configured');
+  if (!targets.length) {
+    if (allTargetsOff(config)) throw new LocalAiOffError();
+    throw new Error('No local chat endpoint is configured');
+  }
   const limit = Number.parseInt(timeoutMs || config?.ai?.localChat?.timeoutMs || DEFAULT_CHAT.timeoutMs, 10);
   const failed = [];
 
+  const switches = switchesFor(config);
   for (const target of targets) {
+    if (switches.off.has(target.id)) continue; // switched off while an earlier model was failing
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), limit);
+    if (!switches.inflight.has(target.id)) switches.inflight.set(target.id, new Set());
+    switches.inflight.get(target.id).add(controller);
     let trace = null;
     let seenText = '';
     try {
@@ -222,8 +296,10 @@ export async function callLocalChat({
       trace?.end({ ok: false, error: reason, response: seenText });
     } finally {
       clearTimeout(timer);
+      switches.inflight.get(target.id)?.delete(controller);
     }
   }
 
-  throw new Error(`Both local chat endpoints failed — ${failed.join('; ')}`);
+  if (allTargetsOff(config)) throw new LocalAiOffError();
+  throw new Error(`All local chat endpoints failed — ${failed.join('; ')}`);
 }
