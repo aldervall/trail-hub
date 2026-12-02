@@ -526,6 +526,74 @@ describe('Continuous improvement with self-hosted local AI', () => {
     });
   });
 
+  it('lets only an admin set how often the AI works, and remembers it', async () => {
+    const url = `${base}/api/v1/workspaces/${ws.slug}/curation`;
+    const post = (body) =>
+      fetch(`${url}/schedule`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+    const status = async () => (await (await fetch(`${url}/status`, { headers: { cookie } })).json()).worker.schedules;
+
+    const before = await status();
+    assert.equal(before.memory.intervalMs, 3_600_000);
+    assert.equal(before.memory.enabled, true);
+    assert.equal(before.github.available, false); // no GitHub App in this test
+
+    app.db.prepare("UPDATE users SET role = 'member'").run();
+    assert.equal((await post({ target: 'memory', enabled: false })).status, 403);
+    app.db.prepare("UPDATE users SET role = 'admin'").run();
+
+    for (const body of [
+      { target: 'other', enabled: true },
+      { target: 'constructor', enabled: true },
+      { target: 'memory' },
+      { target: 'memory', enabled: 'no' },
+      { target: 'memory', interval_minutes: 1 },
+      { target: 'memory', interval_minutes: 99_999 },
+      { target: 'memory', interval_minutes: '60' },
+      { target: 'github', enabled: true },
+    ]) assert.equal((await post(body)).status, 400, JSON.stringify(body));
+
+    assert.equal((await post({ target: 'memory', interval_minutes: 180 })).status, 200);
+    assert.equal((await status()).memory.intervalMs, 10_800_000);
+
+    const off = (await (await post({ target: 'memory', enabled: false })).json()).schedules.memory;
+    assert.equal(off.enabled, false);
+    assert.equal(off.intervalMs, 10_800_000); // turning it off keeps the chosen time
+    assert.equal(off.nextRunAt, null);
+
+    // A restarted hub reads the saved choice.
+    assert.equal(createImprovementWorker(app.db, app.config, { fetchImpl }).status().schedules.memory.enabled, false);
+
+    const on = (await (await post({ target: 'memory', enabled: true, interval_minutes: 60 })).json()).schedules.memory;
+    assert.equal(on.enabled, true);
+    assert.ok(on.nextRunAt);
+  });
+
+  it('keeps memory and GitHub on separate timers, and obeys GitHub off', async () => {
+    const config = { ...app.config, ai: { ...app.config.ai, embeddings: { enabled: false } }, github: { enabled: true, sweepIntervalMs: 900_000 } };
+    const worker = createImprovementWorker(app.db, config, { fetchImpl, githubClient: {} });
+    worker.start();
+    try {
+      for (let i = 0; i < 200 && !worker.status().schedules.github.nextRunAt; i++) await new Promise((r) => setTimeout(r, 10));
+      const { memory, github } = worker.status().schedules;
+      const wait = (s) => Date.parse(s.nextRunAt) - Date.parse(s.lastRunAt);
+      assert.ok(wait(github) >= 900_000);
+      assert.ok(wait(memory) >= 3_600_000);
+
+      app.db.prepare("INSERT INTO local_ai_schedules (id, enabled, interval_ms, updated_at) VALUES ('github', 0, 900000, '')").run();
+      worker.reschedule();
+      assert.equal(worker.status().schedules.github.nextRunAt, null);
+      assert.ok(worker.status().schedules.memory.nextRunAt);
+      assert.equal(worker.enqueuePull('a/b', 1), 0);
+
+      app.db.prepare("UPDATE local_ai_schedules SET enabled = 1, interval_ms = 7200000 WHERE id = 'github'").run();
+      worker.reschedule();
+      assert.equal(wait(worker.status().schedules.github), 7_200_000);
+    } finally {
+      worker.stop();
+      app.db.prepare("DELETE FROM local_ai_schedules WHERE id = 'github'").run();
+    }
+  });
+
   it('lets only an admin switch local models off, remembers it, and pauses the worker', async () => {
     const url = `${base}/api/v1/workspaces/${ws.slug}/curation`;
     const post = (path, body) =>
