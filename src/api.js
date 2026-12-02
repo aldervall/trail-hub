@@ -33,6 +33,7 @@ import {
   updateLearning,
 } from './memory.js';
 import { allTargetsOff, localTargets } from './local-llm.js';
+import { aiOptions, saveAiOption } from './ai-options.js';
 import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
@@ -1068,6 +1069,7 @@ export async function handleApiRequest(
                 maxFixesPerDay: Number(config.github.maxFixesPerDay ?? 1),
               }
             : null,
+          options: aiOptions(db, config),
           worker: improvements?.status?.() || null,
           chat: {
             targets: localTargets(config),
@@ -1115,6 +1117,21 @@ export async function handleApiRequest(
         db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), ws.id, user.id, 'local_ai_schedule', id, `Local AI ${id} checks: ${s.enabled ? `every ${Math.round(s.intervalMs / 60_000)} min` : 'off'}`, nowIso());
         return sendJson(res, 200, { schedules: improvements?.status?.().schedules || schedules });
+      }
+
+      // What the local AI may finish on its own, for the whole hub. Admins only.
+      if (sub === '/curation/option' && method === 'POST') {
+        if (user.role !== 'admin') return sendJson(res, 403, { error: 'Only an admin can change what the AI does on its own' });
+        const body = await readJsonBody(req);
+        let options;
+        try {
+          options = saveAiOption(db, config, String(body.option || ''), String(body.value || ''), user);
+        } catch (err) {
+          return sendJson(res, err.status || 500, { error: err.message });
+        }
+        db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(randomUUID(), ws.id, user.id, 'local_ai_option', body.option, `Local AI ${body.option}: ${body.value}`, nowIso());
+        return sendJson(res, 200, { options });
       }
 
       if (sub === '/curation/run' && method === 'POST') {

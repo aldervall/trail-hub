@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
-import { clipFileRange, commentableLines, folderCoverage, mentionFor, sweepFiles } from '../src/github-review.js';
+import { clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles } from '../src/github-review.js';
 import { loadConfig } from '../src/config.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -375,6 +375,62 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     await runGithubPass();
     assert.equal(prs.length, 1, 'an unchanged issue is not fixed twice');
     assert.equal(comments.length, 2);
+  });
+
+  it('solves team issues only when chosen, retries failures, and hands over to the owner', async () => {
+    assert.equal(handoffMention('@niklas', 'acme'), '@acme, @niklas');
+    assert.equal(handoffMention('@Acme', 'acme'), '@Acme');
+    const said = [];
+    const assigned = [];
+    let broken = true;
+    const issue = (number, extra) => ({ number, title: `Issue ${number}`, body: 'b', state: 'open', assignees: [], ...extra });
+    const all = [
+      issue(101, { author_association: 'MEMBER' }),
+      issue(102, { author_association: 'NONE' }),
+      issue(103, { author_association: 'OWNER', assignees: [{ login: 'x' }] }),
+      issue(104, { author_association: 'OWNER', pull_request: {} }),
+    ];
+    const client = {
+      listIssues: async (i, r, { labels }) => (labels ? [] : all),
+      getIssue: async (i, r, n) => all.find((x) => x.number === n),
+      createIssueComment: async (i, r, n, body) => said.push([n, body]) && { html_url: 'u' },
+      addAssignee: async (i, r, n, login) => assigned.push([n, login]),
+    };
+    const reviewer = createGitHubReviewer(app.db, app.config, {
+      client,
+      fetchImpl: async (url) => {
+        if (String(url).includes('/embeddings')) throw new Error('no embeddings');
+        if (broken) throw new Error('model down');
+        return json({ choices: [{ message: { content: JSON.stringify({ summary: 's', can_fix: false, confidence: 0.1, handoff_reason: 'too hard' }) } }] });
+      },
+    });
+    const repoRow = { full_name: 'acme/widget', installation_id: '123', default_branch: 'main', auto_fix: 1 };
+    const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces LIMIT 1').get();
+    const choose = (value) =>
+      app.db.prepare("INSERT INTO local_ai_options (id, value, updated_at) VALUES ('issues', ?, '') ON CONFLICT(id) DO UPDATE SET value = excluded.value").run(value);
+    try {
+      assert.equal((await reviewer.fixIssues(wsRow, repoRow)).attempted, 0); // default: only issues the AI opened
+      choose('team');
+      for (let i = 0; i < 2; i++) assert.equal((await reviewer.fixIssues(wsRow, repoRow)).errors.length, 1);
+      assert.equal(said.length, 0, 'a failure is tried again before anyone is told');
+      broken = false;
+      assert.equal((await reviewer.fixIssues(wsRow, repoRow)).handoffs, 1);
+      assert.deepEqual(said.map((s) => s[0]), [101]);
+      assert.match(said[0][1], /^@acme, @niklas I could not safely solve this issue: too hard/);
+      assert.deepEqual(assigned, [[101, 'acme']]);
+      assert.equal((await reviewer.fixIssues(wsRow, repoRow)).attempted, 0, 'handed over once');
+
+      all.push(issue(105, { author_association: 'OWNER' }));
+      broken = true;
+      for (let i = 0; i < 3; i++) await reviewer.fixIssues(wsRow, repoRow);
+      assert.equal(said.length, 2, 'the third failure hands the issue over');
+
+      all.push(issue(106, { author_association: 'OWNER' }));
+      choose('off');
+      assert.equal((await reviewer.fixIssues(wsRow, repoRow)).attempted, 0);
+    } finally {
+      app.db.prepare("DELETE FROM local_ai_options WHERE id = 'issues'").run();
+    }
   });
 
   it('pages a large file by line so the fix model can read all of it', () => {

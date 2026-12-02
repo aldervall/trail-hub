@@ -12,6 +12,7 @@ import { embedTexts, indexLearnings, rankLearningsSemantic } from '../src/embedd
 import {
   applyLearningSuggestion,
   curationSettings,
+  acceptPending,
   createImprovementWorker,
   dismissLearningSuggestion,
   listSuggestions,
@@ -420,6 +421,51 @@ describe('Continuous improvement with self-hosted local AI', () => {
       // A reverted change is not re-proposed during the cooldown.
       const again = await runCurationForWorkspace(app.db, app.config, gate, { fetchImpl });
       assert.equal(again.autoApplied.length, 0);
+    });
+
+    it('accepts waiting suggestions on its own, but leaves unsafe ones for a person', async () => {
+      const lab = await makeWs('Accept Lab');
+      const other = note(lab, 'Other note');
+      const add = (kind, learning, extra = {}) => {
+        const id = `${lab.id}-${kind}-${learning.id}`;
+        app.db
+          .prepare(
+            `INSERT INTO learning_suggestions (id, workspace_id, learning_id, duplicate_of, kind, title, body, rationale, source_hash, status, created_by, created_at, updated_at, confidence)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'r', ?, 'pending', 'local-curation', ?, ?, 0.1)`,
+          )
+          .run(id, lab.id, learning.id, extra.duplicate_of || null, kind, extra.title || '', extra.body || '', id, extra.at || '2999-01-01', '2999-01-01');
+        return id;
+      };
+      const good = note(lab, 'Good note');
+      const rule = note(lab, 'Rule note', { always_follow: true });
+      const facts = note(lab, 'Fact note', { body: 'Wait 10 minutes then run `npm test`.' });
+      const edited = note(lab, 'Edited note');
+      const fresh = note(lab, 'Fresh note');
+      const apart = note(lab, 'Unrelated note');
+      const ok = add('sharpen', good, { title: 'Good note, clear', body: 'Good note body, clearer' });
+      add('sharpen', rule, { title: 'Rule, clear', body: 'Rule note body, clearer' });
+      add('sharpen', facts, { title: 'Fact note', body: 'Wait a while, then run the tests.' });
+      add('sharpen', edited, { title: 'Edited, clear', body: 'Edited note body, clearer', at: '2000-01-01' });
+      add('stale', fresh);
+      add('merge', apart, { duplicate_of: other.id }); // no vectors: likeness unknown
+
+      const post = (body) =>
+        fetch(`${base}/api/v1/workspaces/${lab.slug}/curation/option`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+      app.db.prepare("UPDATE users SET role = 'member'").run();
+      assert.equal((await post({ option: 'accept', value: 'off' })).status, 403);
+      app.db.prepare("UPDATE users SET role = 'admin'").run();
+      for (const body of [{}, { option: 'constructor', value: 'on' }, { option: 'accept', value: 'team' }, { option: 'issues', value: 'own' }]) assert.equal((await post(body)).status, 400);
+
+      assert.equal((await post({ option: 'accept', value: 'off' })).status, 200);
+      assert.deepEqual(acceptPending(app.db, app.config, lab), []);
+      assert.equal((await post({ option: 'accept', value: 'on' })).status, 200);
+      assert.deepEqual(acceptPending(app.db, app.config, lab).map((a) => a.id), [ok]);
+      assert.equal(listSuggestions(app.db, lab.id).length, 5);
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(good.id).title, 'Good note, clear');
+
+      const undo = await fetch(`${base}/api/v1/workspaces/${lab.slug}/curation/suggestions/${ok}/revert`, { method: 'POST', headers: { cookie } });
+      assert.equal(undo.status, 200);
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(good.id).title, 'Good note');
     });
 
     it('stores AI events through the real live hub so TVs receive them', async () => {

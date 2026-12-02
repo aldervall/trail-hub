@@ -8,6 +8,7 @@
  * can always be reverted; everything else waits for a person as a suggestion.
  */
 
+import { aiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
@@ -514,6 +515,59 @@ export async function runCurationForWorkspace(
   };
 }
 
+/**
+ * Applies every waiting suggestion that can be undone without losing anything.
+ * Still left for a person: always-follow rules and skills, rewrites that drop a
+ * fact or would overwrite a newer edit, merges of notes that are not alike, and
+ * archiving a note that is new or in use.
+ */
+export function acceptPending(db, config, workspace) {
+  if (aiOptions(db, config).accept.value !== 'on') return [];
+  const settings = curationSettings(config);
+  const vectors = loadVectors(db, config, workspace.id);
+  const done = [];
+  const waiting = db
+    .prepare("SELECT * FROM learning_suggestions WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at")
+    .all(workspace.id);
+  for (const row of waiting) {
+    // Read again each time: an earlier change may have merged or archived a note.
+    const active = new Map(listLearnings(db, workspace.id, { status: 'active', excludePersonal: true }).map((l) => [l.id, l]));
+    const learning = active.get(row.learning_id);
+    const other = row.duplicate_of ? active.get(row.duplicate_of) : null;
+    const guarded = (l) => l.always_follow || l.kind === 'skill' || l.kind === 'rule';
+    if (!learning || (row.duplicate_of && !other)) continue;
+    if (row.kind !== 'link' && (guarded(learning) || (other && guarded(other)))) continue;
+    if (row.kind === 'sharpen') {
+      if (!row.title || !row.body || learning.updated_at > row.created_at) continue;
+      if (!keepsFacts(`${learning.title}\n${learning.body}`, `${row.title}\n${row.body}`)) continue;
+      const ratio = row.body.length / (String(learning.body || '').length || 1);
+      if (ratio < 0.6 || ratio > 1.6) continue;
+    } else if (row.kind === 'merge') {
+      const a = vectors.get(learning.id);
+      const b = other && vectors.get(other.id);
+      if (!a || !b || cosine(a, b) < settings.linkThreshold) continue;
+    } else if (row.kind === 'stale') {
+      const age = Date.now() - Date.parse(learning.updated_at || learning.created_at || 0);
+      if (learning.reuse_count > 0 || !(age >= STALE_MIN_AGE_DAYS * DAY_MS)) continue;
+    } else if (row.kind !== 'link') continue;
+    try {
+      if (!applyRow(db, workspace.id, row, null, 'auto_applied')) continue;
+    } catch {
+      continue; // a refused change, such as one holding a secret, keeps waiting
+    }
+    done.push({
+      id: row.id,
+      kind: row.kind,
+      learning_id: learning.id,
+      duplicate_of: row.duplicate_of || null,
+      title: row.title || learning.title,
+      files: (learning.files || []).slice(0, 3),
+      repo: learning.repo || '',
+    });
+  }
+  return done;
+}
+
 export function listSuggestions(db, workspaceId, { status = 'pending', limit = 100 } = {}) {
   const common = `SELECT s.*, l.title AS learning_title, d.title AS duplicate_title
     FROM learning_suggestions s
@@ -697,6 +751,11 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       mergeHints: semantic.mergeHints,
       vectors: semantic.vectors,
     });
+    const accepted = acceptPending(db, config, ws);
+    if (accepted.length) {
+      curation.autoApplied = [...(curation.autoApplied || []), ...accepted];
+      curation.suggested = Math.max(0, (curation.suggested || 0) - accepted.length);
+    }
     if (curation.provider) stats.lastProvider = { ...curation.provider, at: new Date().toISOString() };
     bump('inspected', curation.inspected);
     bump('suggested', curation.suggested + (semantic.suggested || 0));
@@ -704,7 +763,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
     for (const change of curation.autoApplied || []) {
       remember(ws, change.kind, change.title);
-      publish(ws, AUTO_TOOL[change.kind] || 'ai_curation', `Local AI ${change.kind === 'stale' ? 'archived' : change.kind === 'merge' ? 'merged' : 'sharpened'} "${change.title}"`, {
+      publish(ws, AUTO_TOOL[change.kind] || 'ai_curation', `Local AI ${change.kind === 'stale' ? 'archived' : change.kind === 'link' ? 'linked' : change.kind === 'merge' ? 'merged' : 'sharpened'} "${change.title}"`, {
         nodeIds: memNodes(ws, [change.learning_id, change.duplicate_of]),
         meta: { kind: change.kind, suggestion_id: change.id, title: change.title, files: change.files || [], repo: change.repo || '', graphChanged: true },
       });
