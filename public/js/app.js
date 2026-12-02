@@ -528,7 +528,7 @@ function renderGitHub(base, gh) {
                       enabled: 'Active',
                       review_prs: 'Review PRs',
                       sweep: 'Sweep files (may open issues)',
-                      auto_fix: 'Auto-fix AI issues (opens PR)',
+                      auto_fix: 'Solve issues (opens PR)',
                     }[key]
                   }</label>`,
                 )
@@ -1853,6 +1853,10 @@ function openAiSuggestionsModal() {
          <div id="aiSchedules" class="ai-models"></div>
        </section>
        <section class="stack sm">
+         <div><h4>What AI does on its own</h4><p class="muted sm">These apply to every project.</p></div>
+         <div id="aiOptions" class="ai-models"></div>
+       </section>
+       <section class="stack sm">
          <div class="row between"><h4>AI models</h4><div id="aiAllSwitch"></div></div>
          <div id="aiTargets" class="ai-models"></div>
        </section>
@@ -1873,6 +1877,7 @@ function openAiSuggestionsModal() {
       const targetsEl = root.querySelector('#aiTargets');
       const allEl = root.querySelector('#aiAllSwitch');
       const schedulesEl = root.querySelector('#aiSchedules');
+      const optionsEl = root.querySelector('#aiOptions');
       let running = false;
       let paused = true;
 
@@ -1973,6 +1978,47 @@ function openAiSuggestionsModal() {
         );
       }
 
+      function renderOptions(options) {
+        if (!options) return;
+        const isAdmin = state.user?.role === 'admin';
+        const { accept, issues } = options;
+        const scopes = [['off', 'Off'], ['own', 'Issues AI opened'], ['team', 'Also team issues']];
+        const row = (name, hint, control) =>
+          `<div class="ai-model ai-schedule"><span class="grow"><b>${name}</b><small>${hint}</small></span>${control}</div>`;
+        optionsEl.innerHTML =
+          row(
+            'Accept improvements',
+            accept.available ? 'You can undo each change. Rules, skills and unsafe changes wait for you.' : 'Turned off on this server.',
+            isAdmin && accept.available
+              ? `<button class="switch" type="button" role="switch" aria-checked="${accept.value === 'on'}" aria-label="Accept improvements" data-option="accept"></button>`
+              : `<span class="muted sm">${accept.value === 'on' ? 'On' : 'Off'}</span>`,
+          ) +
+          row(
+            'Solve GitHub issues',
+            issues.available ? 'AI opens a pull request. If it cannot solve an issue, the repo owner gets it.' : 'Turned off or not set up on this server.',
+            isAdmin && issues.available
+              ? `<select class="input" aria-label="Solve GitHub issues" data-option="issues">${scopes
+                  .map(([v, label]) => `<option value="${v}"${v === issues.value ? ' selected' : ''}>${label}</option>`)
+                  .join('')}</select>`
+              : `<span class="muted sm">${scopes.find(([v]) => v === issues.value)?.[1] || 'Off'}</span>`,
+          );
+        optionsEl.querySelectorAll('[data-option]').forEach((el) =>
+          el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'click', async () => {
+            const option = el.dataset.option;
+            const value = el.tagName === 'SELECT' ? el.value : el.getAttribute('aria-checked') === 'true' ? 'off' : 'on';
+            el.disabled = true;
+            try {
+              await api(`${base}/option`, { method: 'POST', body: { option, value } });
+              toast('Choice saved');
+            } catch (err) {
+              toast(err.message);
+            }
+            await render().catch((err) => toast(err.message));
+            root.querySelector(`[data-option="${option}"]`)?.focus();
+          }),
+        );
+      }
+
       async function render() {
         const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
           api(`${base}/suggestions`),
@@ -1985,6 +2031,7 @@ function openAiSuggestionsModal() {
         paused = Boolean(worker.chatPaused);
         renderTargets(targets);
         renderSchedules(worker.schedules);
+        renderOptions(status.options);
         runBtn.disabled = running || paused;
 
         const failed = worker.consecutiveFailures || 0;

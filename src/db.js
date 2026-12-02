@@ -471,6 +471,14 @@ export function openDatabase(dbPath) {
       updated_at TEXT NOT NULL
     );
 
+    -- What the local AI may finish on its own. No row: the default in ai-options.js.
+    CREATE TABLE IF NOT EXISTS local_ai_options (
+      id TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_by TEXT,
+      updated_at TEXT NOT NULL
+    );
+
     -- How often the local AI works on its own ('memory', 'github'). No row: server settings.
     CREATE TABLE IF NOT EXISTS local_ai_schedules (
       id TEXT PRIMARY KEY,

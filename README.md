@@ -168,6 +168,10 @@ runs, in **Memories & skills → AI suggestions**. That choice covers the whole 
 and wins over `CURATION_INTERVAL_MS` and `GITHUB_SWEEP_INTERVAL_MS`. Every check
 that is on also runs when the hub starts.
 
+**Accept improvements** (on by default) also applies suggestions that did not pass
+the strict limits above. Rules, skills and changes that could lose something still
+wait for a person. `CURATION_AUTO_APPLY=0` turns all automatic changes off.
+
 Every automatic change is recorded in the activity feed and can be undone from
 the web UI. The effective settings are shown in the **Local AI** status line and
 at `GET /api/v1/workspaces/:slug/curation/status`.
@@ -248,7 +252,13 @@ GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
   says `Fixes #N`. It never commits to the default branch, and caps work with
   `GITHUB_MAX_FIXES_PER_PASS` and `GITHUB_MAX_FIXES_PER_DAY`. Every patch is
   checked against always-follow rules before any file is written.
-- **Handoff.** When the local AI cannot solve such an issue safely, it comments
+- **Which issues.** In **AI suggestions → Solve GitHub issues**, an admin picks off,
+  issues the AI opened (default), or also unassigned issues from people with access
+  to the repo. Issues from strangers are never attempted.
+- **Retries.** If a model or the network fails, the issue is tried 3 times before
+  it is handed over. At most 5 issues per repo are handed over each day.
+- **Handoff.** When the local AI cannot solve such an issue safely, it assigns the
+  repo owner if GitHub allows it, always mentions the owner, and comments
   on the issue with a ready-to-run handoff prompt for Claude Code or Antigravity
   CLI. Both fix PRs and handoffs @mention everyone in `GITHUB_MENTION`
   (comma-separated, default: the repo owner). Each issue is only attempted once
