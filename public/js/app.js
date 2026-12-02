@@ -1742,19 +1742,28 @@ function openAiSuggestionsModal() {
   const base = `/api/v1/workspaces/${encodeURIComponent(slug)}/curation`;
 
   openModal(
-    'Local AI improvements',
-    `<div class="stack">
-       <div id="aiStatus" class="muted sm">Loading configuration…</div>
-       <div class="row gap-sm">
-         <button id="runAiBtn" class="btn primary sm">Run improvement pass</button>
-         <span class="muted xs">Calls are shared between the primary and its peers. Only high-confidence changes apply on their own, and every one can be undone.</span>
+    'AI suggestions',
+    `<div class="stack ai-panel">
+       <div class="ai-run">
+         <p id="aiStatus" class="muted sm" role="status">Loading…</p>
+         <button id="runAiBtn" class="btn primary" type="button" disabled>Check now</button>
        </div>
-       <h4 class="sm">Local models</h4>
-       <div id="aiTargets" class="stack sm"></div>
-       <h4 class="sm">To review</h4>
-       <div id="aiSuggestions" class="stack sm"></div>
-       <h4 class="sm">Applied by the local AI</h4>
-       <div id="aiAutoApplied" class="stack sm"></div>
+       <section class="stack sm">
+         <h4>To review <span id="aiReviewCount" class="muted"></span></h4>
+         <div id="aiSuggestions" class="stack sm"></div>
+       </section>
+       <section class="stack sm">
+         <div class="row between"><h4>AI models</h4><div id="aiAllSwitch"></div></div>
+         <div id="aiTargets" class="ai-models"></div>
+       </section>
+       <details>
+         <summary>Changes made by AI <span id="aiAppliedCount" class="muted"></span></summary>
+         <div id="aiAutoApplied" class="stack sm"></div>
+       </details>
+       <details>
+         <summary>Settings</summary>
+         <dl id="aiSettings" class="ai-settings"></dl>
+       </details>
      </div>`,
     (root) => {
       const statusEl = root.querySelector('#aiStatus');
@@ -1762,34 +1771,36 @@ function openAiSuggestionsModal() {
       const autoEl = root.querySelector('#aiAutoApplied');
       const runBtn = root.querySelector('#runAiBtn');
       const targetsEl = root.querySelector('#aiTargets');
+      const allEl = root.querySelector('#aiAllSwitch');
+      let running = false;
+      let paused = true;
 
-      // Kill switches: one per local model, plus one for all. Admins only; others just see the state.
-      function renderTargets(targets, paused) {
+      // Kill switches: one per model, plus one for all. Admins only; others just see the state.
+      function renderTargets(targets) {
         const isAdmin = state.user?.role === 'admin';
         const anyOn = targets.some((t) => t.enabled);
-        targetsEl.innerHTML =
-          (paused ? '<div class="card muted sm">All local models are switched off. No local AI runs until one is switched on.</div>' : '') +
-          targets
-            .map(
-              (t) => `<div class="row between gap-sm">
-                <span class="sm"><span class="pill">${esc(t.role)}</span> ${esc(t.model)} <span class="muted xs">${esc(t.baseUrl)}</span></span>
-                <span class="row gap-xs">
-                  <span class="pill ${t.enabled ? '' : 'muted'}">${t.enabled ? 'on' : 'off'}</span>
-                  ${isAdmin ? `<button class="btn ${t.enabled ? 'ghost' : 'primary'} xs" data-switch="${esc(t.id)}" data-enable="${t.enabled ? 'false' : 'true'}">${t.enabled ? 'Stop' : 'Start'}</button>` : ''}
-                </span>
-              </div>`,
-            )
-            .join('') +
-          (isAdmin && targets.length > 1
-            ? `<div class="row gap-xs"><button class="btn ghost xs" data-switch="all" data-enable="${anyOn ? 'false' : 'true'}">${anyOn ? 'Stop all local AI' : 'Start all local AI'}</button></div>`
-            : '');
-        targetsEl.querySelectorAll('[data-switch]').forEach((btn) => {
+        targetsEl.innerHTML = targets
+          .map(
+            (t) => `<div class="ai-model">
+              <span class="grow"><b>${esc(t.model)}</b><small>${esc(t.role)} · ${esc(t.baseUrl)}</small></span>
+              <span class="muted sm">${t.enabled ? 'On' : 'Off'}</span>
+              ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
+            </div>`,
+          )
+          .join('');
+        allEl.innerHTML =
+          isAdmin && targets.length > 1
+            ? `<button class="btn sm" type="button" data-switch="all" data-enable="${!anyOn}">${anyOn ? 'Turn all off' : 'Turn all on'}</button>`
+            : '';
+        root.querySelectorAll('[data-switch]').forEach((btn) => {
           btn.addEventListener('click', async () => {
+            const { switch: target, enable } = btn.dataset;
             btn.disabled = true;
             try {
-              await api(`${base}/switch`, { method: 'POST', body: { target: btn.dataset.switch, enabled: btn.dataset.enable === 'true' } });
-              toast(btn.dataset.enable === 'true' ? 'Local AI started' : 'Local AI stopped');
+              await api(`${base}/switch`, { method: 'POST', body: { target, enabled: enable === 'true' } });
+              toast(enable === 'true' ? 'AI turned on' : 'AI turned off');
               await render();
+              root.querySelector(`[data-switch="${CSS.escape(target)}"]`)?.focus();
             } catch (err) {
               toast(err.message);
               btn.disabled = false;
@@ -1806,35 +1817,47 @@ function openAiSuggestionsModal() {
         ]);
         renderAutoApplied(autoApplied);
         const worker = status.worker || {};
-        renderTargets(status.chat.targets || [], Boolean(worker.chatPaused));
-        runBtn.disabled = Boolean(worker.chatPaused);
-        const lastPass = worker.lastRunAt
-          ? ` · last pass ${new Date(worker.lastRunAt).toLocaleString()}`
-          : '';
-        const failures = worker.consecutiveFailures
-          ? ` · retrying (${worker.consecutiveFailures} failed)`
-          : '';
+        const targets = status.chat.targets || [];
+        paused = Boolean(worker.chatPaused);
+        renderTargets(targets);
+        runBtn.disabled = running || paused;
+
+        const failed = worker.consecutiveFailures || 0;
+        const lastCheck = worker.lastRunAt ? `Last check: ${new Date(worker.lastRunAt).toLocaleString()}.` : 'No checks yet.';
+        statusEl.classList.toggle('status-error', !paused && failed > 0);
+        statusEl.textContent = paused
+          ? 'All AI models are off. Turn one on to check your memories.'
+          : failed
+            ? `The last ${failed === 1 ? 'check' : `${failed} checks`} failed. The hub will try again. ${lastCheck}`
+            : `${lastCheck} AI looks for memories to improve, merge or link.`;
+
         const gh = status.github;
-        const githubEffort =
-          gh?.enabled
-            ? ` · GitHub: ${Math.round(gh.sweepIntervalMs / 60000)}m sweep ×${gh.sweepFilesPerPass} files, ` +
-              `${gh.maxPRsPerPass} PRs, ${gh.maxFixesPerDay} fixes/day`
-            : '';
-        statusEl.textContent =
-          [
-            `Embeddings: ${status.embeddings.enabled ? status.embeddings.model : 'off'}`,
-            `Curation: ${status.curation.enabled ? `every ${Math.round(status.curation.intervalMs / 60000)} min` : 'off'}`,
-            status.curation.enabled
-              ? `${status.curation.batchSize} notes/pass, ≤${status.curation.maxAutoPerPass} edits, ≤${status.curation.maxLinksPerPass} links`
-              : '',
-            `Chat: ${(status.chat.targets || []).map((t) => t.model).join(' + ')}`,
-          ]
-            .filter(Boolean)
-            .join(' · ') +
-          githubEffort + lastPass + failures;
+        const settings = [
+          ['Automatic checks', status.curation.enabled ? `Every ${Math.round(status.curation.intervalMs / 60000)} min` : 'Off'],
+          ['Search model', status.embeddings.enabled ? status.embeddings.model : 'Off'],
+        ];
+        if (status.curation.enabled) {
+          settings.push(
+            ['Memories per check', status.curation.batchSize],
+            ['Most edits per check', status.curation.maxAutoPerPass],
+            ['Most links per check', status.curation.maxLinksPerPass],
+          );
+        }
+        if (gh?.enabled) {
+          settings.push(
+            ['GitHub file checks', `${gh.sweepFilesPerPass} files every ${Math.round(gh.sweepIntervalMs / 60000)} min`],
+            ['Pull requests per check', gh.maxPRsPerPass],
+            ['Most GitHub fixes per day', gh.maxFixesPerDay],
+          );
+        }
+        root.querySelector('#aiSettings').innerHTML = settings
+          .map(([name, value]) => `<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`)
+          .join('');
+        root.querySelector('#aiReviewCount').textContent = suggestions.length;
+        root.querySelector('#aiAppliedCount').textContent = autoApplied.length >= 30 ? '30 latest' : autoApplied.length;
 
         if (!suggestions.length) {
-          listEl.innerHTML = '<div class="card muted">No pending suggestions. Run a pass to let the local model review your learnings.</div>';
+          listEl.innerHTML = '<div class="card muted">Nothing to review.</div>';
           return;
         }
         listEl.innerHTML = suggestions
@@ -1850,7 +1873,7 @@ function openAiSuggestionsModal() {
             return `<article class="card">
               <div class="row between">
                 <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
-                <span class="muted xs">${esc(s.created_at)}</span>
+                <span class="muted xs">${esc(new Date(s.created_at).toLocaleString())}</span>
               </div>
               <h4>${esc(s.learning_title || s.learning_id)}</h4>
               ${detail}
@@ -1865,24 +1888,42 @@ function openAiSuggestionsModal() {
 
         listEl.querySelectorAll('[data-apply]').forEach((btn) => {
           btn.addEventListener('click', async () => {
-            await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.apply)}/apply`, { method: 'POST' });
-            toast('Suggestion applied');
-            await render();
-            await loadMemories();
+            btn.disabled = true;
+            await runSafely(
+              async () => {
+                await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.apply)}/apply`, { method: 'POST' });
+                toast('Suggestion applied');
+                await render();
+                await loadMemories();
+              },
+              (err) => {
+                btn.disabled = false;
+                toast(err.message);
+              },
+            );
           });
         });
         listEl.querySelectorAll('[data-dismiss]').forEach((btn) => {
           btn.addEventListener('click', async () => {
-            await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.dismiss)}/dismiss`, { method: 'POST' });
-            toast('Suggestion dismissed');
-            await render();
+            btn.disabled = true;
+            await runSafely(
+              async () => {
+                await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.dismiss)}/dismiss`, { method: 'POST' });
+                toast('Suggestion dismissed');
+                await render();
+              },
+              (err) => {
+                btn.disabled = false;
+                toast(err.message);
+              },
+            );
           });
         });
       }
 
       function renderAutoApplied(rows) {
         if (!rows.length) {
-          autoEl.innerHTML = '<div class="card muted">Nothing applied automatically yet.</div>';
+          autoEl.innerHTML = '<div class="card muted">AI has not changed anything yet.</div>';
           return;
         }
         autoEl.innerHTML = rows
@@ -1912,7 +1953,7 @@ function openAiSuggestionsModal() {
             btn.disabled = true;
             try {
               await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.revert)}/revert`, { method: 'POST' });
-              toast('Change undone. The local AI will not repeat it for a while.');
+              toast('Change undone. AI will not repeat it for a while.');
               await render();
               await loadMemories();
             } catch (err) {
@@ -1924,21 +1965,23 @@ function openAiSuggestionsModal() {
       }
 
       runBtn.addEventListener('click', async () => {
+        running = true;
         runBtn.disabled = true;
-        runBtn.textContent = 'Running…';
+        runBtn.textContent = 'Checking…';
         try {
           const result = await api(`${base}/run`, { method: 'POST' });
           toast(
-            `Indexed ${result.embeddings?.indexed || 0} · linked ${result.semantic?.links || 0} · ` +
-              `auto-applied ${result.curation?.autoApplied?.length || 0} · ${result.curation?.suggested || 0} to review`,
+            `Check done: ${result.curation?.suggested || 0} to review, ` +
+              `${(result.curation?.autoApplied?.length || 0) + (result.semantic?.links || 0)} changes made`,
           );
           await render();
           await loadMemories();
         } catch (err) {
-          toast(err.message || 'Improvement pass failed');
+          toast(err.message || 'The check failed');
         } finally {
-          runBtn.disabled = false;
-          runBtn.textContent = 'Run improvement pass';
+          running = false;
+          runBtn.disabled = paused;
+          runBtn.textContent = 'Check now';
         }
       });
 
