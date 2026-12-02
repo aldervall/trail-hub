@@ -44,13 +44,17 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
 
   if (github?.client && github.installationId && github.repo) {
     const { client, installationId, repo, ref } = github;
+    // Validate `ref` before using it in GitHub API calls to avoid unhandled errors.
+    const defaultBranch = 'main';
+    const safeRef = ref || defaultBranch;
+
     tools.push(
       {
         name: 'list_repo_files',
         description: `List files in ${repo} under a folder prefix (empty for the root).`,
         parameters: { type: 'object', properties: { prefix: { type: 'string' } } },
         async run({ prefix = '' }) {
-          const tree = await client.getTree(installationId, repo, ref);
+          const tree = await client.getTree(installationId, repo, safeRef);
           const p = String(prefix || '').replace(/^\/+/, '');
           return clip(tree.filter((t) => t.path.startsWith(p)).slice(0, 200).map((t) => t.path).join('\n') || 'No files.');
         },
@@ -60,7 +64,7 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
         description: `Read one file from ${repo}.`,
         parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
         async run({ path }) {
-          const file = await client.getFile(installationId, repo, String(path || ''), ref);
+          const file = await client.getFile(installationId, repo, String(path || ''), safeRef);
           return file ? clip(file.text) : 'Not a file.';
         },
       },
@@ -116,85 +120,4 @@ export async function runToolAgent({
 }) {
   const deadline = Date.now() + timeoutMs;
   const byName = new Map(tools.map((t) => [t.name, t]));
-  const playbook = await skillPlaybook({ db, config, workspace, task: prompt.slice(0, 2000), toolNames: new Set(byName.keys()), fetchImpl }).catch(() => '');
-  const spec = tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
-  const messages = [
-    {
-      role: 'system',
-      content: [
-        system,
-        tools.length ? 'Use the tools when they help; call at most a few. Never invent tool results.' : '',
-        playbook ? `Project playbook:\n${playbook}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-    },
-    {
-      role: 'user',
-      content: `${prompt}\n\nWhen you are done, reply with JSON only, matching this schema:\n${JSON.stringify(schema)}`,
-    },
-  ];
-  const toolCalls = [];
-  let provider = null;
-  let nudged = false;
-
-  for (let step = 1; step <= maxSteps; step += 1) {
-    const last = step === maxSteps || Date.now() > deadline - 30_000;
-    const stepLabel = task ? (maxSteps > 1 ? `${task} · step ${step}/${maxSteps}` : task) : '';
-    const reply = await runWithLlmContext(
-      { workspaceId: workspace?.id, workspaceSlug: workspace?.slug, ...llmContext, ...(stepLabel ? { task: stepLabel } : {}) },
-      () =>
-        callLocalChat({
-          messages,
-          tools: last ? null : spec,
-          config,
-          fetchImpl,
-          timeoutMs: Math.max(30_000, Math.min(config?.ai?.localChat?.timeoutMs || 120_000, deadline - Date.now())),
-        }),
-    );
-    provider = reply.provider || provider;
-
-    if (reply.tool_calls?.length && !last) {
-      messages.push({ role: 'assistant', content: reply.result || '', tool_calls: reply.tool_calls });
-      for (const call of reply.tool_calls.slice(0, MAX_CALLS_PER_STEP)) {
-        const name = call.function?.name || '';
-        const tool = byName.get(name);
-        let args = {};
-        try {
-          args = typeof call.function?.arguments === 'string' ? JSON.parse(call.function.arguments || '{}') : call.function?.arguments || {};
-        } catch {
-          args = {};
-        }
-        let content;
-        let ok = true;
-        const started = Date.now();
-        try {
-          content = tool ? clip(await tool.run(args)) : `Unknown tool ${name}`;
-          if (!tool) ok = false;
-        } catch (err) {
-          ok = false;
-          content = `Tool error: ${String(err?.message || err).slice(0, 400)}`;
-        }
-        const record = { name, args, ok, ms: Date.now() - started, mcp: tool?.mcp || null };
-        toolCalls.push(record);
-        try {
-          onToolCall?.(record);
-        } catch {
-          /* telemetry only */
-        }
-        messages.push({ role: 'tool', tool_call_id: call.id || name, name, content });
-      }
-      continue;
-    }
-
-    try {
-      return { output: parseJsonObject(reply.result), steps: step, toolCalls, provider };
-    } catch (err) {
-      if (nudged || last) throw new Error(`Local model did not return JSON: ${err.message}`);
-      nudged = true;
-      messages.push({ role: 'assistant', content: reply.result || '' });
-      messages.push({ role: 'user', content: 'Reply with the JSON object only, no prose.' });
-    }
-  }
-  throw new Error('Tool agent ran out of steps');
-}
+  const playbook = await skillPlaybook({ db, config, workspace, task: prompt.slice(0, 2000), toolNames: new Set(byNam …(truncated)
