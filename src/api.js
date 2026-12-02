@@ -1085,7 +1085,7 @@ export async function handleApiRequest(
         const body = await readJsonBody(req);
         const targetId = String(body.target || '');
         if (!targetId || typeof body.enabled !== 'boolean') {
-          return sendJson(res, 400, { error: 'Send { "target": "primary" | "peer-1" | … | "all", "enabled": true | false }' });
+          return sendJson(res, 400, { error: 'Send { "target": "primary" | "peer-1" | … | "gateway" | "all", "enabled": true | false }' });
         }
         let targets;
         try {

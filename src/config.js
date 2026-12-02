@@ -33,6 +33,7 @@ export function loadConfig(env = process.env) {
     const n = Number.parseFloat(value);
     return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback;
   };
+  const gatewayKey = (env.LOCAL_LLM_GATEWAY_API_KEY || '').trim();
   const localChat = {
     primary: {
       baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.47:1234/v1'),
@@ -48,6 +49,14 @@ export function loadConfig(env = process.env) {
         baseUrl,
         model: (env.LOCAL_LLM_PEER_MODEL || env.LOCAL_LLM_PRIMARY_MODEL || 'google/gemma-4-12b-qat').trim(),
       })),
+    // Keyed OpenAI-compatible gateway that joins the pool. Without a key it stays out.
+    gateway: gatewayKey
+      ? {
+          baseUrl: trimUrl(env.LOCAL_LLM_GATEWAY_URL || 'https://ai.aldervall.se/v1'),
+          model: (env.LOCAL_LLM_GATEWAY_MODEL || 'gemma12b').trim(),
+          apiKey: gatewayKey,
+        }
+      : null,
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
     // 'none' skips Gemma 4 thinking on JSON calls (empty answers on small windows); '' keeps it.
     reasoningEffort: (env.LOCAL_LLM_REASONING_EFFORT ?? 'none').trim(),

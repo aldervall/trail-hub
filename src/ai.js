@@ -41,6 +41,12 @@ export const PROVIDER_PRESETS = {
     defaultBaseUrl: 'https://api.openai.com/v1',
     defaultModel: 'gpt-4.1-mini',
   },
+  // Any type without a special case in callAiModel speaks OpenAI chat completions.
+  'aldervall-gateway': {
+    label: 'Aldervall AI Gateway',
+    defaultBaseUrl: 'https://ai.aldervall.se/v1',
+    defaultModel: 'gemma12b',
+  },
   'openai-compatible': {
     label: 'OpenAI-Compatible (OpenRouter / GPUStack / Ollama)',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',

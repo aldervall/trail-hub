@@ -127,6 +127,23 @@ even if the GitHub App still grants it.
 
 ---
 
+## AI gateway (ai.aldervall.se)
+
+The gateway speaks the OpenAI API and needs an API key. Set it up in either place,
+or both:
+
+- **Background AI** (memory cleanup, GitHub review, `/api/llm/v1`): set
+  `LOCAL_LLM_GATEWAY_API_KEY` in `.env`, then run
+  `docker compose up -d --force-recreate trail-hub` (a plain restart keeps the old
+  values). It shares calls with the primary and peers, and has its own Stop/Start
+  button in **Local AI**. To use only the gateway, stop the others there.
+- **Slide studio**: **+ AI Key** → **Aldervall AI Gateway**, and paste the key.
+
+The default model id is `gemma12b`. If the gateway lists another id at `/v1/models`,
+set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
+
+---
+
 ## Local AI effort
 
 The continuous-improvement worker is tuned through `.env` (no code changes

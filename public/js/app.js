@@ -1714,7 +1714,7 @@ function openAiSuggestionsModal() {
             status.curation.enabled
               ? `${status.curation.batchSize} notes/pass, ≤${status.curation.maxAutoPerPass} edits, ≤${status.curation.maxLinksPerPass} links`
               : '',
-            `Chat: ${[status.chat.primary.model, ...(status.chat.peers || []).map((p) => p.model)].join(' + ')}`,
+            `Chat: ${(status.chat.targets || []).map((t) => t.model).join(' + ')}`,
           ]
             .filter(Boolean)
             .join(' · ') +
@@ -2306,6 +2306,7 @@ function openAiProviderModal() {
           <option value="anthropic">Anthropic (Claude API)</option>
           <option value="gemini">Google Gemini API</option>
           <option value="openai">OpenAI API</option>
+          <option value="aldervall-gateway">Aldervall AI Gateway (ai.aldervall.se)</option>
           <option value="openai-compatible">OpenAI-Compatible (OpenRouter / GPUStack / Ollama)</option>
         </select>
       </label>
@@ -2332,6 +2333,7 @@ function openAiProviderModal() {
         anthropic: { name: 'Anthropic Claude', base: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
         gemini: { name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
         openai: { name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
+        'aldervall-gateway': { name: 'Aldervall AI Gateway', base: 'https://ai.aldervall.se/v1', model: 'gemma12b' },
         'openai-compatible': { name: 'OpenRouter / Local LLM', base: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5' },
       };
       body.querySelector('#aiTypeSel').addEventListener('change', (e) => {
