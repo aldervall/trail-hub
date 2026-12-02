@@ -1,5 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PROVIDER_PRESETS, callAiModel } from '../src/ai.js';
+import { loadConfig } from '../src/config.js';
 import { LocalAiOffError, allTargetsOff, callLocalChat, localTargets, orderedTargets, parseJsonObject, repairJson, setTargetEnabled } from '../src/local-llm.js';
 
 describe('tolerant JSON from the small local model', () => {
@@ -150,5 +155,51 @@ describe('kill switches for the local models', () => {
 
   it('rejects a model id that does not exist', () => {
     assert.throws(() => setTargetEnabled(makeConfig(), 'peer-9', false), /Unknown local model/);
+  });
+});
+
+describe('AI gateway', () => {
+  const env = { DATA_DIR: mkdtempSync(join(tmpdir(), 'trail-gateway-')), LOCAL_LLM_PRIMARY_URL: 'http://a/v1', LOCAL_LLM_PEER_URLS: 'http://b/v1' };
+  const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+
+  it('stays out of the pool without a key', () => {
+    assert.deepEqual(localTargets(loadConfig(env)).map((t) => t.id), ['primary', 'peer-1']);
+  });
+
+  it('gets its key, which no other server or status answer sees', async () => {
+    const cfg = loadConfig({ ...env, LOCAL_LLM_GATEWAY_API_KEY: ' secret-key ' });
+    const targets = localTargets(cfg);
+    assert.equal(targets[2].id, 'gateway');
+    assert.equal(targets[2].baseUrl, 'https://ai.aldervall.se/v1');
+    assert.equal(targets[2].model, 'gemma12b');
+    assert.ok(!JSON.stringify(targets).includes('secret-key'));
+    const seen = new Map();
+    for (let i = 0; i < 3; i += 1) {
+      await callLocalChat({ prompt: 'hi', config: cfg, fetchImpl: async (url, init) => (seen.set(url, init.headers.Authorization), ok()) });
+    }
+    assert.deepEqual(Object.fromEntries(seen), {
+      'http://a/v1/chat/completions': undefined,
+      'http://b/v1/chat/completions': undefined,
+      'https://ai.aldervall.se/v1/chat/completions': 'Bearer secret-key',
+    });
+  });
+
+  it('can be switched off, and fails over when it refuses the key', async () => {
+    const cfg = loadConfig({ ...env, LOCAL_LLM_GATEWAY_API_KEY: 'k' });
+    const fetchImpl = async (url) => url.startsWith('https://ai.') ? new Response('{"error":{"message":"Invalid API key provided."}}', { status: 401 }) : ok();
+    for (let i = 0; i < 3; i += 1) assert.equal((await callLocalChat({ prompt: 'hi', config: cfg, fetchImpl })).result, 'ok');
+    setTargetEnabled(cfg, 'gateway', false);
+    assert.equal(localTargets(cfg)[2].enabled, false);
+  });
+
+  it('works as a slide studio provider with its key', async () => {
+    const preset = PROVIDER_PRESETS['aldervall-gateway'];
+    let call;
+    const text = await callAiModel(
+      { provider_type: 'aldervall-gateway', base_url: preset.defaultBaseUrl, model: preset.defaultModel }, 'k',
+      { systemPrompt: 's', userPrompt: 'u' }, async (url, init) => ((call = { url, auth: init.headers.Authorization }), ok()),
+    );
+    assert.equal(text, 'ok');
+    assert.deepEqual(call, { url: 'https://ai.aldervall.se/v1/chat/completions', auth: 'Bearer k' });
   });
 });

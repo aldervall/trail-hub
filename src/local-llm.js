@@ -1,7 +1,7 @@
 /**
- * Local OpenAI-compatible chat chain. The primary (NVIDIA Ollama) answers
- * ordinary requests; the Lemonade box takes over when it is unreachable or
- * returns a bad structured answer. Both are self-hosted, so no API key is sent.
+ * Local OpenAI-compatible chat pool. Calls rotate over the primary, its peers
+ * and the optional gateway, and fail over inside the pool. Only a target with
+ * its own apiKey (the gateway) gets an Authorization header.
  */
 
 import { traceCall } from './llm-trace.js';
@@ -84,13 +84,14 @@ let turn = 0;
 const chatConfig = (config) => config?.ai?.localChat || DEFAULT_CHAT;
 const isTarget = (t) => Boolean(t?.baseUrl && t?.model);
 
-/** The primary and its peers, each with a stable id: `primary`, `peer-1`, `peer-2`, … */
+/** The primary, its peers and the optional gateway, each with a stable id: `primary`, `peer-1`, …, `gateway`. */
 function poolOf(config) {
   const cfg = chatConfig(config);
   const peers = Array.isArray(cfg.peers) ? cfg.peers : [];
   return [
     { ...cfg.primary, id: 'primary', role: 'primary' },
     ...peers.map((p, i) => ({ ...p, id: `peer-${i + 1}`, role: 'peer' })),
+    { ...cfg.gateway, id: 'gateway', role: 'gateway' },
   ].filter(isTarget);
 }
 
@@ -235,7 +236,10 @@ export async function callLocalChat({
       const r = await fetchImpl(endpoint, {
         method: 'POST',
         signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(target.apiKey ? { Authorization: `Bearer ${target.apiKey}` } : {}),
+        },
         body: JSON.stringify(payload),
       });
       const data = await r.json().catch(() => ({}));
