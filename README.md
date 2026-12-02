@@ -163,6 +163,11 @@ CURATION_MAX_AUTO_PER_PASS=10       # auto edits per project per pass
 CURATION_MAX_LINKS_PER_PASS=20      # auto links per project per pass
 ```
 
+Admins can turn the memory and GitHub checks on or off, and set how often each
+runs, in **Memories & skills → AI suggestions**. That choice covers the whole hub
+and wins over `CURATION_INTERVAL_MS` and `GITHUB_SWEEP_INTERVAL_MS`. Every check
+that is on also runs when the hub starts.
+
 Every automatic change is recorded in the activity feed and can be undone from
 the web UI. The effective settings are shown in the **Local AI** status line and
 at `GET /api/v1/workspaces/:slug/curation/status`.
@@ -205,7 +210,7 @@ GITHUB_MAX_AUTO_ISSUES_PER_PR=2   # issues from one PR review
 GITHUB_MAX_ISSUES_PER_DAY=2       # issues per repo per day
 GITHUB_MAX_PRS_PER_PASS=3         # PRs reviewed per worker pass
 GITHUB_SWEEP_FILES_PER_PASS=5     # files audited per swept repo
-GITHUB_SWEEP_INTERVAL_MS=3600000  # 1h; min 60000
+GITHUB_SWEEP_INTERVAL_MS=3600000  # 1h between GitHub checks (PRs, files, fixes); min 60000
 GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
 GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
 GITHUB_MAX_FIXES_PER_PASS=3       # issues attempted per worker pass

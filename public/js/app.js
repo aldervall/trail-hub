@@ -1826,6 +1826,12 @@ const AI_SUGGESTION_LABELS = {
   link: 'Link related',
 };
 
+const AI_INTERVALS = [15, 30, 60, 180, 360, 720, 1440, 10080];
+const intervalLabel = (m) => {
+  const [n, unit] = m % 1440 === 0 ? [m / 1440, 'day'] : m % 60 === 0 ? [m / 60, 'hour'] : [m, 'minute'];
+  return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
+};
+
 function openAiSuggestionsModal() {
   const slug = state.activeWorkspace?.slug;
   if (!slug) return;
@@ -1841,6 +1847,10 @@ function openAiSuggestionsModal() {
        <section class="stack sm">
          <h4>To review <span id="aiReviewCount" class="muted"></span></h4>
          <div id="aiSuggestions" class="stack sm"></div>
+       </section>
+       <section class="stack sm">
+         <div><h4>Automatic checks</h4><p class="muted sm">These apply to every project.</p></div>
+         <div id="aiSchedules" class="ai-models"></div>
        </section>
        <section class="stack sm">
          <div class="row between"><h4>AI models</h4><div id="aiAllSwitch"></div></div>
@@ -1862,6 +1872,7 @@ function openAiSuggestionsModal() {
       const runBtn = root.querySelector('#runAiBtn');
       const targetsEl = root.querySelector('#aiTargets');
       const allEl = root.querySelector('#aiAllSwitch');
+      const schedulesEl = root.querySelector('#aiSchedules');
       let running = false;
       let paused = true;
 
@@ -1899,6 +1910,69 @@ function openAiSuggestionsModal() {
         });
       }
 
+      // Two schedules for the whole hub: memories and GitHub. Admins change them; others just see them.
+      function renderSchedules(schedules) {
+        const isAdmin = state.user?.role === 'admin';
+        const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+        const note = (s, missing) => {
+          if (!s.available) return missing;
+          if (!s.enabled) return 'Off. Nothing runs on its own.';
+          if (paused) return 'Waiting: all AI models are off.';
+          if (!s.nextRunAt) return 'Running soon';
+          return `Next: ${Date.parse(s.nextRunAt) <= Date.now() ? 'now' : when(s.nextRunAt)}${s.lastRunAt ? ` · Last: ${when(s.lastRunAt)}` : ''}`;
+        };
+        schedulesEl.innerHTML = [
+          ['memory', 'Improve memories', 'Turned off on this server.'],
+          ['github', 'Check GitHub repos', 'GitHub is not set up on this server.'],
+        ]
+          .filter(([id]) => schedules?.[id])
+          .map(([id, name, missing]) => {
+            const s = schedules[id];
+            const minutes = Math.round(s.intervalMs / 60000);
+            const choices = [...new Set([...AI_INTERVALS, minutes])].sort((a, b) => a - b);
+            const canEdit = isAdmin && s.available;
+            return `<div class="ai-model ai-schedule">
+              <span class="grow"><b>${name}</b><small>${esc(note(s, missing))}</small></span>
+              ${
+                canEdit
+                  ? `<select class="input" aria-label="How often: ${name}" data-schedule="${id}"${s.enabled ? '' : ' disabled'}>${choices
+                      .map((m) => `<option value="${m}"${m === minutes ? ' selected' : ''}>${intervalLabel(m)}</option>`)
+                      .join('')}</select>
+                    <button class="switch" type="button" role="switch" aria-checked="${s.enabled}" aria-label="${name}" data-schedule-switch="${id}"></button>`
+                  : s.available && s.enabled
+                    ? `<span class="muted sm">${intervalLabel(minutes)}</span>`
+                    : ''
+              }
+            </div>`;
+          })
+          .join('');
+        const save = async (el, body, focus) => {
+          el.disabled = true;
+          try {
+            await api(`${base}/schedule`, { method: 'POST', body });
+            toast('Schedule saved');
+          } catch (err) {
+            toast(err.message);
+          }
+          await render().catch((err) => toast(err.message));
+          root.querySelector(focus)?.focus();
+        };
+        schedulesEl.querySelectorAll('[data-schedule]').forEach((el) =>
+          el.addEventListener('change', () =>
+            save(el, { target: el.dataset.schedule, interval_minutes: Number(el.value) }, `[data-schedule="${el.dataset.schedule}"]`),
+          ),
+        );
+        schedulesEl.querySelectorAll('[data-schedule-switch]').forEach((el) =>
+          el.addEventListener('click', () =>
+            save(
+              el,
+              { target: el.dataset.scheduleSwitch, enabled: el.getAttribute('aria-checked') !== 'true' },
+              `[data-schedule-switch="${el.dataset.scheduleSwitch}"]`,
+            ),
+          ),
+        );
+      }
+
       async function render() {
         const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
           api(`${base}/suggestions`),
@@ -1910,6 +1984,7 @@ function openAiSuggestionsModal() {
         const targets = status.chat.targets || [];
         paused = Boolean(worker.chatPaused);
         renderTargets(targets);
+        renderSchedules(worker.schedules);
         runBtn.disabled = running || paused;
 
         const failed = worker.consecutiveFailures || 0;
@@ -1923,7 +1998,6 @@ function openAiSuggestionsModal() {
 
         const gh = status.github;
         const settings = [
-          ['Automatic checks', status.curation.enabled ? `Every ${Math.round(status.curation.intervalMs / 60000)} min` : 'Off'],
           ['Search model', status.embeddings.enabled ? status.embeddings.model : 'Off'],
         ];
         if (status.curation.enabled) {
@@ -1935,7 +2009,7 @@ function openAiSuggestionsModal() {
         }
         if (gh?.enabled) {
           settings.push(
-            ['GitHub file checks', `${gh.sweepFilesPerPass} files every ${Math.round(gh.sweepIntervalMs / 60000)} min`],
+            ['Files read per GitHub check', gh.sweepFilesPerPass],
             ['Pull requests per check', gh.maxPRsPerPass],
             ['Most GitHub fixes per day', gh.maxFixesPerDay],
           );

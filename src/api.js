@@ -33,6 +33,7 @@ import {
   updateLearning,
 } from './memory.js';
 import { allTargetsOff, localTargets } from './local-llm.js';
+import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
@@ -1096,6 +1097,24 @@ export async function handleApiRequest(
         db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), ws.id, user.id, 'local_ai_switch', targetId, `${body.enabled ? 'Switched on' : 'Switched off'} local AI: ${targetId}`, nowIso());
         return sendJson(res, 200, { targets, paused: allTargetsOff(config) });
+      }
+
+      // How often the local AI checks memories and GitHub, for the whole hub. Admins only.
+      if (sub === '/curation/schedule' && method === 'POST') {
+        if (user.role !== 'admin') return sendJson(res, 403, { error: 'Only an admin can change how often the AI works' });
+        const body = await readJsonBody(req);
+        const id = String(body.target || '');
+        let schedules;
+        try {
+          schedules = saveAiSchedule(db, config, id, { enabled: body.enabled, intervalMinutes: body.interval_minutes }, user);
+        } catch (err) {
+          return sendJson(res, err.status || 500, { error: err.message });
+        }
+        improvements?.reschedule?.();
+        const s = schedules[id];
+        db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(randomUUID(), ws.id, user.id, 'local_ai_schedule', id, `Local AI ${id} checks: ${s.enabled ? `every ${Math.round(s.intervalMs / 60_000)} min` : 'off'}`, nowIso());
+        return sendJson(res, 200, { schedules: improvements?.status?.().schedules || schedules });
       }
 
       if (sub === '/curation/run' && method === 'POST') {

@@ -660,6 +660,7 @@ button.chat-change-item:hover { border-color: var(--cyan); background: rgba(6, 1
 .ai-model b, .ai-model small { display: block; overflow-wrap: anywhere; }
 .ai-model b { font-weight: 600; }
 .ai-model small { color: var(--muted); font-size: 13px; }
+.ai-schedule .input { width: auto; }
 .switch {
   position: relative; width: 44px; height: 24px; flex-shrink: 0; padding: 0; cursor: pointer;
   border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-2);
@@ -677,7 +678,7 @@ button.chat-change-item:hover { border-color: var(--cyan); background: rgba(6, 1
 .ai-settings div { display: flex; justify-content: space-between; gap: var(--space-4); padding: var(--space-1) 0; }
 .ai-settings dt { color: var(--muted); }
 .ai-settings dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
-@media (max-width: 560px) { .ai-run { flex-direction: column; align-items: stretch; } }
+@media (max-width: 560px) { .ai-schedule { flex-wrap: wrap; } .ai-schedule .grow { flex-basis: 100%; } .ai-run { flex-direction: column; align-items: stretch; } }
 
 .toast {
   position: fixed; bottom: 18px; right: 20px; z-index: 60;
