@@ -694,3 +694,7 @@ a:focus-visible {
 .rs-log time { flex: none; color: #8b949e; font-size: 10.5px; font-variant-numeric: tabular-nums; }
 /* The point the connector line starts from (the left edge of the live row). */
 .rs-log .rs-mark { position: absolute; left: -4px; top: 9px; width: 6px; height: 6px; border-radius: 50%; background: #38bdf8; box-shadow: 0 0 6px rgba(56, 189, 248, 0.8); }
+
+/* Inside the hub, which already shows the name and the project menu */
+.embed .tv-brand,
+.embed .tv-project-picker { display: none; }

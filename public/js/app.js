@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261129k';
+import { MemoryGraphView } from './graph.js?v=20261203b';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -229,6 +229,7 @@ async function switchProject(slug) {
   state.activeDeck = null;
   state.activeSlideIndex = 0;
   renderShell();
+  renderGraphMode();
   syncTvWorkspaceSelect();
   rememberPlace();
   connectLiveStream();
@@ -245,6 +246,7 @@ function showPanel(tab) {
 function switchTab(tab) {
   closeSidebar();
   showPanel(tab);
+  renderGraphMode();
   rememberPlace();
   if (tab === 'graph' && state.graphView) {
     requestAnimationFrame(() => state.graphView.resize());
@@ -325,10 +327,11 @@ const ACTIONS = {
     label: () => (state.graphView?.frozen ? 'Resume movement' : 'Freeze movement'),
     icon: 'pause',
     page: 'graph',
+    when: () => !showsTv(),
     run: () => state.graphView.setFrozen(!state.graphView.frozen),
   },
-  'graph.fit': { label: 'Fit graph to screen', icon: 'search', page: 'graph', run: () => state.graphView.fitToScreen() },
-  'tv.map': { label: 'Open TV map', icon: 'tv', page: 'graph', run: () => setTvMode(true) },
+  'graph.fit': { label: 'Fit graph to screen', icon: 'search', page: 'graph', when: () => !showsTv(), run: () => state.graphView.fitToScreen() },
+  'tv.map': { label: 'Open TV view full size', icon: 'tv', run: () => window.open(tvUrl(), '_blank', 'noopener') },
   'tv.link': { label: 'Copy TV link', icon: 'link', run: () => openCopyTvLinkModal() },
   'tv.pair': { label: 'Pair a TV', icon: 'tv', run: () => openPairTvModal() },
   'brand.save': { label: 'Save brand kit', icon: 'save', page: 'brand', when: hasProject, run: saveBrand },
@@ -1038,7 +1041,10 @@ function initGraphView() {
   const tooltip = $('graphTooltip');
 
   state.graphView = new MemoryGraphView($('graphCanvas'), {
-    onSelect: (node, neighbors) => renderInspector(node, neighbors),
+    onSelect: (node, neighbors) => {
+      renderInspector(node, neighbors);
+      syncDetails(node);
+    },
     onHover: (node, pos) => {
       if (!node) {
         tooltip.hidden = true;
@@ -1142,6 +1148,87 @@ function initGraphView() {
   });
 }
 
+// ---------------- TV VIEW ON THE GRAPH PAGE ----------------
+// Shows the real /tv page, so the web and the TV always look the same.
+
+let graphMode = '';
+let tvFrameUrl = '';
+try {
+  graphMode = localStorage.getItem('trail_graph_view') || '';
+} catch {
+  /* ignore */
+}
+// The TV view needs width; phones start in Explore.
+if (!['tv', 'explore'].includes(graphMode)) graphMode = window.innerWidth > 900 ? 'tv' : 'explore';
+
+function showsTv() {
+  return graphMode === 'tv';
+}
+
+const tvUrl = (embed = false) =>
+  `/tv${embed ? '?embed=1' : ''}#w=${encodeURIComponent($('graphAllWs').checked ? 'all' : state.activeWorkspace?.slug || 'all')}`;
+
+/** Runs the TV page only while it is on screen. */
+function renderGraphMode() {
+  const on = showsTv() && state.activeTab === 'graph' && !state.tvMode;
+  const url = on ? tvUrl(true) : '';
+  $('tab-graph').classList.toggle('tv-view', showsTv());
+  document.querySelectorAll('[data-graph-view]').forEach((b) => {
+    const current = b.dataset.graphView === graphMode;
+    b.classList.toggle('active', current);
+    b.setAttribute('aria-pressed', String(current));
+  });
+  if (url !== tvFrameUrl) {
+    tvFrameUrl = url;
+    syncDetails(null);
+    // A new frame each time: changing only the part after # would not reload the page.
+    const frame = $('tvFrame').cloneNode(false);
+    frame.removeAttribute('src');
+    frame.hidden = !url;
+    if (url) frame.src = url;
+    $('tvFrame').replaceWith(frame);
+  }
+  if (state.graphView) state.graphView.paused = on || state.activeTab !== 'graph';
+}
+
+function setGraphMode(mode) {
+  graphMode = mode;
+  try {
+    localStorage.setItem('trail_graph_view', mode);
+  } catch {
+    /* ignore */
+  }
+  renderGraphMode();
+  renderShell();
+  if (mode === 'explore') requestAnimationFrame(() => state.graphView?.resize());
+}
+
+/** In the TV view the details panel only takes space while something is selected. */
+function syncDetails(node) {
+  $('tab-graph').classList.toggle('has-details', Boolean(node));
+  document.querySelectorAll('.details-close').forEach((b) => b.remove());
+  if (!node || !showsTv()) return;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'btn sm details-close';
+  close.textContent = 'Close details';
+  close.addEventListener('click', () => syncDetails(null));
+  $('graphInspector').prepend(close);
+}
+
+document.querySelectorAll('[data-graph-view]').forEach((b) => b.addEventListener('click', () => setGraphMode(b.dataset.graphView)));
+
+window.addEventListener('message', (e) => {
+  if (e.origin !== window.location.origin || e.source !== $('tvFrame').contentWindow) return;
+  const { type, id } = e.data || {};
+  if (type === 'trail-find') openPalette();
+  if (type === 'trail-signed-out') window.location.reload();
+  if (type === 'trail-failed') toast('The TV view could not load. Use Explore for now.');
+  if (type !== 'trail-select') return;
+  if (id && state.graphView.nodeMap.has(id)) state.graphView.focusNode(id);
+  else syncDetails(null);
+});
+
 async function loadGraph() {
   const allWs = $('graphAllWs').checked;
   const tags = $('graphShowTags').checked ? '1' : '0';
@@ -1158,6 +1245,8 @@ async function loadGraph() {
   }
   state.graphView.setTvDisplayMode(state.tvMode);
   state.graphView.setData(data);
+  if (tvFrameUrl && !$('tvFrame').hidden) $('tvFrame').contentWindow.postMessage({ type: 'trail-reload' }, window.location.origin);
+  renderGraphMode();
   if (state.tvMode) {
     state.graphView.setLayout('constellation');
     $('layoutConstellationBtn')?.classList.add('active');
@@ -1342,6 +1431,7 @@ function connectLiveStream() {
 
 function setTvMode(enabled) {
   state.tvMode = Boolean(enabled);
+  renderGraphMode();
   document.body.classList.toggle('tv-mode', state.tvMode);
   $('tvHud').hidden = !state.tvMode;
   if (state.graphView) {

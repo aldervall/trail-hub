@@ -1941,6 +1941,10 @@ export class MemoryGraphView {
 
   startLoop() {
     const tick = () => {
+      if (this.paused) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
       this.tickCount++;
       const nowMs = performance.now();
       // TV boxes are slow: cap animation at ~30 frames/s and draw only when something changed.
