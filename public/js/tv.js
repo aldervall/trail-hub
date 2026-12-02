@@ -1,8 +1,13 @@
-import { MemoryGraphView } from './graph.js?v=20261130i';
+import { MemoryGraphView } from './graph.js?v=20261203b';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';
+
+// Inside the hub's graph page the hub picks the project and shows the details.
+const EMBED = new URLSearchParams(window.location.search).get('embed') === '1' && window.parent !== window;
+const tellHub = (message) => window.parent.postMessage(message, window.location.origin);
+document.documentElement.classList.toggle('embed', EMBED);
 
 const state = {
   workspaces: [],
@@ -158,7 +163,7 @@ async function exchangeHashTokenIfPresent() {
   const params = new URLSearchParams(hash);
   const token = params.get('token');
   const w = params.get('w');
-  if (w) {
+  if (w && !EMBED) {
     try {
       localStorage.setItem(STORAGE_KEY_WS, w);
     } catch {
@@ -935,7 +940,9 @@ async function startLiveMap() {
     state.graphView = new MemoryGraphView($('tvGraphCanvas'), {
       onSelect: (node) => {
         // focusNode() reports back through onSelect: do not focus again from inside it (stack overflow).
-        if (!node || focusing) return;
+        if (focusing) return;
+        if (EMBED) tellHub({ type: 'trail-select', id: node?.id || null });
+        if (!node) return;
         focusing = true;
         try {
           state.graphView.focusNode(node.id);
@@ -1057,10 +1064,23 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+if (EMBED) {
+  window.addEventListener('message', (e) => {
+    if (e.source !== window.parent || e.origin !== window.location.origin) return;
+    if (e.data?.type === 'trail-reload' && state.graphView) loadGraph().catch(() => {});
+  });
+  window.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k') return;
+    e.preventDefault();
+    tellHub({ type: 'trail-find' });
+  });
+}
+
 async function boot() {
   await exchangeHashTokenIfPresent();
   const status = await api('/api/v1/auth/status');
   if (!status.authenticated) {
+    if (EMBED) return tellHub({ type: 'trail-signed-out' });
     await startPairingFlow(status.oidc);
     return;
   }
@@ -1069,5 +1089,6 @@ async function boot() {
 
 boot().catch((err) => {
   console.error(err);
+  if (EMBED) return tellHub({ type: 'trail-failed' });
   startPairingFlow();
 });

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Trail Hub — Team Memory, Graph, Brand & Slides</title>
-  <link rel="stylesheet" href="/style.css?v=20261203a" />
+  <link rel="stylesheet" href="/style.css?v=20261203c" />
 </head>
 <body>
   <!-- Auth / First-Run Gate -->
@@ -70,6 +70,11 @@
       <!-- TAB 1: MEMORY GRAPH -->
       <section id="tab-graph" class="tab-panel active">
         <div class="graph-toolbar">
+          <div class="segmented" role="group" aria-label="Graph view">
+            <button class="seg-btn" type="button" data-graph-view="tv">TV view</button>
+            <button class="seg-btn" type="button" data-graph-view="explore">Explore</button>
+          </div>
+          <label class="toggle-chip"><input id="graphAllWs" type="checkbox" /><span>All projects</span></label>
           <input id="graphSearch" type="search" class="input" aria-label="Search the graph" placeholder="Search memories, repos, tags" />
           <button id="graphFilterBtn" class="btn" type="button" aria-haspopup="dialog" aria-expanded="false">Filter <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
           <div class="segmented" role="group" aria-label="Graph layout">
@@ -93,12 +98,12 @@
           </div>
           <div class="menu-divider"></div>
           <label class="toggle-chip"><input id="graphShowTags" type="checkbox" checked /><span>Tags</span></label>
-          <label class="toggle-chip"><input id="graphAllWs" type="checkbox" /><span>All projects</span></label>
         </div>
 
         <div class="graph-stage">
           <div class="graph-canvas-wrap" id="graphCanvasWrap">
             <canvas id="graphCanvas"></canvas>
+            <iframe id="tvFrame" class="tv-frame" title="Live TV view" hidden></iframe>
             <div id="graphTooltip" class="graph-tooltip" hidden></div>
             <div class="graph-zoom-controls">
               <button id="graphZoomIn" aria-label="Zoom in" class="btn ghost xs" title="Zoom in">+</button>
@@ -550,6 +555,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261203a"></script>
+  <script type="module" src="/js/app.js?v=20261203c"></script>
 </body>
 </html>
