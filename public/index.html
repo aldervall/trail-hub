@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Trail Hub — Team Memory, Graph, Brand & Slides</title>
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/style.css?v=20261202d" />
 </head>
 <body>
   <!-- Auth / First-Run Gate -->
@@ -49,53 +49,40 @@
 
   <!-- Main Application Shell -->
   <div id="appShell" class="app-shell" hidden>
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand-title">
-          <span class="dot"></span>
-          <span>Trail Hub</span>
-        </div>
-        <div class="ws-picker">
-          <select id="workspaceSelect" aria-label="Active workspace"></select>
-          <button id="newWorkspaceBtn" class="btn ghost sm" title="Create workspace">+ Project</button>
-        </div>
-      </div>
+    <aside class="sidebar" id="sidebar" aria-label="Main menu">
+      <div class="brand-title"><span class="dot"></span><span>Trail Hub</span></div>
+      <button id="projectBtn" class="side-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Switch or manage project"></button>
+      <button id="findBtn" class="side-btn find" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span class="grow">Find anything</span><kbd>Ctrl K</kbd></button>
+      <nav id="navPages" class="nav-pages" aria-label="Pages"></nav>
+      <button id="accountBtn" class="side-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Your account"></button>
+    </aside>
+    <div id="sidebarShade" class="sidebar-shade"></div>
 
-      <nav class="nav-tabs" role="tablist">
-        <button class="nav-tab active" data-tab="graph">Memory Graph</button>
-        <button class="nav-tab" data-tab="memories">Memories & Skills</button>
-        <button class="nav-tab" data-tab="brand">Brand Kit</button>
-        <button class="nav-tab" data-tab="slides">Slide Studio</button>
-        <button class="nav-tab" data-tab="integrations">GitHub & Tools</button>
-        <button class="nav-tab" data-tab="connect">Connect & Access</button>
-      </nav>
-
-      <div class="topbar-right">
-        <button id="pairTvBtn" class="btn ghost sm" title="Authorize a TV Live Map display">Pair TV</button>
-        <span id="userBadge" class="user-badge"></span>
-        <button id="logoutBtn" class="btn ghost sm">Sign out</button>
-      </div>
+    <div class="workspace">
+    <header class="page-head">
+      <button id="sidebarBtn" class="btn ghost icon-btn" type="button" aria-label="Open menu"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <div class="page-title"><h1 id="pageTitle"></h1><p id="pageHint" class="muted"></p></div>
+      <button id="pageMore" class="btn" type="button" aria-haspopup="menu" aria-expanded="false">More <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+      <button id="pagePrimary" class="btn primary" type="button" hidden></button>
     </header>
-
-    <!-- Which project the active tab changes: always visible under the menu -->
-    <div id="projectContext" class="project-context" aria-live="polite"></div>
 
     <main class="main">
       <!-- TAB 1: MEMORY GRAPH -->
       <section id="tab-graph" class="tab-panel active">
         <div class="graph-toolbar">
-          <div class="toolbar-group">
-            <input id="graphSearch" type="search" class="input sm" placeholder="Search memories, repos, tags…" />
-            <label class="toggle-chip">
-              <input id="graphAllWs" type="checkbox" />
-              <span>All projects</span>
-            </label>
-            <label class="toggle-chip">
-              <input id="graphShowTags" type="checkbox" checked />
-              <span>Tags</span>
-            </label>
+          <input id="graphSearch" type="search" class="input" aria-label="Search the graph" placeholder="Search memories, repos, tags" />
+          <button id="graphFilterBtn" class="btn" type="button" aria-haspopup="dialog" aria-expanded="false">Filter <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+          <div class="segmented" role="group" aria-label="Graph layout">
+            <button id="layoutConstellationBtn" class="seg-btn active" data-layout="constellation">Constellation</button>
+            <button id="layoutOrbitBtn" class="seg-btn" data-layout="orbit">Orbit</button>
           </div>
-          <div class="toolbar-group filter-chips" id="graphTypeFilters">
+          <span class="spacer"></span>
+          <span id="graphStats" class="muted sm">0 nodes</span>
+          <span id="liveStatusPill" class="live-pill" title="Live agent activity"><span class="live-dot"></span><span id="liveStatusText">Live</span></span>
+        </div>
+        <div id="graphFilterPanel" class="menu-pop filter-panel" role="dialog" aria-label="Graph filters" hidden>
+          <div class="menu-heading">Show</div>
+          <div class="filter-chips" id="graphTypeFilters">
             <button class="chip active" data-type="workspace"><i class="sw sw-workspace"></i>Project</button>
             <button class="chip active" data-type="repo"><i class="sw sw-repo"></i>Repo</button>
             <button class="chip active" data-type="rule"><i class="sw sw-rule"></i>Rule</button>
@@ -104,18 +91,9 @@
             <button class="chip active" data-type="brand"><i class="sw sw-brand"></i>Brand</button>
             <button class="chip active" data-type="deck"><i class="sw sw-deck"></i>Deck</button>
           </div>
-          <div class="toolbar-group">
-            <span id="liveStatusPill" class="live-pill" title="Live MCP memory stream"><span class="live-dot"></span><span id="liveStatusText">Live</span></span>
-            <span id="graphStats" class="muted sm">0 nodes</span>
-            <div class="segmented" role="group" aria-label="Graph layout">
-              <button id="layoutConstellationBtn" class="seg-btn active" data-layout="constellation">Constellation</button>
-              <button id="layoutOrbitBtn" class="seg-btn" data-layout="orbit">Orbit</button>
-            </div>
-            <button id="graphFreezeBtn" class="btn ghost sm">Freeze</button>
-            <button id="graphTvBtn" class="btn ghost sm" title="Open full-screen TV Live Map">TV Map</button>
-            <button id="graphCopyTvBtn" class="btn ghost sm" title="Copy shareable TV Live Map link">Copy TV Link</button>
-            <button id="graphAddMemBtn" class="btn primary sm">+ Memory</button>
-          </div>
+          <div class="menu-divider"></div>
+          <label class="toggle-chip"><input id="graphShowTags" type="checkbox" checked /><span>Tags</span></label>
+          <label class="toggle-chip"><input id="graphAllWs" type="checkbox" /><span>All projects</span></label>
         </div>
 
         <div class="graph-stage">
@@ -123,9 +101,9 @@
             <canvas id="graphCanvas"></canvas>
             <div id="graphTooltip" class="graph-tooltip" hidden></div>
             <div class="graph-zoom-controls">
-              <button id="graphZoomIn" class="btn ghost xs" title="Zoom in">+</button>
-              <button id="graphZoomOut" class="btn ghost xs" title="Zoom out">−</button>
-              <button id="graphResetBtn" class="btn ghost xs" title="Fit graph to screen">Fit</button>
+              <button id="graphZoomIn" aria-label="Zoom in" class="btn ghost xs" title="Zoom in">+</button>
+              <button id="graphZoomOut" aria-label="Zoom out" class="btn ghost xs" title="Zoom out">−</button>
+              <button data-action="graph.fit" class="btn ghost xs" title="Fit graph to screen">Fit</button>
             </div>
             <div class="graph-legend">
               <span><b>Drag</b> node or pan</span>
@@ -185,36 +163,22 @@
 
       <!-- TAB 2: MEMORIES & SKILLS -->
       <section id="tab-memories" class="tab-panel">
-        <div class="panel-header">
-          <div>
-            <h2>Memories, Rules & Skills</h2>
-            <p class="muted">Shared team knowledge retrieved by your coding agents via <code>get_context</code>.</p>
-          </div>
-          <div class="row gap-sm">
-            <input id="memSearch" type="search" class="input sm" placeholder="Filter memories…" />
-            <select id="memKindFilter" class="input sm">
-              <option value="all">All kinds</option>
-              <option value="learning">Learnings</option>
-              <option value="rule">Always-Follow Rules</option>
-              <option value="skill">Skills</option>
-            </select>
-            <button id="aiSuggestionsBtn" class="btn">✨ AI suggestions</button>
-            <button id="newMemBtn" class="btn primary">+ New Memory</button>
-          </div>
+        <div class="panel-tools">
+          <input id="memSearch" type="search" class="input" aria-label="Search memories" placeholder="Search memories" />
+          <select id="memKindFilter" class="input" aria-label="Kind of memory">
+            <option value="all">All kinds</option>
+            <option value="learning">Learnings</option>
+            <option value="rule">Always-follow rules</option>
+            <option value="skill">Skills</option>
+          </select>
+          <span class="spacer"></span>
+          <button data-action="memory.suggest" class="btn">AI suggestions</button>
         </div>
         <div id="memoriesList" class="card-grid"></div>
       </section>
 
       <!-- TAB 3: BRAND KIT -->
       <section id="tab-brand" class="tab-panel">
-        <div class="panel-header">
-          <div>
-            <h2>Project Brand Kit</h2>
-            <p class="muted">Exposed to agents via <code>get_brand</code> and applied live to Slide Studio decks.</p>
-          </div>
-          <button id="saveBrandBtn" class="btn primary">Save Brand Kit</button>
-        </div>
-
         <div class="brand-grid">
           <div class="card stack span-2 prepared-card">
             <div class="row between" style="flex-wrap:wrap;gap:10px">
@@ -223,10 +187,8 @@
                 <p class="muted sm">Always ready for this project — styled live from your Brand Kit and populated from your workspace memories.</p>
               </div>
               <div class="row gap-xs">
-                <button id="brandSyncPreparedBtn" class="btn ghost sm">Sync from Brand & Memories</button>
-                <button id="brandPresentBtn" class="btn ghost sm">Present</button>
-                <button id="brandOpenStudioBtn" class="btn ghost sm">Edit in Slide Studio</button>
-                <a id="brandExportPreparedLink" class="btn primary sm" target="_blank" rel="noopener">Export HTML / PDF</a>
+                <button data-action="brand.edit" class="btn sm">Edit</button>
+                <button data-action="brand.present" class="btn sm">Present</button>
               </div>
             </div>
             <div class="prepared-stage-row">
@@ -314,14 +276,14 @@
             <div class="sidebar-section">
               <div class="row between">
                 <h3>Decks</h3>
-                <button id="newDeckBtn" class="btn primary xs">+ Deck</button>
+                <button data-action="deck.new" class="btn xs">New deck</button>
               </div>
               <div id="decksList" class="stack xs"></div>
             </div>
             <div class="sidebar-section flex-1">
               <div class="row between">
                 <h3>Slides</h3>
-                <button id="addSlideBtn" class="btn ghost xs">+ Slide</button>
+                <button data-action="slide.add" class="btn xs">Add slide</button>
               </div>
               <div id="slideThumbs" class="stack xs"></div>
             </div>
@@ -333,13 +295,7 @@
                 <input id="deckTitleInput" class="input sm deck-title-input" placeholder="Deck Title" />
                 <input id="deckAudienceInput" class="input sm" placeholder="Audience (e.g. Investors, Launch)" />
               </div>
-              <div class="row gap-sm">
-                <button id="syncPreparedDeckBtn" class="btn ghost sm" title="Refresh prepared deck from Brand Kit and memories">Sync Prepared</button>
-                <button id="presentDeckBtn" class="btn ghost sm">Present</button>
-                <a id="exportDeckLink" class="btn ghost sm" target="_blank" rel="noopener">Export HTML / PDF</a>
-                <button id="saveDeckBtn" class="btn primary sm">Save Deck</button>
-                <button id="deleteDeckBtn" class="btn danger sm">Delete</button>
-              </div>
+              <button data-action="deck.present" class="btn sm">Present</button>
             </div>
 
             <div class="stage-wrap">
@@ -351,10 +307,6 @@
               <span id="slideCounter" class="muted sm">0 / 0</span>
               <button id="slideNextBtn" class="btn ghost sm">Next →</button>
               <div class="spacer"></div>
-              <button id="slideMoveUpBtn" class="btn ghost xs">Move ↑</button>
-              <button id="slideMoveDownBtn" class="btn ghost xs">Move ↓</button>
-              <button id="slideDupBtn" class="btn ghost xs">Duplicate</button>
-              <button id="slideDelBtn" class="btn danger xs">Remove Slide</button>
             </div>
           </div>
 
@@ -466,7 +418,7 @@
               <p class="muted sm">For the active workspace. The Trail CLI gets a one-time sign-in command; other agents get an MCP token.</p>
             </div>
             <div class="row gap-sm">
-              <button id="createCliCodeBtn" class="btn primary sm">Sign in Trail CLI</button>
+              <button data-action="device.connect" class="btn sm">Connect with Trail CLI</button>
               <input id="newTokenName" class="input sm flex-1" placeholder="MCP token name, e.g. MacBook Pro" />
               <button id="createTokenBtn" class="btn ghost sm">Create MCP token</button>
             </div>
@@ -481,8 +433,8 @@
             <div id="tokensList" class="stack xs"></div>
           </div>
 
-          <div class="card stack">
-            <h3>Inject into Any Project</h3>
+          <div class="card stack span-2">
+            <h3>Set up a project</h3>
             <p class="muted sm">Configure once per machine (global MCP) or drop <code>.mcp.json</code> + instructions into a repo.</p>
 
             <div class="snippet-block">
@@ -511,17 +463,26 @@
             </div>
           </div>
 
+        </div>
+      </section>
+
+      <section id="tab-ai" class="tab-panel">
+        <div class="connect-grid">
           <div class="card stack span-2">
             <div class="row between">
               <div>
-                <h3>AI Providers & API Keys (Slide Co-Pilot)</h3>
+                <h3>Keys for the slide studio</h3>
                 <p class="muted sm">Connect Anthropic (Claude), Google Gemini, OpenAI, OpenRouter, or your own local GPUStack/Ollama server. Keys are encrypted at rest with AES-256-GCM and scoped to your team or active project.</p>
               </div>
-              <button id="connectAddAiKeyBtn" class="btn primary sm" type="button">+ Add AI Provider</button>
             </div>
             <div id="aiProvidersList" class="stack xs"></div>
           </div>
 
+        </div>
+      </section>
+
+      <section id="tab-team" class="tab-panel">
+        <div class="connect-grid">
           <div class="card stack span-2" id="teamAdminCard">
             <div class="row between">
               <div>
@@ -554,16 +515,25 @@
         </div>
       </section>
     </main>
+    </div>
   </div>
 
   <!-- Reusable Modal -->
   <div id="modalBackdrop" class="modal-backdrop" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="row between">
         <h3 id="modalTitle">Modal</h3>
-        <button id="modalCloseBtn" class="btn ghost xs">✕</button>
+        <button id="modalCloseBtn" class="btn ghost xs" aria-label="Close">✕</button>
       </div>
       <div id="modalBody" class="stack sm"></div>
+    </div>
+  </div>
+
+  <!-- Find anything -->
+  <div id="palette" class="modal-backdrop palette" hidden>
+    <div class="palette-card" role="dialog" aria-modal="true" aria-label="Find anything">
+      <input id="paletteInput" class="input" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-label="Find a page, action or project" placeholder="Find a page, action or project" autocomplete="off" />
+      <div id="paletteList" class="palette-list" role="listbox"></div>
     </div>
   </div>
 
@@ -578,8 +548,8 @@
     </div>
   </div>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261129l"></script>
+  <script type="module" src="/js/app.js?v=20261202d"></script>
 </body>
 </html>
