@@ -23,7 +23,7 @@ function safeClientSvg(raw) {
   return m[0]
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/(?:href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
 }
 
@@ -64,28 +64,6 @@ export function renderSlideCanvas(container, slide, brand, { workspaceName = '',
       <h1 class="sp-h1" style="font-family:${hFont}">${esc(slide.title)}</h1>
       ${slide.subtitle ? `<p class="sp-sub">${esc(slide.subtitle)}</p>` : ''}
       ${brand?.website ? `<div style="margin-top:12px;font-size:13px;font-weight:600;color:${accent}">${esc(brand.website)}</div>` : ''}
-    `;
-  } else if (slide.layout === 'metrics') {
-    const cards = (slide.metrics || [])
-      .map(
-        (m) => `
-        <div class="sp-metric" style="background:${surface};border:1px solid ${text}22">
-          <div class="sp-metric-v" style="font-family:${hFont};color:${accent}">${esc(m.value)}</div>
-          <div class="sp-metric-l">${esc(m.label)}</div>
-        </div>`,
-      )
-      .join('');
-    body = `
-      ${slide.eyebrow ? `<div class="sp-eyebrow" style="color:${accent}">${esc(slide.eyebrow)}</div>` : ''}
-      <h2 class="sp-h2" style="font-family:${hFont}">${esc(slide.title)}</h2>
-      ${slide.subtitle ? `<p class="sp-sub">${esc(slide.subtitle)}</p>` : ''}
-      <div class="sp-metrics">${cards}</div>
-    `;
-  } else if (slide.layout === 'quote') {
-    body = `
-      ${slide.eyebrow ? `<div class="sp-eyebrow" style="color:${accent}">${esc(slide.eyebrow)}</div>` : ''}
-      <blockquote class="sp-quote" style="font-family:${hFont};border-left:4px solid ${accent}">“${esc(slide.quote || slide.title)}”</blockquote>
-      ${slide.quoteAuthor ? `<div style="font-size:14px;opacity:0.75;margin-top:6px">— ${esc(slide.quoteAuthor)}</div>` : ''}
     `;
   } else if (slide.layout === 'two-col') {
     const left = (slide.bullets || []).map((b) => `<li>${esc(b)}</li>`).join('');
@@ -141,18 +119,11 @@ export function renderSlideCanvas(container, slide, brand, { workspaceName = '',
       ${slide.eyebrow ? `<div class="sp-eyebrow" style="color:${accent}">${esc(slide.eyebrow)}</div>` : ''}
       <h2 class="sp-h2" style="font-family:${hFont}">${esc(slide.title)}</h2>
       ${slide.subtitle ? `<p class="sp-sub">${esc(slide.subtitle)}</p>` : ''}
-      <ul class="sp-bullets">${list}</ul>
+      <div class="sp-bullets-list">
+        ${list ? `<ul>${list}</ul>` : ''}
+      </div>
     `;
   }
 
-  container.innerHTML = `
-    <div class="sp-head">
-      <div class="row gap-xs">
-        ${brand?.logo_url ? `<img src="${esc(brand.logo_url)}" alt="" />` : ''}
-        <span>${esc(workspaceName)}</span>
-      </div>
-      <span>${String(index + 1).padStart(2, '0')} / ${String(total).padStart(2, '0')}</span>
-    </div>
-    <div class="sp-body">${body}</div>
-  `;
+  container.innerHTML = body;
 }
