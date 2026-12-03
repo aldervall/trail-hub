@@ -8,7 +8,7 @@
  * can always be reverted; everything else waits for a person as a suggestion.
  */
 
-import { aiOptions } from './ai-options.js';
+import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
@@ -810,7 +810,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     let autoApplied = 0;
     let links = 0;
     const errors = [];
-    const rows = workspaces();
+    const rows = workspaces().filter((ws) => projectAiOptions(db, ws.id).memory);
     for (const ws of rows) {
       try {
         const result = await inProject(ws, 'curating memories', () => curateWorkspace(ws));

@@ -479,6 +479,16 @@ export function openDatabase(dbPath) {
       updated_at TEXT NOT NULL
     );
 
+    -- Per-project switches for the local AI ('memory', 'issues'). No row: on.
+    CREATE TABLE IF NOT EXISTS project_ai_options (
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id)
+    );
+
     -- How often the local AI works on its own ('memory', 'github'). No row: server settings.
     CREATE TABLE IF NOT EXISTS local_ai_schedules (
       id TEXT PRIMARY KEY,

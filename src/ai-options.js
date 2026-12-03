@@ -26,3 +26,22 @@ export function saveAiOption(db, config, id, value, user) {
   ).run(id, value, user?.id || null, new Date().toISOString());
   return aiOptions(db, config);
 }
+
+const PROJECT_OPTIONS = ['memory', 'issues'];
+
+/** Per-project switches. On unless turned off; they can only narrow the hub-wide choices. */
+export function projectAiOptions(db, workspaceId) {
+  const off = new Set(db.prepare('SELECT id FROM project_ai_options WHERE workspace_id = ? AND enabled = 0').all(workspaceId).map((r) => r.id));
+  return Object.fromEntries(PROJECT_OPTIONS.map((id) => [id, !off.has(id)]));
+}
+
+export function saveProjectAiOption(db, workspaceId, id, enabled, user) {
+  if (!PROJECT_OPTIONS.includes(id) || typeof enabled !== 'boolean') {
+    throw Object.assign(new Error('Send { "option": "memory" | "issues", "enabled": true | false }'), { status: 400 });
+  }
+  db.prepare(
+    `INSERT INTO project_ai_options (workspace_id, id, enabled, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(workspace_id, id) DO UPDATE SET enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+  ).run(workspaceId, id, enabled ? 1 : 0, user?.id || null, new Date().toISOString());
+  return projectAiOptions(db, workspaceId);
+}
