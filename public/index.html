@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Trail Hub — Team Memory, Graph, Brand & Slides</title>
-  <link rel="stylesheet" href="/style.css?v=20261203f" />
+  <link rel="stylesheet" href="/style.css?v=20261203g" />
 </head>
 <body>
   <!-- Auth / First-Run Gate -->
@@ -177,9 +177,12 @@
             <option value="skill">Skills</option>
           </select>
           <span class="spacer"></span>
-          <button data-action="memory.suggest" class="btn">AI suggestions</button>
+          <button id="aiToggle" class="btn" type="button" aria-expanded="false" aria-controls="aiPanel">AI suggestions</button>
         </div>
-        <div id="memoriesList" class="card-grid"></div>
+        <div class="mem-layout">
+          <div id="memoriesList" class="card-grid"></div>
+          <aside id="aiPanel" class="ai-column" tabindex="-1" aria-label="AI suggestions"></aside>
+        </div>
       </section>
 
       <!-- TAB 3: BRAND KIT -->
@@ -555,6 +558,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261203f"></script>
+  <script type="module" src="/js/app.js?v=20261203g"></script>
 </body>
 </html>
