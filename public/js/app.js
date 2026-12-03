@@ -322,7 +322,16 @@ const ACTIONS = {
   'project.delete': { label: 'Delete project', icon: 'trash', danger: true, when: canManageProject, run: () => openDeleteWorkspaceModal(state.activeWorkspace) },
   'account.logout': { label: 'Sign out', icon: 'exit', run: signOut },
   'memory.new': { label: 'New memory', icon: 'plus', when: hasProject, run: () => openMemoryModal() },
-  'memory.suggest': { label: 'AI suggestions', icon: 'ai', when: hasProject, run: () => openAiSuggestionsModal() },
+  'memory.suggest': {
+    label: 'AI suggestions',
+    icon: 'ai',
+    page: 'memories',
+    when: hasProject,
+    run: () => {
+      showAiPanel(true);
+      $('aiPanel').focus();
+    },
+  },
   'graph.freeze': {
     label: () => (state.graphView?.frozen ? 'Resume movement' : 'Freeze movement'),
     icon: 'pause',
@@ -465,7 +474,10 @@ async function refreshActiveTab() {
   const tab = state.activeTab;
   if (!state.activeWorkspace && !['connect', 'team'].includes(tab)) return;
   if (tab === 'graph') await loadGraph();
-  if (tab === 'memories') await loadMemories();
+  if (tab === 'memories') {
+    mountAiPanel();
+    await loadMemories();
+  }
   if (tab === 'brand') await loadBrand();
   if (tab === 'slides') await loadSlidesTab();
   if (tab === 'integrations') await loadIntegrationsTab();
@@ -1778,23 +1790,31 @@ async function loadMemories() {
           </div>
           <span class="muted xs">${l.repo ? `${esc(l.repo)} · ` : ''}${l.reuse_count}× used</span>
         </div>
-        <h4>${esc(l.title)}</h4>
+        <button class="mem-title" type="button" aria-expanded="false">${esc(l.title)}</button>
         <div class="mem-body">${esc(l.body)}</div>
-        <div class="tag-row">
-          ${l.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join('')}
-          ${l.files.map((f) => `<span class="tag">${esc(f)}</span>`).join('')}
-        </div>
-        <div class="row between">
-          <span class="muted xs">${esc(l.author_name)}</span>
-          <div class="row gap-xs">
-            <button class="btn ghost xs" data-edit-mem="${esc(l.id)}">Edit</button>
-            <button class="btn danger xs" data-del-mem="${esc(l.id)}">Delete</button>
+        <div class="mem-more">
+          <div class="tag-row">
+            ${l.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join('')}
+            ${l.files.map((f) => `<span class="tag">${esc(f)}</span>`).join('')}
+          </div>
+          <div class="row between">
+            <span class="muted xs">${esc(l.author_name)}</span>
+            <div class="row gap-xs">
+              <button class="btn ghost xs" data-edit-mem="${esc(l.id)}">Edit</button>
+              <button class="btn danger xs" data-del-mem="${esc(l.id)}">Delete</button>
+            </div>
           </div>
         </div>
       </article>`;
     })
     .join('');
 
+  list.querySelectorAll('.mem-title').forEach((b) => {
+    b.addEventListener('click', () => {
+      const open = b.closest('.mem-card').classList.toggle('open');
+      b.setAttribute('aria-expanded', String(open));
+    });
+  });
   list.querySelectorAll('[data-edit-mem]').forEach((b) => {
     b.addEventListener('click', () => {
       const item = state.learnings.find((x) => x.id === b.dataset.editMem);
@@ -1832,14 +1852,15 @@ const intervalLabel = (m) => {
   return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
 };
 
-function openAiSuggestionsModal() {
+/** The AI column on the Memories page. Built new each time, so a late answer for another project cannot land in it. */
+function mountAiPanel() {
   const slug = state.activeWorkspace?.slug;
   if (!slug) return;
   const base = `/api/v1/workspaces/${encodeURIComponent(slug)}/curation`;
 
-  openModal(
-    'AI suggestions',
-    `<div class="stack ai-panel">
+  const root = document.createElement('div');
+  root.className = 'stack ai-panel';
+  root.innerHTML = `<h2>AI suggestions</h2>
        <div class="ai-run">
          <p id="aiStatus" class="muted sm" role="status">Loading…</p>
          <button id="runAiBtn" class="btn primary" type="button" disabled>Check now</button>
@@ -1871,376 +1892,382 @@ function openAiSuggestionsModal() {
        <details>
          <summary>Settings</summary>
          <dl id="aiSettings" class="ai-settings"></dl>
-       </details>
-     </div>`,
-    (root) => {
-      const statusEl = root.querySelector('#aiStatus');
-      const listEl = root.querySelector('#aiSuggestions');
-      const autoEl = root.querySelector('#aiAutoApplied');
-      const runBtn = root.querySelector('#runAiBtn');
-      const targetsEl = root.querySelector('#aiTargets');
-      const allEl = root.querySelector('#aiAllSwitch');
-      const schedulesEl = root.querySelector('#aiSchedules');
-      const optionsEl = root.querySelector('#aiOptions');
-      const projectEl = root.querySelector('#aiProject');
-      let running = false;
-      let paused = true;
+       </details>`;
+  $('aiPanel').replaceChildren(root);
 
-      // Kill switches: one per model, plus one for all. Admins only; others just see the state.
-      function renderTargets(targets) {
-        const isAdmin = state.user?.role === 'admin';
-        const anyOn = targets.some((t) => t.enabled);
-        targetsEl.innerHTML = targets
-          .map(
-            (t) => `<div class="ai-model">
-              <span class="grow"><b>${esc(t.model)}</b><small>${esc(t.role)} · ${esc(t.baseUrl)}</small></span>
-              <span class="muted sm">${t.enabled ? 'On' : 'Off'}</span>
-              ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
-            </div>`,
-          )
-          .join('');
-        allEl.innerHTML =
-          isAdmin && targets.length > 1
-            ? `<button class="btn sm" type="button" data-switch="all" data-enable="${!anyOn}">${anyOn ? 'Turn all off' : 'Turn all on'}</button>`
-            : '';
-        root.querySelectorAll('[data-switch]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            const { switch: target, enable } = btn.dataset;
-            btn.disabled = true;
-            try {
-              await api(`${base}/switch`, { method: 'POST', body: { target, enabled: enable === 'true' } });
-              toast(enable === 'true' ? 'AI turned on' : 'AI turned off');
-              await render();
-              root.querySelector(`[data-switch="${CSS.escape(target)}"]`)?.focus();
-            } catch (err) {
-              toast(err.message);
-              btn.disabled = false;
-            }
-          });
-        });
-      }
+  const statusEl = root.querySelector('#aiStatus');
+  const listEl = root.querySelector('#aiSuggestions');
+  const autoEl = root.querySelector('#aiAutoApplied');
+  const runBtn = root.querySelector('#runAiBtn');
+  const targetsEl = root.querySelector('#aiTargets');
+  const allEl = root.querySelector('#aiAllSwitch');
+  const schedulesEl = root.querySelector('#aiSchedules');
+  const optionsEl = root.querySelector('#aiOptions');
+  const projectEl = root.querySelector('#aiProject');
+  let running = false;
+  let paused = true;
 
-      // Two schedules for the whole hub: memories and GitHub. Admins change them; others just see them.
-      function renderSchedules(schedules) {
-        const isAdmin = state.user?.role === 'admin';
-        const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
-        const note = (s, missing) => {
-          if (!s.available) return missing;
-          if (!s.enabled) return 'Off. Nothing runs on its own.';
-          if (paused) return 'Waiting: all AI models are off.';
-          if (!s.nextRunAt) return 'Running soon';
-          return `Next: ${Date.parse(s.nextRunAt) <= Date.now() ? 'now' : when(s.nextRunAt)}${s.lastRunAt ? ` · Last: ${when(s.lastRunAt)}` : ''}`;
-        };
-        schedulesEl.innerHTML = [
-          ['memory', 'Improve memories', 'Turned off on this server.'],
-          ['github', 'Check GitHub repos', 'GitHub is not set up on this server.'],
-        ]
-          .filter(([id]) => schedules?.[id])
-          .map(([id, name, missing]) => {
-            const s = schedules[id];
-            const minutes = Math.round(s.intervalMs / 60000);
-            const choices = [...new Set([...AI_INTERVALS, minutes])].sort((a, b) => a - b);
-            const canEdit = isAdmin && s.available;
-            return `<div class="ai-model ai-schedule">
-              <span class="grow"><b>${name}</b><small>${esc(note(s, missing))}</small></span>
-              ${
-                canEdit
-                  ? `<select class="input" aria-label="How often: ${name}" data-schedule="${id}"${s.enabled ? '' : ' disabled'}>${choices
-                      .map((m) => `<option value="${m}"${m === minutes ? ' selected' : ''}>${intervalLabel(m)}</option>`)
-                      .join('')}</select>
-                    <button class="switch" type="button" role="switch" aria-checked="${s.enabled}" aria-label="${name}" data-schedule-switch="${id}"></button>`
-                  : s.available && s.enabled
-                    ? `<span class="muted sm">${intervalLabel(minutes)}</span>`
-                    : ''
-              }
-            </div>`;
-          })
-          .join('');
-        const save = async (el, body, focus) => {
-          el.disabled = true;
-          try {
-            await api(`${base}/schedule`, { method: 'POST', body });
-            toast('Schedule saved');
-          } catch (err) {
-            toast(err.message);
-          }
-          await render().catch((err) => toast(err.message));
-          root.querySelector(focus)?.focus();
-        };
-        schedulesEl.querySelectorAll('[data-schedule]').forEach((el) =>
-          el.addEventListener('change', () =>
-            save(el, { target: el.dataset.schedule, interval_minutes: Number(el.value) }, `[data-schedule="${el.dataset.schedule}"]`),
-          ),
-        );
-        schedulesEl.querySelectorAll('[data-schedule-switch]').forEach((el) =>
-          el.addEventListener('click', () =>
-            save(
-              el,
-              { target: el.dataset.scheduleSwitch, enabled: el.getAttribute('aria-checked') !== 'true' },
-              `[data-schedule-switch="${el.dataset.scheduleSwitch}"]`,
-            ),
-          ),
-        );
-      }
-
-      /** This project's switches. A note shows when the same thing is off for every project. */
-      function renderProject(project, schedules, options) {
-        if (!project) return;
-        const memoryOff = schedules && !schedules.memory.enabled;
-        const issuesOff = options?.issues.value === 'off' || (schedules && !schedules.github.enabled);
-        const everywhere = 'Off for every project in the settings below.';
-        projectEl.innerHTML = [
-          ['memory', 'Improve memories', memoryOff ? everywhere : 'Check now still works when this is off.'],
-          ['issues', 'Solve GitHub issues', issuesOff ? everywhere : 'Covers all repos in this project.'],
-        ]
-          .map(
-            ([id, name, hint]) => `<div class="ai-model"><span class="grow"><b>${name}</b><small>${hint}</small></span>
-              <span class="muted sm">${project[id] ? 'On' : 'Off'}</span>
-              ${project.can_manage ? `<button class="switch" type="button" role="switch" aria-checked="${project[id]}" aria-label="${name} in this project" data-project-option="${id}"></button>` : ''}
-            </div>`,
-          )
-          .join('');
-        projectEl.querySelectorAll('[data-project-option]').forEach((el) =>
-          el.addEventListener('click', async () => {
-            const option = el.dataset.projectOption;
-            el.disabled = true;
-            try {
-              await api(`${base}/project`, { method: 'POST', body: { option, enabled: el.getAttribute('aria-checked') !== 'true' } });
-              toast('Choice saved');
-            } catch (err) {
-              toast(err.message);
-            }
-            await render().catch((err) => toast(err.message));
-            root.querySelector(`[data-project-option="${option}"]`)?.focus();
-          }),
-        );
-      }
-
-      function renderOptions(options) {
-        if (!options) return;
-        const isAdmin = state.user?.role === 'admin';
-        const { accept, issues } = options;
-        const scopes = [['off', 'Off'], ['own', 'Issues AI opened'], ['team', 'Also team issues']];
-        const row = (name, hint, control) =>
-          `<div class="ai-model ai-schedule"><span class="grow"><b>${name}</b><small>${hint}</small></span>${control}</div>`;
-        optionsEl.innerHTML =
-          row(
-            'Accept improvements',
-            accept.available ? 'You can undo each change. Rules, skills and unsafe changes wait for you.' : 'Turned off on this server.',
-            isAdmin && accept.available
-              ? `<button class="switch" type="button" role="switch" aria-checked="${accept.value === 'on'}" aria-label="Accept improvements" data-option="accept"></button>`
-              : `<span class="muted sm">${accept.value === 'on' ? 'On' : 'Off'}</span>`,
-          ) +
-          row(
-            'Solve GitHub issues',
-            issues.available ? 'AI opens a pull request. If it cannot solve an issue, the repo owner gets it.' : 'Turned off or not set up on this server.',
-            isAdmin && issues.available
-              ? `<select class="input" aria-label="Solve GitHub issues" data-option="issues">${scopes
-                  .map(([v, label]) => `<option value="${v}"${v === issues.value ? ' selected' : ''}>${label}</option>`)
-                  .join('')}</select>`
-              : `<span class="muted sm">${scopes.find(([v]) => v === issues.value)?.[1] || 'Off'}</span>`,
-          );
-        optionsEl.querySelectorAll('[data-option]').forEach((el) =>
-          el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'click', async () => {
-            const option = el.dataset.option;
-            const value = el.tagName === 'SELECT' ? el.value : el.getAttribute('aria-checked') === 'true' ? 'off' : 'on';
-            el.disabled = true;
-            try {
-              await api(`${base}/option`, { method: 'POST', body: { option, value } });
-              toast('Choice saved');
-            } catch (err) {
-              toast(err.message);
-            }
-            await render().catch((err) => toast(err.message));
-            root.querySelector(`[data-option="${option}"]`)?.focus();
-          }),
-        );
-      }
-
-      async function render() {
-        const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
-          api(`${base}/suggestions`),
-          api(`${base}/suggestions?status=auto_applied&limit=30`),
-          api(`${base}/status`),
-        ]);
-        renderAutoApplied(autoApplied);
-        const worker = status.worker || {};
-        const targets = status.chat.targets || [];
-        paused = Boolean(worker.chatPaused);
-        renderTargets(targets);
-        renderSchedules(worker.schedules);
-        renderOptions(status.options);
-        renderProject(status.project, worker.schedules, status.options);
-        runBtn.disabled = running || paused;
-
-        const failed = worker.consecutiveFailures || 0;
-        const lastCheck = worker.lastRunAt ? `Last check: ${new Date(worker.lastRunAt).toLocaleString()}.` : 'No checks yet.';
-        statusEl.classList.toggle('status-error', !paused && failed > 0);
-        statusEl.textContent = paused
-          ? 'All AI models are off. Turn one on to check your memories.'
-          : failed
-            ? `The last ${failed === 1 ? 'check' : `${failed} checks`} failed. The hub will try again. ${lastCheck}`
-            : `${lastCheck} AI looks for memories to improve, merge or link.`;
-
-        const gh = status.github;
-        const settings = [
-          ['Search model', status.embeddings.enabled ? status.embeddings.model : 'Off'],
-        ];
-        if (status.curation.enabled) {
-          settings.push(
-            ['Memories per check', status.curation.batchSize],
-            ['Most edits per check', status.curation.maxAutoPerPass],
-            ['Most links per check', status.curation.maxLinksPerPass],
-          );
-        }
-        if (gh?.enabled) {
-          settings.push(
-            ['Files read per GitHub check', gh.sweepFilesPerPass],
-            ['Pull requests per check', gh.maxPRsPerPass],
-            ['Most GitHub fixes per day', gh.maxFixesPerDay],
-          );
-        }
-        root.querySelector('#aiSettings').innerHTML = settings
-          .map(([name, value]) => `<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`)
-          .join('');
-        root.querySelector('#aiReviewCount').textContent = suggestions.length;
-        root.querySelector('#aiAppliedCount').textContent = autoApplied.length >= 30 ? '30 latest' : autoApplied.length;
-
-        if (!suggestions.length) {
-          listEl.innerHTML = '<div class="card muted">Nothing to review.</div>';
-          return;
-        }
-        listEl.innerHTML = suggestions
-          .map((s) => {
-            const detail =
-              s.kind === 'sharpen'
-                ? `<p class="sm"><b>Proposed title:</b> ${esc(s.title)}</p><div class="mem-body sm">${esc(s.body)}</div>`
-                : s.kind === 'merge'
-                  ? `<p class="sm">Merge into: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
-                  : s.kind === 'link'
-                    ? `<p class="sm">Link to: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
-                    : '';
-            return `<article class="card">
-              <div class="row between">
-                <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
-                <span class="muted xs">${esc(new Date(s.created_at).toLocaleString())}</span>
-              </div>
-              <h4>${esc(s.learning_title || s.learning_id)}</h4>
-              ${detail}
-              <p class="muted sm">${esc(s.rationale)}</p>
-              <div class="row gap-xs">
-                <button class="btn primary xs" data-apply="${esc(s.id)}">Apply</button>
-                <button class="btn ghost xs" data-dismiss="${esc(s.id)}">Dismiss</button>
-              </div>
-            </article>`;
-          })
-          .join('');
-
-        listEl.querySelectorAll('[data-apply]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            await runSafely(
-              async () => {
-                await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.apply)}/apply`, { method: 'POST' });
-                toast('Suggestion applied');
-                await render();
-                await loadMemories();
-              },
-              (err) => {
-                btn.disabled = false;
-                toast(err.message);
-              },
-            );
-          });
-        });
-        listEl.querySelectorAll('[data-dismiss]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            await runSafely(
-              async () => {
-                await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.dismiss)}/dismiss`, { method: 'POST' });
-                toast('Suggestion dismissed');
-                await render();
-              },
-              (err) => {
-                btn.disabled = false;
-                toast(err.message);
-              },
-            );
-          });
-        });
-      }
-
-      function renderAutoApplied(rows) {
-        if (!rows.length) {
-          autoEl.innerHTML = '<div class="card muted">AI has not changed anything yet.</div>';
-          return;
-        }
-        autoEl.innerHTML = rows
-          .map((s) => {
-            const target =
-              s.kind === 'link' || s.kind === 'merge'
-                ? ` → ${esc(s.duplicate_title || s.duplicate_of || '')}`
-                : '';
-            const confidence = Number.isFinite(Number(s.confidence)) && s.confidence !== null
-              ? ` · ${Math.round(Number(s.confidence) * 100)}%`
-              : '';
-            return `<article class="card">
-              <div class="row between">
-                <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
-                <span class="muted xs">${esc(new Date(s.updated_at).toLocaleString())}${confidence}</span>
-              </div>
-              <h4>${esc(s.learning_title || s.learning_id)}${target}</h4>
-              <p class="muted sm">${esc(s.rationale)}</p>
-              <div class="row gap-xs">
-                <button class="btn ghost xs" data-revert="${esc(s.id)}">Undo</button>
-              </div>
-            </article>`;
-          })
-          .join('');
-        autoEl.querySelectorAll('[data-revert]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            try {
-              await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.revert)}/revert`, { method: 'POST' });
-              toast('Change undone. AI will not repeat it for a while.');
-              await render();
-              await loadMemories();
-            } catch (err) {
-              toast(err.message || 'Could not undo');
-              btn.disabled = false;
-            }
-          });
-        });
-      }
-
-      runBtn.addEventListener('click', async () => {
-        running = true;
-        runBtn.disabled = true;
-        runBtn.textContent = 'Checking…';
+  // Kill switches: one per model, plus one for all. Admins only; others just see the state.
+  function renderTargets(targets) {
+    const isAdmin = state.user?.role === 'admin';
+    const anyOn = targets.some((t) => t.enabled);
+    targetsEl.innerHTML = targets
+      .map(
+        (t) => `<div class="ai-model">
+          <span class="grow"><b>${esc(t.model)}</b><small>${esc(t.role)} · ${esc(t.baseUrl)}</small></span>
+          <span class="muted sm">${t.enabled ? 'On' : 'Off'}</span>
+          ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
+        </div>`,
+      )
+      .join('');
+    allEl.innerHTML =
+      isAdmin && targets.length > 1
+        ? `<button class="btn sm" type="button" data-switch="all" data-enable="${!anyOn}">${anyOn ? 'Turn all off' : 'Turn all on'}</button>`
+        : '';
+    root.querySelectorAll('[data-switch]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const { switch: target, enable } = btn.dataset;
+        btn.disabled = true;
         try {
-          const result = await api(`${base}/run`, { method: 'POST' });
-          toast(
-            `Check done: ${result.curation?.suggested || 0} to review, ` +
-              `${(result.curation?.autoApplied?.length || 0) + (result.semantic?.links || 0)} changes made`,
-          );
+          await api(`${base}/switch`, { method: 'POST', body: { target, enabled: enable === 'true' } });
+          toast(enable === 'true' ? 'AI turned on' : 'AI turned off');
+          await render();
+          root.querySelector(`[data-switch="${CSS.escape(target)}"]`)?.focus();
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  // Two schedules for the whole hub: memories and GitHub. Admins change them; others just see them.
+  function renderSchedules(schedules) {
+    const isAdmin = state.user?.role === 'admin';
+    const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+    const note = (s, missing) => {
+      if (!s.available) return missing;
+      if (!s.enabled) return 'Off. Nothing runs on its own.';
+      if (paused) return 'Waiting: all AI models are off.';
+      if (!s.nextRunAt) return 'Running soon';
+      return `Next: ${Date.parse(s.nextRunAt) <= Date.now() ? 'now' : when(s.nextRunAt)}${s.lastRunAt ? ` · Last: ${when(s.lastRunAt)}` : ''}`;
+    };
+    schedulesEl.innerHTML = [
+      ['memory', 'Improve memories', 'Turned off on this server.'],
+      ['github', 'Check GitHub repos', 'GitHub is not set up on this server.'],
+    ]
+      .filter(([id]) => schedules?.[id])
+      .map(([id, name, missing]) => {
+        const s = schedules[id];
+        const minutes = Math.round(s.intervalMs / 60000);
+        const choices = [...new Set([...AI_INTERVALS, minutes])].sort((a, b) => a - b);
+        const canEdit = isAdmin && s.available;
+        return `<div class="ai-model ai-schedule">
+          <span class="grow"><b>${name}</b><small>${esc(note(s, missing))}</small></span>
+          ${
+            canEdit
+              ? `<select class="input" aria-label="How often: ${name}" data-schedule="${id}"${s.enabled ? '' : ' disabled'}>${choices
+                  .map((m) => `<option value="${m}"${m === minutes ? ' selected' : ''}>${intervalLabel(m)}</option>`)
+                  .join('')}</select>
+                <button class="switch" type="button" role="switch" aria-checked="${s.enabled}" aria-label="${name}" data-schedule-switch="${id}"></button>`
+              : s.available && s.enabled
+                ? `<span class="muted sm">${intervalLabel(minutes)}</span>`
+                : ''
+          }
+        </div>`;
+      })
+      .join('');
+    const save = async (el, body, focus) => {
+      el.disabled = true;
+      try {
+        await api(`${base}/schedule`, { method: 'POST', body });
+        toast('Schedule saved');
+      } catch (err) {
+        toast(err.message);
+      }
+      await render().catch((err) => toast(err.message));
+      root.querySelector(focus)?.focus();
+    };
+    schedulesEl.querySelectorAll('[data-schedule]').forEach((el) =>
+      el.addEventListener('change', () =>
+        save(el, { target: el.dataset.schedule, interval_minutes: Number(el.value) }, `[data-schedule="${el.dataset.schedule}"]`),
+      ),
+    );
+    schedulesEl.querySelectorAll('[data-schedule-switch]').forEach((el) =>
+      el.addEventListener('click', () =>
+        save(
+          el,
+          { target: el.dataset.scheduleSwitch, enabled: el.getAttribute('aria-checked') !== 'true' },
+          `[data-schedule-switch="${el.dataset.scheduleSwitch}"]`,
+        ),
+      ),
+    );
+  }
+
+  /** This project's switches. A note shows when the same thing is off for every project. */
+  function renderProject(project, schedules, options) {
+    if (!project) return;
+    const memoryOff = schedules && !schedules.memory.enabled;
+    const issuesOff = options?.issues.value === 'off' || (schedules && !schedules.github.enabled);
+    const everywhere = 'Off for every project in the settings below.';
+    projectEl.innerHTML = [
+      ['memory', 'Improve memories', memoryOff ? everywhere : 'Check now still works when this is off.'],
+      ['issues', 'Solve GitHub issues', issuesOff ? everywhere : 'Covers all repos in this project.'],
+    ]
+      .map(
+        ([id, name, hint]) => `<div class="ai-model"><span class="grow"><b>${name}</b><small>${hint}</small></span>
+          <span class="muted sm">${project[id] ? 'On' : 'Off'}</span>
+          ${project.can_manage ? `<button class="switch" type="button" role="switch" aria-checked="${project[id]}" aria-label="${name} in this project" data-project-option="${id}"></button>` : ''}
+        </div>`,
+      )
+      .join('');
+    projectEl.querySelectorAll('[data-project-option]').forEach((el) =>
+      el.addEventListener('click', async () => {
+        const option = el.dataset.projectOption;
+        el.disabled = true;
+        try {
+          await api(`${base}/project`, { method: 'POST', body: { option, enabled: el.getAttribute('aria-checked') !== 'true' } });
+          toast('Choice saved');
+        } catch (err) {
+          toast(err.message);
+        }
+        await render().catch((err) => toast(err.message));
+        root.querySelector(`[data-project-option="${option}"]`)?.focus();
+      }),
+    );
+  }
+
+  function renderOptions(options) {
+    if (!options) return;
+    const isAdmin = state.user?.role === 'admin';
+    const { accept, issues } = options;
+    const scopes = [['off', 'Off'], ['own', 'Issues AI opened'], ['team', 'Also team issues']];
+    const row = (name, hint, control) =>
+      `<div class="ai-model ai-schedule"><span class="grow"><b>${name}</b><small>${hint}</small></span>${control}</div>`;
+    optionsEl.innerHTML =
+      row(
+        'Accept improvements',
+        accept.available ? 'You can undo each change. Rules, skills and unsafe changes wait for you.' : 'Turned off on this server.',
+        isAdmin && accept.available
+          ? `<button class="switch" type="button" role="switch" aria-checked="${accept.value === 'on'}" aria-label="Accept improvements" data-option="accept"></button>`
+          : `<span class="muted sm">${accept.value === 'on' ? 'On' : 'Off'}</span>`,
+      ) +
+      row(
+        'Solve GitHub issues',
+        issues.available ? 'AI opens a pull request. If it cannot solve an issue, the repo owner gets it.' : 'Turned off or not set up on this server.',
+        isAdmin && issues.available
+          ? `<select class="input" aria-label="Solve GitHub issues" data-option="issues">${scopes
+              .map(([v, label]) => `<option value="${v}"${v === issues.value ? ' selected' : ''}>${label}</option>`)
+              .join('')}</select>`
+          : `<span class="muted sm">${scopes.find(([v]) => v === issues.value)?.[1] || 'Off'}</span>`,
+      );
+    optionsEl.querySelectorAll('[data-option]').forEach((el) =>
+      el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'click', async () => {
+        const option = el.dataset.option;
+        const value = el.tagName === 'SELECT' ? el.value : el.getAttribute('aria-checked') === 'true' ? 'off' : 'on';
+        el.disabled = true;
+        try {
+          await api(`${base}/option`, { method: 'POST', body: { option, value } });
+          toast('Choice saved');
+        } catch (err) {
+          toast(err.message);
+        }
+        await render().catch((err) => toast(err.message));
+        root.querySelector(`[data-option="${option}"]`)?.focus();
+      }),
+    );
+  }
+
+  async function render() {
+    const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
+      api(`${base}/suggestions`),
+      api(`${base}/suggestions?status=auto_applied&limit=30`),
+      api(`${base}/status`),
+    ]);
+    renderAutoApplied(autoApplied);
+    const worker = status.worker || {};
+    const targets = status.chat.targets || [];
+    paused = Boolean(worker.chatPaused);
+    renderTargets(targets);
+    renderSchedules(worker.schedules);
+    renderOptions(status.options);
+    renderProject(status.project, worker.schedules, status.options);
+    runBtn.disabled = running || paused;
+
+    const failed = worker.consecutiveFailures || 0;
+    const lastCheck = worker.lastRunAt ? `Last check: ${new Date(worker.lastRunAt).toLocaleString()}.` : 'No checks yet.';
+    statusEl.classList.toggle('status-error', !paused && failed > 0);
+    statusEl.textContent = paused
+      ? 'All AI models are off. Turn one on to check your memories.'
+      : failed
+        ? `The last ${failed === 1 ? 'check' : `${failed} checks`} failed. The hub will try again. ${lastCheck}`
+        : `${lastCheck} AI looks for memories to improve, merge or link.`;
+
+    const gh = status.github;
+    const settings = [
+      ['Search model', status.embeddings.enabled ? status.embeddings.model : 'Off'],
+    ];
+    if (status.curation.enabled) {
+      settings.push(
+        ['Memories per check', status.curation.batchSize],
+        ['Most edits per check', status.curation.maxAutoPerPass],
+        ['Most links per check', status.curation.maxLinksPerPass],
+      );
+    }
+    if (gh?.enabled) {
+      settings.push(
+        ['Files read per GitHub check', gh.sweepFilesPerPass],
+        ['Pull requests per check', gh.maxPRsPerPass],
+        ['Most GitHub fixes per day', gh.maxFixesPerDay],
+      );
+    }
+    root.querySelector('#aiSettings').innerHTML = settings
+      .map(([name, value]) => `<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`)
+      .join('');
+    root.querySelector('#aiReviewCount').textContent = suggestions.length;
+    root.querySelector('#aiAppliedCount').textContent = autoApplied.length >= 30 ? '30 latest' : autoApplied.length;
+
+    if (!suggestions.length) {
+      listEl.innerHTML = '<div class="card muted">Nothing to review.</div>';
+      return;
+    }
+    listEl.innerHTML = suggestions
+      .map((s) => {
+        const detail =
+          s.kind === 'sharpen'
+            ? `<p class="sm"><b>Proposed title:</b> ${esc(s.title)}</p><div class="mem-body sm">${esc(s.body)}</div>`
+            : s.kind === 'merge'
+              ? `<p class="sm">Merge into: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
+              : s.kind === 'link'
+                ? `<p class="sm">Link to: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
+                : '';
+        return `<article class="card">
+          <div class="row between">
+            <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
+            <span class="muted xs">${esc(new Date(s.created_at).toLocaleString())}</span>
+          </div>
+          <h4>${esc(s.learning_title || s.learning_id)}</h4>
+          ${detail}
+          <p class="muted sm">${esc(s.rationale)}</p>
+          <div class="row gap-xs">
+            <button class="btn primary xs" data-apply="${esc(s.id)}">Apply</button>
+            <button class="btn ghost xs" data-dismiss="${esc(s.id)}">Dismiss</button>
+          </div>
+        </article>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-apply]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        await runSafely(
+          async () => {
+            await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.apply)}/apply`, { method: 'POST' });
+            toast('Suggestion applied');
+            await render();
+            await loadMemories();
+          },
+          (err) => {
+            btn.disabled = false;
+            toast(err.message);
+          },
+        );
+      });
+    });
+    listEl.querySelectorAll('[data-dismiss]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        await runSafely(
+          async () => {
+            await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.dismiss)}/dismiss`, { method: 'POST' });
+            toast('Suggestion dismissed');
+            await render();
+          },
+          (err) => {
+            btn.disabled = false;
+            toast(err.message);
+          },
+        );
+      });
+    });
+  }
+
+  function renderAutoApplied(rows) {
+    if (!rows.length) {
+      autoEl.innerHTML = '<div class="card muted">AI has not changed anything yet.</div>';
+      return;
+    }
+    autoEl.innerHTML = rows
+      .map((s) => {
+        const target =
+          s.kind === 'link' || s.kind === 'merge'
+            ? ` → ${esc(s.duplicate_title || s.duplicate_of || '')}`
+            : '';
+        const confidence = Number.isFinite(Number(s.confidence)) && s.confidence !== null
+          ? ` · ${Math.round(Number(s.confidence) * 100)}%`
+          : '';
+        return `<article class="card">
+          <div class="row between">
+            <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
+            <span class="muted xs">${esc(new Date(s.updated_at).toLocaleString())}${confidence}</span>
+          </div>
+          <h4>${esc(s.learning_title || s.learning_id)}${target}</h4>
+          <p class="muted sm">${esc(s.rationale)}</p>
+          <div class="row gap-xs">
+            <button class="btn ghost xs" data-revert="${esc(s.id)}">Undo</button>
+          </div>
+        </article>`;
+      })
+      .join('');
+    autoEl.querySelectorAll('[data-revert]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.revert)}/revert`, { method: 'POST' });
+          toast('Change undone. AI will not repeat it for a while.');
           await render();
           await loadMemories();
         } catch (err) {
-          toast(err.message || 'The check failed');
-        } finally {
-          running = false;
-          runBtn.disabled = paused;
-          runBtn.textContent = 'Check now';
+          toast(err.message || 'Could not undo');
+          btn.disabled = false;
         }
       });
+    });
+  }
 
-      render().catch((err) => {
-        statusEl.textContent = err.message || 'Could not load AI settings';
-      });
-    },
-  );
+  runBtn.addEventListener('click', async () => {
+    running = true;
+    runBtn.disabled = true;
+    runBtn.textContent = 'Checking…';
+    try {
+      const result = await api(`${base}/run`, { method: 'POST' });
+      toast(
+        `Check done: ${result.curation?.suggested || 0} to review, ` +
+          `${(result.curation?.autoApplied?.length || 0) + (result.semantic?.links || 0)} changes made`,
+      );
+      await render();
+      await loadMemories();
+    } catch (err) {
+      toast(err.message || 'The check failed');
+    } finally {
+      running = false;
+      runBtn.disabled = paused;
+      runBtn.textContent = 'Check now';
+    }
+  });
+
+  render().catch((err) => {
+    statusEl.textContent = err.message || 'Could not load AI settings';
+  });
 }
+
+/** Small screens show one at a time: the memories or the AI column. */
+function showAiPanel(open) {
+  $('tab-memories').classList.toggle('ai-open', open);
+  $('aiToggle').setAttribute('aria-expanded', String(open));
+  $('aiToggle').textContent = open ? 'Show memories' : 'AI suggestions';
+}
+$('aiToggle').addEventListener('click', () => showAiPanel(!$('tab-memories').classList.contains('ai-open')));
 
 function openMemoryModal(existing = null) {
   const wsSlug = existing?.workspaceSlug || state.activeWorkspace?.slug;

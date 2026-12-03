@@ -650,7 +650,27 @@ button.chat-change-item:hover { border-color: var(--cyan); background: rgba(6, 1
 .tv-view:not(.has-details) #graphInspector { display: none; }
 .details-close { align-self: flex-end; }
 
-/* AI suggestions window */
+/* Memories page: small cards beside the AI column */
+.mem-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 400px; }
+.mem-layout > * { min-height: 0; overflow-y: auto; }
+.mem-layout .card-grid { grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: var(--space-2); align-content: start; padding: 0 var(--space-4) var(--space-5) var(--space-5); }
+.ai-column { padding: var(--space-4); background: var(--surface); border-left: 1px solid var(--border); border-top: 1px solid var(--border); }
+.ai-column h2 { font-size: 16px; }
+.ai-column .card { background: var(--well); }
+#tab-memories { overflow: hidden; }
+#aiToggle { display: none; }
+.mem-card { padding: var(--space-3); gap: 6px; align-self: start; }
+.mem-card .mem-body { -webkit-line-clamp: 2; }
+.mem-card .mem-more { display: none; flex-direction: column; gap: var(--space-2); }
+.mem-card.open .mem-more { display: flex; }
+.mem-card.open .mem-body { display: block; }
+.mem-card .tag { overflow-wrap: anywhere; }
+.mem-title { padding: 0; border: 0; background: none; color: var(--text); font: 600 14px/20px var(--heading); text-align: left; cursor: pointer; }
+.mem-title:hover { text-decoration: underline; }
+.ai-schedule { flex-wrap: wrap; }
+.ai-schedule .grow { flex-basis: 180px; }
+
+/* AI suggestions column */
 .ai-panel { gap: var(--space-5); }
 .ai-run { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
 .ai-run .btn { white-space: nowrap; flex-shrink: 0; }
@@ -678,6 +698,14 @@ button.chat-change-item:hover { border-color: var(--cyan); background: rgba(6, 1
 .ai-settings div { display: flex; justify-content: space-between; gap: var(--space-4); padding: var(--space-1) 0; }
 .ai-settings dt { color: var(--muted); }
 .ai-settings dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+@media (max-width: 1100px) {
+  .mem-layout { grid-template-columns: minmax(0, 1fr); }
+  .mem-layout .ai-column { display: none; border-left: 0; }
+  .ai-open .mem-layout .card-grid, .ai-open #memSearch, .ai-open #memKindFilter { display: none; }
+  .ai-open .mem-layout .ai-column { display: block; }
+  #aiToggle { display: inline-flex; }
+  .mem-layout .card-grid { padding-right: var(--space-5); }
+}
 @media (max-width: 560px) { .ai-schedule { flex-wrap: wrap; } .ai-schedule .grow { flex-basis: 100%; } .ai-run { flex-direction: column; align-items: stretch; } }
 
 .toast {
