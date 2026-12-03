@@ -8,6 +8,7 @@ import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
 import { clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles } from '../src/github-review.js';
+import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -426,6 +427,11 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       assert.equal(said.length, 2, 'the third failure hands the issue over');
 
       all.push(issue(106, { author_association: 'OWNER' }));
+      const { issues: wasOn } = projectAiOptions(app.db, wsRow.id);
+      assert.equal(wasOn, true);
+      saveProjectAiOption(app.db, wsRow.id, 'issues', false);
+      assert.equal((await reviewer.fixIssues(wsRow, repoRow)).attempted, 0, 'off for this project');
+      saveProjectAiOption(app.db, wsRow.id, 'issues', true);
       choose('off');
       assert.equal((await reviewer.fixIssues(wsRow, repoRow)).attempted, 0);
     } finally {

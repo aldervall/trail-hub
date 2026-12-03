@@ -12,7 +12,7 @@ import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
-import { aiOptions } from './ai-options.js';
+import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
 import { learnSystem, reviewSystem, sweepSystem } from './prompts.js';
 import { createSemgrep } from './semgrep.js';
@@ -632,7 +632,7 @@ export function createGitHubReviewer(
   async function fixIssues(ws, repoRow) {
     const result = { attempted: 0, prs: 0, handoffs: 0, errors: [] };
     const scope = aiOptions(db, config).issues.value;
-    if (gh.autoFix === false || !repoRow.auto_fix || scope === 'off') return result;
+    if (gh.autoFix === false || !repoRow.auto_fix || scope === 'off' || !projectAiOptions(db, ws.id).issues) return result;
     const repo = repoRow.full_name;
     const base = repoRow.default_branch || 'main';
     const mention = mentionFor(config, repo);

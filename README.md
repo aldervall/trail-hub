@@ -172,6 +172,10 @@ that is on also runs when the hub starts.
 the strict limits above. Rules, skills and changes that could lose something still
 wait for a person. `CURATION_AUTO_APPLY=0` turns all automatic changes off.
 
+Admins and team owners can also turn **Improve memories** and **Solve GitHub
+issues** off for one project. These switches never turn on something that is off
+for the whole hub.
+
 Every automatic change is recorded in the activity feed and can be undone from
 the web UI. The effective settings are shown in the **Local AI** status line and
 at `GET /api/v1/workspaces/:slug/curation/status`.

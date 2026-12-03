@@ -423,6 +423,34 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal(again.autoApplied.length, 0);
     });
 
+    it('skips a project whose memory switch is off, and still checks the others', async () => {
+      const off = await makeWs('Switched Off Lab');
+      const on = await makeWs('Switched On Lab');
+      const a = note(off, 'Quiet note');
+      const b = note(on, 'Busy note');
+      const url = `${base}/api/v1/workspaces/${off.slug}/curation`;
+      const post = (body) => fetch(`${url}/project`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+      app.db.prepare("UPDATE users SET role = 'member'").run();
+      const roles = app.db.prepare('SELECT team_id, user_id, role FROM team_members').all();
+      app.db.prepare("UPDATE team_members SET role = 'member'").run();
+      assert.equal((await post({ option: 'memory', enabled: false })).status, 403);
+      for (const r of roles) app.db.prepare('UPDATE team_members SET role = ? WHERE team_id = ? AND user_id = ?').run(r.role, r.team_id, r.user_id);
+      app.db.prepare("UPDATE users SET role = 'admin'").run();
+      for (const body of [{}, { option: 'constructor', enabled: false }, { option: 'memory', enabled: 'no' }]) assert.equal((await post(body)).status, 400);
+      assert.deepEqual((await (await post({ option: 'memory', enabled: false })).json()).project, { memory: false, issues: true });
+      assert.equal((await (await fetch(`${url}/status`, { headers: { cookie } })).json()).project.memory, false);
+
+      curationReply = () => ({ suggestions: [] });
+      await createImprovementWorker(app.db, app.config, { fetchImpl }).curateAll();
+      const seen = (id) => app.db.prepare('SELECT last_curated_at FROM learnings WHERE id = ?').get(id).last_curated_at;
+      assert.ok(!seen(a.id));
+      assert.ok(seen(b.id));
+
+      // Pressing Check now still works.
+      assert.equal((await fetch(`${url}/run`, { method: 'POST', headers: { cookie } })).status, 200);
+      assert.ok(seen(a.id));
+    });
+
     it('accepts waiting suggestions on its own, but leaves unsafe ones for a person', async () => {
       const lab = await makeWs('Accept Lab');
       const other = note(lab, 'Other note');

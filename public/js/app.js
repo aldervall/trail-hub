@@ -1849,6 +1849,10 @@ function openAiSuggestionsModal() {
          <div id="aiSuggestions" class="stack sm"></div>
        </section>
        <section class="stack sm">
+         <div><h4>Only ${esc(state.activeWorkspace.name)}</h4><p class="muted sm">Turn AI off for this project only.</p></div>
+         <div id="aiProject" class="ai-models"></div>
+       </section>
+       <section class="stack sm">
          <div><h4>Automatic checks</h4><p class="muted sm">These apply to every project.</p></div>
          <div id="aiSchedules" class="ai-models"></div>
        </section>
@@ -1878,6 +1882,7 @@ function openAiSuggestionsModal() {
       const allEl = root.querySelector('#aiAllSwitch');
       const schedulesEl = root.querySelector('#aiSchedules');
       const optionsEl = root.querySelector('#aiOptions');
+      const projectEl = root.querySelector('#aiProject');
       let running = false;
       let paused = true;
 
@@ -1978,6 +1983,39 @@ function openAiSuggestionsModal() {
         );
       }
 
+      /** This project's switches. A note shows when the same thing is off for every project. */
+      function renderProject(project, schedules, options) {
+        if (!project) return;
+        const memoryOff = schedules && !schedules.memory.enabled;
+        const issuesOff = options?.issues.value === 'off' || (schedules && !schedules.github.enabled);
+        const everywhere = 'Off for every project in the settings below.';
+        projectEl.innerHTML = [
+          ['memory', 'Improve memories', memoryOff ? everywhere : 'Check now still works when this is off.'],
+          ['issues', 'Solve GitHub issues', issuesOff ? everywhere : 'Covers all repos in this project.'],
+        ]
+          .map(
+            ([id, name, hint]) => `<div class="ai-model"><span class="grow"><b>${name}</b><small>${hint}</small></span>
+              <span class="muted sm">${project[id] ? 'On' : 'Off'}</span>
+              ${project.can_manage ? `<button class="switch" type="button" role="switch" aria-checked="${project[id]}" aria-label="${name} in this project" data-project-option="${id}"></button>` : ''}
+            </div>`,
+          )
+          .join('');
+        projectEl.querySelectorAll('[data-project-option]').forEach((el) =>
+          el.addEventListener('click', async () => {
+            const option = el.dataset.projectOption;
+            el.disabled = true;
+            try {
+              await api(`${base}/project`, { method: 'POST', body: { option, enabled: el.getAttribute('aria-checked') !== 'true' } });
+              toast('Choice saved');
+            } catch (err) {
+              toast(err.message);
+            }
+            await render().catch((err) => toast(err.message));
+            root.querySelector(`[data-project-option="${option}"]`)?.focus();
+          }),
+        );
+      }
+
       function renderOptions(options) {
         if (!options) return;
         const isAdmin = state.user?.role === 'admin';
@@ -2032,6 +2070,7 @@ function openAiSuggestionsModal() {
         renderTargets(targets);
         renderSchedules(worker.schedules);
         renderOptions(status.options);
+        renderProject(status.project, worker.schedules, status.options);
         runBtn.disabled = running || paused;
 
         const failed = worker.consecutiveFailures || 0;

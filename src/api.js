@@ -33,12 +33,12 @@ import {
   updateLearning,
 } from './memory.js';
 import { allTargetsOff, localTargets } from './local-llm.js';
-import { aiOptions, saveAiOption } from './ai-options.js';
+import { aiOptions, projectAiOptions, saveAiOption, saveProjectAiOption } from './ai-options.js';
 import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
-import { handleGitHubSetup, handleWorkspaceIntegrations } from './integrations-api.js';
+import { handleGitHubSetup, handleWorkspaceIntegrations, canManage } from './integrations-api.js';
 import { CLIENT_OPTIONS, formatClientConfig } from './mcp-config.js';
 import {
   applyLearningSuggestion,
@@ -1070,6 +1070,7 @@ export async function handleApiRequest(
               }
             : null,
           options: aiOptions(db, config),
+          project: { ...projectAiOptions(db, ws.id), can_manage: canManage(db, user, wsRow) },
           worker: improvements?.status?.() || null,
           chat: {
             targets: localTargets(config),
@@ -1132,6 +1133,22 @@ export async function handleApiRequest(
         db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), ws.id, user.id, 'local_ai_option', body.option, `Local AI ${body.option}: ${body.value}`, nowIso());
         return sendJson(res, 200, { options });
+      }
+
+      // Turn the local AI off for this project only. Admins and team owners.
+      if (sub === '/curation/project' && method === 'POST') {
+        if (!canManage(db, user, wsRow)) return sendJson(res, 403, { error: 'Only an admin or team owner can change this project' });
+        const body = await readJsonBody(req);
+        const option = String(body.option || '');
+        let project;
+        try {
+          project = saveProjectAiOption(db, ws.id, option, body.enabled, user);
+        } catch (err) {
+          return sendJson(res, err.status || 500, { error: err.message });
+        }
+        db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(randomUUID(), ws.id, user.id, 'project_ai_option', option, `Local AI ${option} for this project: ${body.enabled ? 'on' : 'off'}`, nowIso());
+        return sendJson(res, 200, { project });
       }
 
       if (sub === '/curation/run' && method === 'POST') {
