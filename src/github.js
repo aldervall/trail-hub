@@ -156,6 +156,8 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
     createIssue: (installationId, fullName, { title, body, labels = [] }) =>
       as(installationId, 'POST', `${repoPath(fullName)}/issues`, { body: { title, body, labels } }),
     getIssue: (installationId, fullName, number) => as(installationId, 'GET', `${repoPath(fullName)}/issues/${number}`),
+    addAssignee: (installationId, fullName, number, login) =>
+      as(installationId, 'POST', `${repoPath(fullName)}/issues/${number}/assignees`, { body: { assignees: [login] } }),
     createIssueComment: (installationId, fullName, number, body) =>
       as(installationId, 'POST', `${repoPath(fullName)}/issues/${number}/comments`, { body: { body } }),
 

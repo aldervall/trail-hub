@@ -16,6 +16,8 @@ import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
+import { aiOptions, projectAiOptions } from './ai-options.js';
+import { aiSchedules } from './ai-schedules.js';
 import { fixSystem, learnSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
 import { normalizeAiBrief, parseJson } from './db.js';
 import { createSemgrep } from './semgrep.js';
@@ -31,7 +33,9 @@ const DEFAULT_MAX_AUTO_ISSUES_PER_PR = 2;
 const MAX_PATCH_FILES = 2;
 const LEARN_DIFF_BUDGET = 5000;
 const FIX_FILE_BUDGET = 7000;
-const DEFAULT_SWEEP_INTERVAL_MS = 60 * 60_000;
+const FIX_TRIES = 3; // a model or network failure is tried again before a person gets the issue
+const MAX_HANDOFFS_PER_DAY = 5; // per repo, so a long issue list does not flood the owner
+const TEAM_ROLES = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const ISSUE_LABEL = 'trail-local-ai';
 const CLEANUP_LABEL = 'cleanup';
 const HUMAN_LABEL = 'needs-human';
@@ -237,6 +241,12 @@ export function mentionFor(config, repo) {
     .split('/')[0]
     .replace(/[^a-zA-Z0-9-]/g, '');
   return owner ? `@${owner}` : '@here';
+}
+
+/** A handoff always reaches the repo owner, next to anyone in GITHUB_MENTION. */
+export function handoffMention(mention, owner) {
+  const at = `@${String(owner).replace(/[^a-zA-Z0-9-]/g, '')}`;
+  return mention.toLowerCase().split(', ').includes(at.toLowerCase()) ? mention : `${at}, ${mention}`;
 }
 
 /** Minimal unified diff for checking a full-file replacement against memories. */
@@ -643,31 +653,56 @@ export function createGitHubReviewer(
       .join('\n\n');
   }
 
+  const fixTries = new Map(); // issue hash -> failed tries since the hub started
+  const issueHash = (repo, issue) => sha('issue_fix', repo, Number(issue.number), String(issue.title || ''), String(issue.body || ''));
+  const handled = (hash) => Boolean(db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(hash));
+
+  function handoffsToday(repo) {
+    const since = new Date(Date.now() - 86_400_000).toISOString();
+    return db
+      .prepare("SELECT COUNT(*) AS c FROM github_findings WHERE repo = ? AND kind = 'issue_fix' AND status = 'handoff' AND updated_at >= ?")
+      .get(repo, since).c;
+  }
+
+  /** The AI's own issues first. 'team' adds unassigned issues from people with access, never from strangers. */
+  async function issuesToSolve(repoRow, scope) {
+    const list = (labels) => client.listIssues(repoRow.installation_id, repoRow.full_name, { labels, state: 'open' }).catch(() => []);
+    const own = (await list(ISSUE_LABEL)) || [];
+    const team = scope === 'team' ? ((await list('')) || []).filter((i) => TEAM_ROLES.has(i.author_association) && !i.assignees?.length) : [];
+    const seen = new Set();
+    return [...own, ...team].filter((i) => {
+      if (i.pull_request || i.state === 'closed' || seen.has(i.number)) return false;
+      seen.add(i.number);
+      return !handled(issueHash(repoRow.full_name, i));
+    });
+  }
+
   /** Fix confident AI issues in a branch + PR; hand the rest to a person or a bigger AI. */
   async function fixIssues(ws, repoRow) {
     const result = { attempted: 0, prs: 0, handoffs: 0, errors: [] };
-    if (gh.autoFix === false || !repoRow.auto_fix) return result;
+    const scope = aiOptions(db, config).issues.value;
+    if (gh.autoFix === false || !repoRow.auto_fix || scope === 'off' || !projectAiOptions(db, ws.id).issues) return result;
     const repo = repoRow.full_name;
     const base = repoRow.default_branch || 'main';
     const mention = mentionFor(config, repo);
-    const open = (
-      (await client.listIssues(repoRow.installation_id, repo, { labels: ISSUE_LABEL, state: 'open' }).catch(() => [])) || []
-    )
-      .filter((issue) => !issue.pull_request && issue.state !== 'closed')
+    const owner = repo.split('/')[0];
+    const open = (await issuesToSolve(repoRow, scope))
       .filter((issue) => !(issue.labels || []).some((l) => (typeof l === 'string' ? l : l?.name) === HUMAN_LABEL))
       .slice(0, gh.maxFixesPerPass ?? DEFAULT_MAX_FIXES_PER_PASS);
     const autoMerge = gh.autoMerge !== false && Boolean(repoRow.auto_merge);
     let postedToday = fixesToday(repo);
+    let handedToday = handoffsToday(repo);
 
     for (const listed of open) {
       const number = Number(listed.number);
-      if (!number || postedToday >= (gh.maxFixesPerDay ?? 1)) continue;
+      if (!number || postedToday >= (gh.maxFixesPerDay ?? 1) || handedToday >= MAX_HANDOFFS_PER_DAY) continue;
       const issue = (await client.getIssue(repoRow.installation_id, repo, number).catch(() => listed)) || listed;
-      const hash = sha('issue_fix', repo, number, String(issue.title || ''), String(issue.body || ''));
-      if (db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(hash)) continue;
+      const hash = issueHash(repo, issue);
+      if (handled(hash)) continue;
 
       result.attempted += 1;
       let pr = null;
+      let branched = false;
       let comment = null;
       let reason = '';
       let files = [];
@@ -748,6 +783,7 @@ export function createGitHubReviewer(
               reason = `a fix branch already exists (${branch})`;
             } else {
               await client.createRef(repoRow.installation_id, repo, { branch, sha: baseSha });
+              branched = true;
               for (const patch of prepared) {
                 await client.putFile(repoRow.installation_id, repo, {
                   path: patch.path,
@@ -781,6 +817,13 @@ export function createGitHubReviewer(
           }
         }
       } catch (err) {
+        if (err?.name === 'LocalAiOffError') break; // switched off: try again when a model is on
+        const tries = (fixTries.get(hash) || 0) + 1;
+        fixTries.set(hash, tries);
+        if (!branched && tries < FIX_TRIES) {
+          result.errors.push(`issue #${number}: ${err.message}`);
+          continue;
+        }
         reason = `fix failed: ${err.message}`;
       }
 
@@ -790,12 +833,17 @@ export function createGitHubReviewer(
               autoMerge ? 'it is merged automatically once every CI check passes._' : 'please review every line before merging._'
             }`
           : [
-              `${mention} I could not safely solve this issue: ${reason || 'no confident fix found'}.`,
+              `${handoffMention(mention, owner)} I could not safely solve this issue: ${reason || 'no confident fix found'}.`,
               'Hand this to a bigger coding AI (Claude Code / Antigravity CLI) with this prompt:',
               `\`\`\`\n${clipText(handoffPrompt(ws, repoRow, issue, reason, files), 5000)}\n\`\`\``,
             ].join('\n\n');
         comment = await client.createIssueComment(repoRow.installation_id, repo, number, body);
-        if (!pr) result.handoffs += 1;
+        if (!pr) {
+          result.handoffs += 1;
+          handedToday += 1;
+          // Organizations cannot be assigned; the mention above still reaches the configured people.
+          if (!issue.assignees?.length) await client.addAssignee?.(repoRow.installation_id, repo, number, owner).catch(() => {});
+        }
       } catch (err) {
         result.errors.push(`issue #${number} comment: ${err.message}`);
       }
@@ -1025,7 +1073,7 @@ export function createGitHubReviewer(
           await learnFromMerged(ws, repoRow).catch((err) => result.errors.push(`learn: ${err.message}`));
         }
         if (phase !== 'reviews') {
-          const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= (gh.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
+          const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= aiSchedules(db, config).github.intervalMs;
           if (repoRow.sweep && due) result.swept = (await sweepRepo(ws, repoRow)).swept;
           if (gh.autoMerge !== false && repoRow.auto_merge) {
             const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));

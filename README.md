@@ -164,6 +164,19 @@ CURATION_MAX_AUTO_PER_PASS=10       # auto edits per project per pass
 CURATION_MAX_LINKS_PER_PASS=20      # auto links per project per pass
 ```
 
+Admins can turn the memory and GitHub checks on or off, and set how often each
+runs, in **Memories & skills → AI suggestions**. That choice covers the whole hub
+and wins over `CURATION_INTERVAL_MS` and `GITHUB_SWEEP_INTERVAL_MS`. Every check
+that is on also runs when the hub starts.
+
+**Accept improvements** (on by default) also applies suggestions that did not pass
+the strict limits above. Rules, skills and changes that could lose something still
+wait for a person. `CURATION_AUTO_APPLY=0` turns all automatic changes off.
+
+Admins and team owners can also turn **Improve memories** and **Solve GitHub
+issues** off for one project. These switches never turn on something that is off
+for the whole hub.
+
 Every automatic change is recorded in the activity feed and can be undone from
 the web UI. The effective settings are shown in the **Local AI** status line and
 at `GET /api/v1/workspaces/:slug/curation/status`.
@@ -207,7 +220,7 @@ GITHUB_MAX_AUTO_ISSUES_PER_PR=2   # issues from one PR review
 GITHUB_MAX_ISSUES_PER_DAY=2       # issues per repo per day
 GITHUB_MAX_PRS_PER_PASS=3         # PRs reviewed per worker pass
 GITHUB_SWEEP_FILES_PER_PASS=5     # files audited per swept repo
-GITHUB_SWEEP_INTERVAL_MS=3600000  # 1h; min 60000
+GITHUB_SWEEP_INTERVAL_MS=3600000  # 1h between GitHub checks (PRs, files, fixes); min 60000
 GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
 GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
 GITHUB_MAX_FIXES_PER_PASS=3       # issues attempted per worker pass
@@ -270,7 +283,13 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   checks is never merged automatically. When CI fails, the PR conflicts, or
   there is no CI, the AI comments once and leaves the PR to a person. It never
   merges a PR it did not open.
-- **Handoff.** When the local AI cannot solve such an issue safely, it comments
+- **Which issues.** In **AI suggestions → Solve GitHub issues**, an admin picks off,
+  issues the AI opened (default), or also unassigned issues from people with access
+  to the repo. Issues from strangers are never attempted.
+- **Retries.** If a model or the network fails, the issue is tried 3 times before
+  it is handed over. At most 5 issues per repo are handed over each day.
+- **Handoff.** When the local AI cannot solve such an issue safely, it assigns the
+  repo owner if GitHub allows it, always mentions the owner, and comments
   on the issue with a ready-to-run handoff prompt for Claude Code or Antigravity
   CLI. Both fix PRs and handoffs @mention everyone in `GITHUB_MENTION`
   (comma-separated, default: the repo owner). Each issue is only attempted once

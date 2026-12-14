@@ -8,6 +8,8 @@
  * can always be reverted; everything else waits for a person as a suggestion.
  */
 
+import { aiOptions, projectAiOptions } from './ai-options.js';
+import { aiSchedules } from './ai-schedules.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
@@ -513,6 +515,59 @@ export async function runCurationForWorkspace(
   };
 }
 
+/**
+ * Applies every waiting suggestion that can be undone without losing anything.
+ * Still left for a person: always-follow rules and skills, rewrites that drop a
+ * fact or would overwrite a newer edit, merges of notes that are not alike, and
+ * archiving a note that is new or in use.
+ */
+export function acceptPending(db, config, workspace) {
+  if (aiOptions(db, config).accept.value !== 'on') return [];
+  const settings = curationSettings(config);
+  const vectors = loadVectors(db, config, workspace.id);
+  const done = [];
+  const waiting = db
+    .prepare("SELECT * FROM learning_suggestions WHERE workspace_id = ? AND status = 'pending' ORDER BY created_at")
+    .all(workspace.id);
+  for (const row of waiting) {
+    // Read again each time: an earlier change may have merged or archived a note.
+    const active = new Map(listLearnings(db, workspace.id, { status: 'active', excludePersonal: true }).map((l) => [l.id, l]));
+    const learning = active.get(row.learning_id);
+    const other = row.duplicate_of ? active.get(row.duplicate_of) : null;
+    const guarded = (l) => l.always_follow || l.kind === 'skill' || l.kind === 'rule';
+    if (!learning || (row.duplicate_of && !other)) continue;
+    if (row.kind !== 'link' && (guarded(learning) || (other && guarded(other)))) continue;
+    if (row.kind === 'sharpen') {
+      if (!row.title || !row.body || learning.updated_at > row.created_at) continue;
+      if (!keepsFacts(`${learning.title}\n${learning.body}`, `${row.title}\n${row.body}`)) continue;
+      const ratio = row.body.length / (String(learning.body || '').length || 1);
+      if (ratio < 0.6 || ratio > 1.6) continue;
+    } else if (row.kind === 'merge') {
+      const a = vectors.get(learning.id);
+      const b = other && vectors.get(other.id);
+      if (!a || !b || cosine(a, b) < settings.linkThreshold) continue;
+    } else if (row.kind === 'stale') {
+      const age = Date.now() - Date.parse(learning.updated_at || learning.created_at || 0);
+      if (learning.reuse_count > 0 || !(age >= STALE_MIN_AGE_DAYS * DAY_MS)) continue;
+    } else if (row.kind !== 'link') continue;
+    try {
+      if (!applyRow(db, workspace.id, row, null, 'auto_applied')) continue;
+    } catch {
+      continue; // a refused change, such as one holding a secret, keeps waiting
+    }
+    done.push({
+      id: row.id,
+      kind: row.kind,
+      learning_id: learning.id,
+      duplicate_of: row.duplicate_of || null,
+      title: row.title || learning.title,
+      files: (learning.files || []).slice(0, 3),
+      repo: learning.repo || '',
+    });
+  }
+  return done;
+}
+
 export function listSuggestions(db, workspaceId, { status = 'pending', limit = 100 } = {}) {
   const common = `SELECT s.*, l.title AS learning_title, d.title AS duplicate_title
     FROM learning_suggestions s
@@ -596,9 +651,12 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
   let stopped = true;
   let nextEmbeddingsAt = Infinity;
   let nextCurationAt = Infinity;
+  let nextGithubAt = Infinity;
+  let lastCurationAt = 0;
+  let lastGithubAt = 0;
 
   const embeddingIntervalMs = Math.max(60_000, Number(config?.ai?.embeddings?.intervalMs) || 300_000);
-  const curationIntervalMs = Math.max(60_000, Number(config?.ai?.curation?.intervalMs) || 3_600_000);
+  const schedules = () => aiSchedules(db, config);
   const retryMs = Math.max(60_000, Number(config?.ai?.curation?.retryMs) || 300_000);
   const indexLimit = Math.max(1, Number(config?.ai?.embeddings?.indexLimit) || 500);
   const stats = {
@@ -693,6 +751,11 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       mergeHints: semantic.mergeHints,
       vectors: semantic.vectors,
     });
+    const accepted = acceptPending(db, config, ws);
+    if (accepted.length) {
+      curation.autoApplied = [...(curation.autoApplied || []), ...accepted];
+      curation.suggested = Math.max(0, (curation.suggested || 0) - accepted.length);
+    }
     if (curation.provider) stats.lastProvider = { ...curation.provider, at: new Date().toISOString() };
     bump('inspected', curation.inspected);
     bump('suggested', curation.suggested + (semantic.suggested || 0));
@@ -700,7 +763,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
     for (const change of curation.autoApplied || []) {
       remember(ws, change.kind, change.title);
-      publish(ws, AUTO_TOOL[change.kind] || 'ai_curation', `Local AI ${change.kind === 'stale' ? 'archived' : change.kind === 'merge' ? 'merged' : 'sharpened'} "${change.title}"`, {
+      publish(ws, AUTO_TOOL[change.kind] || 'ai_curation', `Local AI ${change.kind === 'stale' ? 'archived' : change.kind === 'link' ? 'linked' : change.kind === 'merge' ? 'merged' : 'sharpened'} "${change.title}"`, {
         nodeIds: memNodes(ws, [change.learning_id, change.duplicate_of]),
         meta: { kind: change.kind, suggestion_id: change.id, title: change.title, files: change.files || [], repo: change.repo || '', graphChanged: true },
       });
@@ -747,7 +810,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     let autoApplied = 0;
     let links = 0;
     const errors = [];
-    const rows = workspaces();
+    const rows = workspaces().filter((ws) => projectAiOptions(db, ws.id).memory);
     for (const ws of rows) {
       try {
         const result = await inProject(ws, 'curating memories', () => curateWorkspace(ws));
@@ -784,7 +847,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       })
     : null;
 
-  async function githubAll() {
+  async function githubAll({ phases = ['reviews', 'work'] } = {}) {
     if (!reviewer) return { reviewed: 0, workspaces: 0, errors: [] };
     const rows = db
       .prepare('SELECT DISTINCT w.id, w.slug, w.name, w.ai_brief_json FROM workspaces w JOIN github_repos r ON r.workspace_id = w.id WHERE r.enabled = 1')
@@ -792,7 +855,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     let reviewed = 0;
     const errors = [];
     // Every project's PR reviews first, then the slow sweeps and fixes.
-    for (const phase of ['reviews', 'work']) {
+    for (const phase of phases) {
       for (const ws of rows) {
         stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: phase === 'reviews' ? 'reviewing' : 'sweeping', since: new Date().toISOString() };
         try {
@@ -818,7 +881,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       const off = { skipped: true, reason: 'switched off', errors: [] };
       const embeddings = options.embeddings === false ? { skipped: true, errors: [] } : await indexAll();
       const curation = options.curation === false ? { skipped: true, errors: [] } : chatOff ? off : await curateAll();
-      const github = options.github === false ? { skipped: true, errors: [] } : chatOff ? off : await githubAll();
+      const github = options.github === false ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: options.githubPhases });
       const errors = [...(embeddings.errors || []), ...(curation.errors || []), ...(github.errors || [])];
       const result = { embeddings, curation, github, errors };
       stats.runs += 1;
@@ -845,38 +908,70 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     } finally {
       stats.current = null;
       running = false;
+      // A pull request that arrived during this pass must not wait for the next scheduled one.
+      if (reviewer?.pending() && !options.githubPhases) reviewQueued();
     }
   }
 
   function backoffMs() {
     if (!stats.consecutiveFailures) return 0;
-    return Math.min(curationIntervalMs, retryMs * 2 ** Math.min(stats.consecutiveFailures - 1, 4));
+    return Math.min(schedules().memory.intervalMs, retryMs * 2 ** Math.min(stats.consecutiveFailures - 1, 4));
+  }
+
+  /** Sets the next time for the parts that just ran. Counted from the end, so a slow pass never runs back to back. */
+  function planNext({ embeddings, curation, github }) {
+    const now = Date.now();
+    const backoff = backoffMs();
+    const plan = schedules();
+    if (embeddings) nextEmbeddingsAt = now + embeddingIntervalMs + backoff;
+    if (curation) lastCurationAt = now;
+    if (github) lastGithubAt = now;
+    if (curation) nextCurationAt = plan.memory.enabled ? now + plan.memory.intervalMs + backoff : Infinity;
+    if (github) nextGithubAt = plan.github.enabled ? now + plan.github.intervalMs + backoff : Infinity;
+    if (backoff && config?.ai?.embeddings?.enabled) nextEmbeddingsAt = Math.min(nextEmbeddingsAt, now + backoff);
   }
 
   function scheduleNext() {
     if (stopped) return;
     if (timer) clearTimeout(timer);
+    timer = null;
     const now = Date.now();
-    const delay = Math.max(1000, Math.min(nextEmbeddingsAt, nextCurationAt) - now);
-    stats.nextRunAt = new Date(now + delay).toISOString();
+    const next = Math.min(nextEmbeddingsAt, nextCurationAt, nextGithubAt);
+    stats.nextRunAt = Number.isFinite(next) ? new Date(Math.max(now, next)).toISOString() : null;
+    if (!Number.isFinite(next)) return;
     timer = setTimeout(async () => {
       timer = null;
       if (stopped) return;
       const tick = Date.now();
-      const doEmbeddings = config?.ai?.embeddings?.enabled && tick >= nextEmbeddingsAt;
-      const doCuration = config?.ai?.curation?.enabled && tick >= nextCurationAt;
-      if (!doEmbeddings && !doCuration) {
-        scheduleNext();
-        return;
+      const plan = schedules();
+      const due = {
+        embeddings: Boolean(config?.ai?.embeddings?.enabled) && tick >= nextEmbeddingsAt,
+        curation: plan.memory.enabled && tick >= nextCurationAt,
+        github: plan.github.enabled && tick >= nextGithubAt,
+      };
+      if (due.embeddings || due.curation || due.github) {
+        const result = await runOnce(due);
+        if (result.skipped) {
+          // Another pass is busy: try again soon.
+          const soon = Date.now() + 30_000;
+          if (due.embeddings) nextEmbeddingsAt = soon;
+          if (due.curation) nextCurationAt = soon;
+          if (due.github) nextGithubAt = soon;
+        } else {
+          planNext(due);
+        }
       }
-      await runOnce({ embeddings: doEmbeddings, curation: doCuration });
-      const backoff = backoffMs();
-      if (doEmbeddings) nextEmbeddingsAt = tick + embeddingIntervalMs + backoff;
-      if (doCuration) nextCurationAt = tick + curationIntervalMs + backoff;
-      if (backoff) nextEmbeddingsAt = Math.min(nextEmbeddingsAt, tick + backoff);
       scheduleNext();
-    }, delay);
+    }, Math.max(1000, next - now));
     timer.unref?.();
+  }
+
+  /** A schedule changed: keep counting from the last run, so a shorter time can start a check at once. */
+  function reschedule() {
+    const plan = schedules();
+    nextCurationAt = plan.memory.enabled ? lastCurationAt + plan.memory.intervalMs : Infinity;
+    nextGithubAt = plan.github.enabled ? lastGithubAt + plan.github.intervalMs : Infinity;
+    scheduleNext();
   }
 
   /** "Run now" for one project: embed, link and curate, with live TV events. */
@@ -898,18 +993,13 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
   function start() {
     if (!stopped) return;
     stopped = false;
-    const now = Date.now();
-    nextEmbeddingsAt = config?.ai?.embeddings?.enabled ? now : Infinity;
-    nextCurationAt = config?.ai?.curation?.enabled ? now : Infinity;
+    const plan = schedules();
+    const first = { embeddings: Boolean(config?.ai?.embeddings?.enabled), curation: plan.memory.enabled, github: plan.github.enabled };
     // First pass happens on boot, so new memories are indexed and reviewed at once.
     setImmediate(async () => {
       if (stopped) return;
-      await runOnce();
-      const backoff = backoffMs();
-      const bootedAt = Date.now();
-      nextEmbeddingsAt = bootedAt + embeddingIntervalMs + backoff;
-      nextCurationAt = bootedAt + curationIntervalMs + backoff;
-      if (backoff) nextEmbeddingsAt = Math.min(nextEmbeddingsAt, bootedAt + backoff);
+      await runOnce(first);
+      planNext(first);
       scheduleNext();
     });
   }
@@ -922,30 +1012,40 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   function status() {
     const iso = (value) => (Number.isFinite(value) ? new Date(value).toISOString() : null);
+    const ran = (value) => (value ? iso(value) : null);
+    const plan = schedules();
     if (stats.today.date !== today()) bump('embedded', 0);
     return {
       running: running || Boolean(stats.current),
       chatPaused: allTargetsOff(config),
       embeddingIntervalMs,
-      curationIntervalMs,
+      curationIntervalMs: plan.memory.intervalMs,
       retryMs,
       nextEmbeddingsAt: iso(nextEmbeddingsAt),
       nextCurationAt: iso(nextCurationAt),
+      schedules: {
+        memory: { ...plan.memory, lastRunAt: ran(lastCurationAt), nextRunAt: iso(nextCurationAt) },
+        github: { ...plan.github, lastRunAt: ran(lastGithubAt), nextRunAt: iso(nextGithubAt) },
+      },
       ...stats,
       today: { ...stats.today },
       recent: [...stats.recent],
     };
   }
 
+  /** Reviews the pull requests GitHub told us about. File sweeps keep to the schedule. */
+  function reviewQueued() {
+    if (running || stopped || allTargetsOff(config) || !schedules().github.enabled) return;
+    setImmediate(() => runOnce({ embeddings: false, curation: false, githubPhases: ['reviews'] }).catch(() => {}));
+  }
+
   /** A webhook arrived: queue the PR and review it now if the worker is idle. */
   function enqueuePull(repo, number) {
-    if (!reviewer) return 0;
+    if (!reviewer || !schedules().github.enabled) return 0;
     const n = reviewer.enqueue(repo, number);
-    if (n && !running && !stopped) {
-      setImmediate(() => runOnce({ embeddings: false, curation: false }).catch(() => {}));
-    }
+    if (n) reviewQueued();
     return n;
   }
 
-  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, reviewer, status };
+  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, reschedule, reviewer, status };
 }

@@ -12,6 +12,7 @@ import { embedTexts, indexLearnings, rankLearningsSemantic } from '../src/embedd
 import {
   applyLearningSuggestion,
   curationSettings,
+  acceptPending,
   createImprovementWorker,
   dismissLearningSuggestion,
   listSuggestions,
@@ -422,6 +423,79 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal(again.autoApplied.length, 0);
     });
 
+    it('skips a project whose memory switch is off, and still checks the others', async () => {
+      const off = await makeWs('Switched Off Lab');
+      const on = await makeWs('Switched On Lab');
+      const a = note(off, 'Quiet note');
+      const b = note(on, 'Busy note');
+      const url = `${base}/api/v1/workspaces/${off.slug}/curation`;
+      const post = (body) => fetch(`${url}/project`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+      app.db.prepare("UPDATE users SET role = 'member'").run();
+      const roles = app.db.prepare('SELECT team_id, user_id, role FROM team_members').all();
+      app.db.prepare("UPDATE team_members SET role = 'member'").run();
+      assert.equal((await post({ option: 'memory', enabled: false })).status, 403);
+      for (const r of roles) app.db.prepare('UPDATE team_members SET role = ? WHERE team_id = ? AND user_id = ?').run(r.role, r.team_id, r.user_id);
+      app.db.prepare("UPDATE users SET role = 'admin'").run();
+      for (const body of [{}, { option: 'constructor', enabled: false }, { option: 'memory', enabled: 'no' }]) assert.equal((await post(body)).status, 400);
+      assert.deepEqual((await (await post({ option: 'memory', enabled: false })).json()).project, { memory: false, issues: true });
+      assert.equal((await (await fetch(`${url}/status`, { headers: { cookie } })).json()).project.memory, false);
+
+      curationReply = () => ({ suggestions: [] });
+      await createImprovementWorker(app.db, app.config, { fetchImpl }).curateAll();
+      const seen = (id) => app.db.prepare('SELECT last_curated_at FROM learnings WHERE id = ?').get(id).last_curated_at;
+      assert.ok(!seen(a.id));
+      assert.ok(seen(b.id));
+
+      // Pressing Check now still works.
+      assert.equal((await fetch(`${url}/run`, { method: 'POST', headers: { cookie } })).status, 200);
+      assert.ok(seen(a.id));
+    });
+
+    it('accepts waiting suggestions on its own, but leaves unsafe ones for a person', async () => {
+      const lab = await makeWs('Accept Lab');
+      const other = note(lab, 'Other note');
+      const add = (kind, learning, extra = {}) => {
+        const id = `${lab.id}-${kind}-${learning.id}`;
+        app.db
+          .prepare(
+            `INSERT INTO learning_suggestions (id, workspace_id, learning_id, duplicate_of, kind, title, body, rationale, source_hash, status, created_by, created_at, updated_at, confidence)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'r', ?, 'pending', 'local-curation', ?, ?, 0.1)`,
+          )
+          .run(id, lab.id, learning.id, extra.duplicate_of || null, kind, extra.title || '', extra.body || '', id, extra.at || '2999-01-01', '2999-01-01');
+        return id;
+      };
+      const good = note(lab, 'Good note');
+      const rule = note(lab, 'Rule note', { always_follow: true });
+      const facts = note(lab, 'Fact note', { body: 'Wait 10 minutes then run `npm test`.' });
+      const edited = note(lab, 'Edited note');
+      const fresh = note(lab, 'Fresh note');
+      const apart = note(lab, 'Unrelated note');
+      const ok = add('sharpen', good, { title: 'Good note, clear', body: 'Good note body, clearer' });
+      add('sharpen', rule, { title: 'Rule, clear', body: 'Rule note body, clearer' });
+      add('sharpen', facts, { title: 'Fact note', body: 'Wait a while, then run the tests.' });
+      add('sharpen', edited, { title: 'Edited, clear', body: 'Edited note body, clearer', at: '2000-01-01' });
+      add('stale', fresh);
+      add('merge', apart, { duplicate_of: other.id }); // no vectors: likeness unknown
+
+      const post = (body) =>
+        fetch(`${base}/api/v1/workspaces/${lab.slug}/curation/option`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+      app.db.prepare("UPDATE users SET role = 'member'").run();
+      assert.equal((await post({ option: 'accept', value: 'off' })).status, 403);
+      app.db.prepare("UPDATE users SET role = 'admin'").run();
+      for (const body of [{}, { option: 'constructor', value: 'on' }, { option: 'accept', value: 'team' }, { option: 'issues', value: 'own' }]) assert.equal((await post(body)).status, 400);
+
+      assert.equal((await post({ option: 'accept', value: 'off' })).status, 200);
+      assert.deepEqual(acceptPending(app.db, app.config, lab), []);
+      assert.equal((await post({ option: 'accept', value: 'on' })).status, 200);
+      assert.deepEqual(acceptPending(app.db, app.config, lab).map((a) => a.id), [ok]);
+      assert.equal(listSuggestions(app.db, lab.id).length, 5);
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(good.id).title, 'Good note, clear');
+
+      const undo = await fetch(`${base}/api/v1/workspaces/${lab.slug}/curation/suggestions/${ok}/revert`, { method: 'POST', headers: { cookie } });
+      assert.equal(undo.status, 200);
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(good.id).title, 'Good note');
+    });
+
     it('stores AI events through the real live hub so TVs receive them', async () => {
       const liveWs = await makeWs('Live Lab');
       note(liveWs, 'Lynx live note');
@@ -524,6 +598,74 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal(settings.maxAutoPerPass, 10);
       assert.equal(settings.maxLinksPerPass, 20);
     });
+  });
+
+  it('lets only an admin set how often the AI works, and remembers it', async () => {
+    const url = `${base}/api/v1/workspaces/${ws.slug}/curation`;
+    const post = (body) =>
+      fetch(`${url}/schedule`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+    const status = async () => (await (await fetch(`${url}/status`, { headers: { cookie } })).json()).worker.schedules;
+
+    const before = await status();
+    assert.equal(before.memory.intervalMs, 3_600_000);
+    assert.equal(before.memory.enabled, true);
+    assert.equal(before.github.available, false); // no GitHub App in this test
+
+    app.db.prepare("UPDATE users SET role = 'member'").run();
+    assert.equal((await post({ target: 'memory', enabled: false })).status, 403);
+    app.db.prepare("UPDATE users SET role = 'admin'").run();
+
+    for (const body of [
+      { target: 'other', enabled: true },
+      { target: 'constructor', enabled: true },
+      { target: 'memory' },
+      { target: 'memory', enabled: 'no' },
+      { target: 'memory', interval_minutes: 1 },
+      { target: 'memory', interval_minutes: 99_999 },
+      { target: 'memory', interval_minutes: '60' },
+      { target: 'github', enabled: true },
+    ]) assert.equal((await post(body)).status, 400, JSON.stringify(body));
+
+    assert.equal((await post({ target: 'memory', interval_minutes: 180 })).status, 200);
+    assert.equal((await status()).memory.intervalMs, 10_800_000);
+
+    const off = (await (await post({ target: 'memory', enabled: false })).json()).schedules.memory;
+    assert.equal(off.enabled, false);
+    assert.equal(off.intervalMs, 10_800_000); // turning it off keeps the chosen time
+    assert.equal(off.nextRunAt, null);
+
+    // A restarted hub reads the saved choice.
+    assert.equal(createImprovementWorker(app.db, app.config, { fetchImpl }).status().schedules.memory.enabled, false);
+
+    const on = (await (await post({ target: 'memory', enabled: true, interval_minutes: 60 })).json()).schedules.memory;
+    assert.equal(on.enabled, true);
+    assert.ok(on.nextRunAt);
+  });
+
+  it('keeps memory and GitHub on separate timers, and obeys GitHub off', async () => {
+    const config = { ...app.config, ai: { ...app.config.ai, embeddings: { enabled: false } }, github: { enabled: true, sweepIntervalMs: 900_000 } };
+    const worker = createImprovementWorker(app.db, config, { fetchImpl, githubClient: {} });
+    worker.start();
+    try {
+      for (let i = 0; i < 200 && !worker.status().schedules.github.nextRunAt; i++) await new Promise((r) => setTimeout(r, 10));
+      const { memory, github } = worker.status().schedules;
+      const wait = (s) => Date.parse(s.nextRunAt) - Date.parse(s.lastRunAt);
+      assert.ok(wait(github) >= 900_000);
+      assert.ok(wait(memory) >= 3_600_000);
+
+      app.db.prepare("INSERT INTO local_ai_schedules (id, enabled, interval_ms, updated_at) VALUES ('github', 0, 900000, '')").run();
+      worker.reschedule();
+      assert.equal(worker.status().schedules.github.nextRunAt, null);
+      assert.ok(worker.status().schedules.memory.nextRunAt);
+      assert.equal(worker.enqueuePull('a/b', 1), 0);
+
+      app.db.prepare("UPDATE local_ai_schedules SET enabled = 1, interval_ms = 7200000 WHERE id = 'github'").run();
+      worker.reschedule();
+      assert.equal(wait(worker.status().schedules.github), 7_200_000);
+    } finally {
+      worker.stop();
+      app.db.prepare("DELETE FROM local_ai_schedules WHERE id = 'github'").run();
+    }
   });
 
   it('lets only an admin switch local models off, remembers it, and pauses the worker', async () => {

@@ -1,5 +1,7 @@
-import { MemoryGraphView } from './graph.js?v=20261129k';
+import { MemoryGraphView } from './graph.js?v=20261203b';
 import { renderSlideCanvas } from './slides-ui.js';
+import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
+import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
 
 const state = {
   user: null,
@@ -55,6 +57,11 @@ function toast(msg) {
   }, 2600);
 }
 
+async function copyText(text, message = 'Copied to clipboard') {
+  await navigator.clipboard.writeText(text);
+  toast(message);
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     method: opts.method || 'GET',
@@ -105,7 +112,7 @@ async function boot() {
   state.user = status.user;
   $('authGate').hidden = true;
   $('appShell').hidden = false;
-  $('userBadge').textContent = `${state.user.display_name} (${state.user.role})`;
+  $('accountBtn').innerHTML = `<i class="avatar">${esc(state.user.display_name.slice(0, 1).toUpperCase())}</i><span class="grow"><b>${esc(state.user.display_name)}</b><small>${esc(state.user.role)}</small></span>${icon('down')}`;
 
   await loadWorkspaces();
   initGraphView();
@@ -182,24 +189,16 @@ $('authForm').addEventListener('submit', async (e) => {
   }
 });
 
-$('logoutBtn').addEventListener('click', async () => {
+async function signOut() {
   await api('/api/v1/auth/logout', { method: 'POST' });
   window.location.reload();
-});
+}
 
 // ---------------- WORKSPACES & TABS ----------------
 
 async function loadWorkspaces(selectSlug = null) {
   const { workspaces } = await api('/api/v1/workspaces');
   state.workspaces = workspaces;
-
-  const sel = $('workspaceSelect');
-  sel.innerHTML = workspaces
-    .map(
-      (w) =>
-        `<option value="${esc(w.slug)}">${esc(w.name)} (${w.learning_count}m · ${w.deck_count}d)</option>`,
-    )
-    .join('');
 
   const target =
     workspaces.find((w) => w.slug === selectSlug) ||
@@ -208,9 +207,8 @@ async function loadWorkspaces(selectSlug = null) {
     null;
 
   state.activeWorkspace = target;
-  if (target) sel.value = target.slug;
   syncTvWorkspaceSelect();
-  renderProjectContext();
+  renderShell();
 }
 
 function syncTvWorkspaceSelect() {
@@ -225,28 +223,44 @@ function syncTvWorkspaceSelect() {
   tvSel.value = $('graphAllWs')?.checked ? 'all' : state.activeWorkspace?.slug || 'all';
 }
 
-$('workspaceSelect').addEventListener('change', async (e) => {
-  state.activeWorkspace = state.workspaces.find((w) => w.slug === e.target.value) || null;
-  renderProjectContext({ flash: true });
+async function switchProject(slug) {
+  state.activeWorkspace = state.workspaces.find((w) => w.slug === slug) || null;
+  $('graphAllWs').checked = false;
   state.activeDeck = null;
   state.activeSlideIndex = 0;
+  renderShell();
+  renderGraphMode();
+  syncTvWorkspaceSelect();
+  rememberPlace();
   connectLiveStream();
   await refreshActiveTab();
-});
+}
 
-document.querySelectorAll('.nav-tab').forEach((btn) => {
-  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-});
 $('ghFindingFilter')?.addEventListener('change', () => loadIntegrationsTab());
 
-function switchTab(tab) {
+function showPanel(tab) {
   state.activeTab = tab;
-  document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
+}
+
+function switchTab(tab) {
+  closeSidebar();
+  showPanel(tab);
+  renderGraphMode();
+  rememberPlace();
   if (tab === 'graph' && state.graphView) {
     requestAnimationFrame(() => state.graphView.resize());
   }
-  refreshActiveTab();
+  return refreshActiveTab();
+}
+
+/** Keeps the project and page in the address, so a reload or a shared link opens the same place. */
+function rememberPlace() {
+  if (state.tvMode) return;
+  const params = new URLSearchParams();
+  if (state.activeWorkspace) params.set('w', state.activeWorkspace.slug);
+  params.set('tab', state.activeTab);
+  window.history.replaceState({}, '', `/#${params}`);
 }
 
 function applyHashNavigation() {
@@ -265,25 +279,18 @@ function applyHashNavigation() {
 
   if (w && state.workspaces.some((x) => x.slug === w)) {
     state.activeWorkspace = state.workspaces.find((x) => x.slug === w);
-    $('workspaceSelect').value = w;
   }
   if (wantAll) {
     $('graphAllWs').checked = true;
   }
   if (wantTv) {
-    state.activeTab = 'graph';
-    document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'graph'));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-graph'));
+    showPanel('graph');
     setTvMode(true);
     return;
   }
   const ghError = params.get('github-error');
   if (ghError) setTimeout(() => toast(ghError), 300);
-  if (tab && ['graph', 'memories', 'brand', 'slides', 'integrations', 'connect'].includes(tab)) {
-    state.activeTab = tab;
-    document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-graph` ? false : p.id === `tab-${tab}`));
-  }
+  if (pageById(tab)) showPanel(tab);
 }
 
 // ---------------- ACTIVE PROJECT CONTEXT ----------------
@@ -294,71 +301,189 @@ const projectHue = (slug) => {
   return h;
 };
 
-/** Makes it obvious which project the current tab reads and changes. */
-function renderProjectContext({ flash = false } = {}) {
-  const el = $('projectContext');
-  if (!el) return;
+const exportDeck = (deck) => {
+  if (!deck || !state.activeWorkspace) return;
+  window.open(
+    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(deck.slug)}/export.html`,
+    '_blank',
+    'noopener',
+  );
+};
+const hasProject = () => Boolean(state.activeWorkspace);
+const canManageProject = () => Boolean(state.activeWorkspace?.can_delete);
+const hasDeck = () => Boolean(state.activeDeck);
+const hasPrepared = () => Boolean(state.preparedDeck);
+
+// Every menu action, defined once. Sidebar, header, page buttons and "Find anything" all run these.
+// `page` is the page an action needs; `when` hides it where it cannot work.
+const ACTIONS = {
+  'project.new': { label: 'New project', icon: 'plus', run: openNewProjectModal },
+  'project.repos': { label: 'Manage repos', icon: 'repo', when: canManageProject, run: () => openReposModal(state.activeWorkspace) },
+  'project.delete': { label: 'Delete project', icon: 'trash', danger: true, when: canManageProject, run: () => openDeleteWorkspaceModal(state.activeWorkspace) },
+  'account.logout': { label: 'Sign out', icon: 'exit', run: signOut },
+  'memory.new': { label: 'New memory', icon: 'plus', when: hasProject, run: () => openMemoryModal() },
+  'memory.suggest': {
+    label: 'AI suggestions',
+    icon: 'ai',
+    page: 'memories',
+    when: hasProject,
+    run: () => {
+      showAiPanel(true);
+      $('aiPanel').focus();
+    },
+  },
+  'graph.freeze': {
+    label: () => (state.graphView?.frozen ? 'Resume movement' : 'Freeze movement'),
+    icon: 'pause',
+    page: 'graph',
+    when: () => !showsTv(),
+    run: () => state.graphView.setFrozen(!state.graphView.frozen),
+  },
+  'graph.fit': { label: 'Fit graph to screen', icon: 'search', page: 'graph', when: () => !showsTv(), run: () => state.graphView.fitToScreen() },
+  'tv.map': { label: 'Open TV view full size', icon: 'tv', run: () => window.open(tvUrl(), '_blank', 'noopener') },
+  'tv.link': { label: 'Copy TV link', icon: 'link', run: () => openCopyTvLinkModal() },
+  'tv.pair': { label: 'Pair a TV', icon: 'tv', run: () => openPairTvModal() },
+  'brand.save': { label: 'Save brand kit', icon: 'save', page: 'brand', when: hasProject, run: saveBrand },
+  'brand.present': { label: 'Present brand deck', icon: 'play', page: 'brand', when: hasPrepared, run: presentBrandDeck },
+  'brand.edit': { label: 'Edit brand deck', icon: 'edit', page: 'brand', when: hasPrepared, run: editBrandDeck },
+  'brand.export': { label: 'Export brand deck', icon: 'export', page: 'brand', when: hasPrepared, run: () => exportDeck(state.preparedDeck) },
+  'brand.sync': { label: 'Refresh brand deck', icon: 'sync', page: 'brand', when: hasProject, run: syncBrandPresentation },
+  'deck.save': { label: 'Save deck', icon: 'save', page: 'slides', when: hasDeck, run: saveDeck },
+  'deck.new': { label: 'New deck', icon: 'plus', page: 'slides', when: hasProject, run: openNewDeckModal },
+  'deck.present': { label: 'Present deck', icon: 'play', page: 'slides', when: hasDeck, run: openPresent },
+  'deck.export': { label: 'Export deck', icon: 'export', page: 'slides', when: hasDeck, run: () => exportDeck(state.activeDeck) },
+  'deck.sync': { label: 'Refresh prepared deck', icon: 'sync', page: 'slides', when: hasProject, run: syncPreparedDeck },
+  'deck.delete': { label: 'Delete deck', icon: 'trash', danger: true, page: 'slides', when: hasDeck, run: deleteDeck },
+  'slide.add': { label: 'Add slide', icon: 'plus', page: 'slides', when: hasDeck, run: addSlide },
+  'slide.up': { label: 'Move slide up', icon: 'up', page: 'slides', when: hasDeck, run: moveSlideUp },
+  'slide.down': { label: 'Move slide down', icon: 'lower', page: 'slides', when: hasDeck, run: moveSlideDown },
+  'slide.copy': { label: 'Duplicate slide', icon: 'copy', page: 'slides', when: hasDeck, run: duplicateSlide },
+  'slide.delete': { label: 'Remove slide', icon: 'trash', danger: true, page: 'slides', when: hasDeck, run: removeSlide },
+  'device.connect': { label: 'Connect a machine', icon: 'plus', page: 'connect', when: hasProject, run: createCliCode },
+  'ai.add': { label: 'Add AI provider', icon: 'plus', page: 'ai', when: hasProject, run: openAiProviderModal },
+};
+
+const actionLabel = (a) => (typeof a.label === 'function' ? a.label() : a.label);
+const canRun = (id) => !ACTIONS[id].when || ACTIONS[id].when();
+
+function runAction(id) {
+  const action = ACTIONS[id];
+  return runSafely(
+    async () => {
+      if (action.page && state.activeTab !== action.page) await switchTab(action.page);
+      if (!canRun(id)) return toast('Not available here yet');
+      await action.run();
+    },
+    (err) => toast(err.message),
+  );
+}
+
+/** Turns action ids into menu items, dropping unavailable ones and stray dividers. */
+function menuItems(ids) {
+  const items = ids
+    .filter((id) => id === 'divider' || canRun(id))
+    .map((id) => (id === 'divider' ? id : { ...ACTIONS[id], label: actionLabel(ACTIONS[id]), run: () => runAction(id) }));
+  return items.filter((x, i) => x !== 'divider' || (i > 0 && i < items.length - 1 && items[i - 1] !== 'divider'));
+}
+
+const projectHint = (w) => `${w.learning_count ?? 0} ${w.learning_count === 1 ? 'memory' : 'memories'}`;
+
+function projectMenuItems() {
+  return [
+    { heading: 'Projects' },
+    ...state.workspaces.map((w) => ({
+      label: w.name,
+      hint: projectHint(w),
+      dot: { hue: projectHue(w.slug) },
+      current: w.slug === state.activeWorkspace?.slug,
+      run: () => runSafely(() => switchProject(w.slug), (err) => toast(err.message)),
+    })),
+    'divider',
+    ...menuItems(PROJECT_MENU),
+  ];
+}
+
+function paletteItems() {
+  return [
+    ...PAGES.map((p) => ({ label: p.label, icon: p.icon, hint: 'Page', run: () => runSafely(() => switchTab(p.id), (err) => toast(err.message)) })),
+    ...Object.keys(ACTIONS)
+      // An action on another page is offered when its page can be opened; it is checked again once there.
+      .filter((id) => canRun(id) || (ACTIONS[id].page && ACTIONS[id].page !== state.activeTab && hasProject()))
+      .map((id) => ({ ...ACTIONS[id], label: actionLabel(ACTIONS[id]), hint: pageById(ACTIONS[id].page)?.label || 'Action', run: () => runAction(id) })),
+    ...state.workspaces.map((w) => ({ label: w.name, icon: 'memory', hint: 'Switch project', run: () => runSafely(() => switchProject(w.slug), (err) => toast(err.message)) })),
+  ];
+}
+
+const openSidebar = () => document.body.classList.add('sidebar-open');
+const closeSidebar = () => document.body.classList.remove('sidebar-open');
+
+/** Draws the sidebar and page header for the active project and page. */
+function renderShell() {
   const ws = state.activeWorkspace;
-  const tabLabel = document.querySelector(`.nav-tab[data-tab="${state.activeTab}"]`)?.textContent || '';
-  const allGraph = state.activeTab === 'graph' && $('graphAllWs')?.checked;
-  if (!ws && !allGraph) {
-    el.hidden = true;
-    return;
-  }
-  el.hidden = false;
+  const page = pageById(state.activeTab);
+  const allProjects = state.activeTab === 'graph' && $('graphAllWs').checked;
   document.querySelectorAll('[data-project-name]').forEach((n) => {
     n.textContent = ws ? `· ${ws.name}` : '';
   });
-  el.classList.toggle('all', Boolean(allGraph));
-  el.style.setProperty('--project-hue', String(projectHue(ws?.slug)));
-  if (allGraph) {
-    el.innerHTML = `<span class="pc-label">Viewing</span><span class="pc-name">All projects</span><span class="pc-hint">View only · pick one project to change it</span>`;
-    return;
+  $('projectBtn').innerHTML = `<i class="project-dot" style="--project-hue:${projectHue(ws?.slug)}"></i>
+    <span class="grow"><b>${esc(ws?.name || 'No project yet')}</b><small>${esc(ws ? [ws.team_name, projectHint(ws)].filter(Boolean).join(' · ') : 'Create one to start')}</small></span>${icon('down')}`;
+  const groups = [...new Set(PAGES.map((p) => p.group))];
+  $('navPages').innerHTML = groups
+    .map(
+      (g) => `<div class="nav-group"><div class="menu-heading">${esc(g)}</div>${PAGES.filter((p) => p.group === g)
+        .map((p) => `<button class="nav-item" type="button" data-page="${p.id}"${p.id === page.id ? ' aria-current="page"' : ''}>${icon(p.icon)}<span>${esc(p.label)}</span></button>`)
+        .join('')}</div>`,
+    )
+    .join('');
+  $('pageTitle').textContent = page.label;
+  $('pageHint').textContent = allProjects ? 'Showing all projects. New memories still go to the project in the menu.' : page.hint;
+  document.title = `${page.label} · Trail Hub`;
+  const primary = $('pagePrimary');
+  primary.hidden = !page.primary || !canRun(page.primary);
+  if (!primary.hidden) {
+    primary.dataset.action = page.primary;
+    primary.innerHTML = `${icon(ACTIONS[page.primary].icon)}${esc(actionLabel(ACTIONS[page.primary]))}`;
   }
-  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  const meta = [ws.team_name, plural(ws.learning_count ?? 0, 'memory').replace(/memorys$/, 'memories'), plural((ws.repos || []).length, 'repo')]
-    .filter(Boolean)
-    .join(' · ');
-  el.innerHTML = `
-    <span class="pc-label">Project</span>
-    <span class="pc-name">${esc(ws.name)}</span>
-    <span class="pc-meta">${esc(meta)}</span>
-    <span class="pc-hint">${esc(tabLabel)} changes apply to this project</span>
-    <div class="pc-actions">
-      <button id="pcSwitchBtn" class="btn ghost xs" type="button">Switch project</button>
-      ${
-        ws.can_delete
-          ? '<button id="pcReposBtn" class="btn ghost xs" type="button" title="Remove unwanted repos from this project memories">Manage repos</button>'
-          : ''
-      }
-      ${
-        ws.can_delete
-          ? '<button id="pcDeleteBtn" class="btn ghost xs danger" type="button" title="Permanently delete this project and everything in it">Delete project</button>'
-          : ''
-      }
-    </div>`;
-  $('pcSwitchBtn').addEventListener('click', () => {
-    const sel = $('workspaceSelect');
-    sel.focus();
-    sel.showPicker?.();
-  });
-  $('pcReposBtn')?.addEventListener('click', () => openReposModal(ws));
-  $('pcDeleteBtn')?.addEventListener('click', () => openDeleteWorkspaceModal(ws));
-  if (flash) {
-    el.classList.add('flash');
-    setTimeout(() => el.classList.remove('flash'), 700);
-  }
+  $('pageMore').hidden = !menuItems(page.more).length;
 }
 
+const openPalette = initPalette({ box: $('palette'), input: $('paletteInput'), list: $('paletteList'), getItems: paletteItems });
+
+$('projectBtn').addEventListener('click', (e) => toggleMenu(e.currentTarget, projectMenuItems()));
+$('accountBtn').addEventListener('click', (e) => toggleMenu(e.currentTarget, menuItems(ACCOUNT_MENU)));
+$('pageMore').addEventListener('click', (e) => toggleMenu(e.currentTarget, menuItems(pageById(state.activeTab).more)));
+$('graphFilterBtn').addEventListener('click', (e) => togglePopover(e.currentTarget, $('graphFilterPanel')));
+$('findBtn').addEventListener('click', openPalette);
+$('sidebarBtn').addEventListener('click', openSidebar);
+$('sidebarShade').addEventListener('click', closeSidebar);
+document.addEventListener('click', (e) => {
+  const page = e.target.closest('[data-page]');
+  if (page) runSafely(() => switchTab(page.dataset.page), (err) => toast(err.message));
+  const action = e.target.closest('[data-action]');
+  if (action) runAction(action.dataset.action);
+});
+window.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k') return;
+  if ($('appShell').hidden || state.tvMode || !$('modalBackdrop').hidden || !$('presentOverlay').hidden) return;
+  e.preventDefault();
+  if ($('palette').hidden) openPalette();
+});
+
 async function refreshActiveTab() {
-  renderProjectContext();
-  if (!state.activeWorkspace && state.activeTab !== 'connect') return;
-  if (state.activeTab === 'graph') await loadGraph();
-  if (state.activeTab === 'memories') await loadMemories();
-  if (state.activeTab === 'brand') await loadBrand();
-  if (state.activeTab === 'slides') await loadSlidesTab();
-  if (state.activeTab === 'integrations') await loadIntegrationsTab();
-  if (state.activeTab === 'connect') await loadConnectTab();
+  renderShell();
+  const tab = state.activeTab;
+  if (!state.activeWorkspace && !['connect', 'team'].includes(tab)) return;
+  if (tab === 'graph') await loadGraph();
+  if (tab === 'memories') {
+    mountAiPanel();
+    await loadMemories();
+  }
+  if (tab === 'brand') await loadBrand();
+  if (tab === 'slides') await loadSlidesTab();
+  if (tab === 'integrations') await loadIntegrationsTab();
+  if (['connect', 'ai', 'team'].includes(tab)) await loadConnectTab();
+  // Loading can make more actions available, such as once a deck is open.
+  renderShell();
 }
 
 // ---------------- GITHUB & TOOLS ----------------
@@ -436,7 +561,7 @@ function renderGitHub(base, gh) {
                       enabled: 'Active',
                       review_prs: 'Review PRs',
                       sweep: 'Sweep files (may open issues)',
-                      auto_fix: 'Auto-fix AI issues (opens PR)',
+                      auto_fix: 'Solve issues (opens PR)',
                       auto_merge: 'Merge its own PRs when CI passes',
                     }[key]
                   }</label>`,
@@ -589,8 +714,7 @@ function renderMcp(base, data) {
         if (btn.dataset.config) {
           const client = el.querySelector(`[data-config-client="${id}"]`)?.value || 'claude';
           const { text, filename } = await api(`${base}/mcp-servers/${encodeURIComponent(id)}/config?client=${encodeURIComponent(client)}`);
-          await navigator.clipboard.writeText(text);
-          toast(`Copied ${filename} config to clipboard`);
+          await copyText(text, `Copied ${filename} config to clipboard`);
         } else if (btn.dataset.test) {
           const { server } = await api(`${base}/mcp-servers/${encodeURIComponent(id)}/test`, { method: 'POST' });
           toast(server.status === 'ok' ? `${server.tools.length} tool(s) found` : server.last_error || 'Test failed');
@@ -758,21 +882,37 @@ function openMcpModal(base, canStdio) {
 
 // ---------------- MODAL HELPER ----------------
 
+let modalReturnFocus = null;
+
 function openModal(title, html, onMount) {
+  closeMenu();
+  if ($('modalBackdrop').hidden) modalReturnFocus = document.activeElement;
   $('modalTitle').textContent = title;
   $('modalBody').innerHTML = html;
   $('modalBackdrop').hidden = false;
+  $('modalCloseBtn').focus();
   onMount?.($('modalBody'));
 }
 function closeModal() {
   $('modalBackdrop').hidden = true;
+  if (modalReturnFocus?.isConnected) modalReturnFocus.focus();
 }
+// Captured first, so Escape closes the dialog without also leaving the TV map behind it.
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (e.key !== 'Escape' || $('modalBackdrop').hidden) return;
+    e.stopImmediatePropagation();
+    closeModal();
+  },
+  true,
+);
 $('modalCloseBtn').addEventListener('click', closeModal);
 $('modalBackdrop').addEventListener('click', (e) => {
   if (e.target === $('modalBackdrop')) closeModal();
 });
 
-$('newWorkspaceBtn').addEventListener('click', async () => {
+async function openNewProjectModal() {
   const { teams } = await api('/api/v1/teams');
   openModal(
     'New Project Workspace',
@@ -809,7 +949,7 @@ $('newWorkspaceBtn').addEventListener('click', async () => {
       });
     },
   );
-});
+}
 
 function openDeleteWorkspaceModal(ws) {
   openModal(
@@ -935,7 +1075,10 @@ function initGraphView() {
   const tooltip = $('graphTooltip');
 
   state.graphView = new MemoryGraphView($('graphCanvas'), {
-    onSelect: (node, neighbors) => renderInspector(node, neighbors),
+    onSelect: (node, neighbors) => {
+      renderInspector(node, neighbors);
+      syncDetails(node);
+    },
     onHover: (node, pos) => {
       if (!node) {
         tooltip.hidden = true;
@@ -965,23 +1108,13 @@ function initGraphView() {
 
   $('graphSearch').addEventListener('input', (e) => state.graphView.setSearch(e.target.value));
   $('graphAllWs').addEventListener('change', () => {
-    renderProjectContext();
+    renderShell();
     connectLiveStream();
     loadGraph();
   });
   $('graphShowTags').addEventListener('change', loadGraph);
-  $('graphFreezeBtn').addEventListener('click', () => {
-    const next = !state.graphView.frozen;
-    state.graphView.setFrozen(next);
-    $('graphFreezeBtn').textContent = next ? 'Resume' : 'Freeze';
-  });
-  $('graphResetBtn').addEventListener('click', () => state.graphView.fitToScreen());
   $('graphZoomIn').addEventListener('click', () => state.graphView.zoomBy(1.25));
   $('graphZoomOut').addEventListener('click', () => state.graphView.zoomBy(0.8));
-  $('graphAddMemBtn').addEventListener('click', () => openMemoryModal());
-  $('graphTvBtn').addEventListener('click', () => setTvMode(true));
-  $('graphCopyTvBtn').addEventListener('click', () => openCopyTvLinkModal());
-  $('pairTvBtn')?.addEventListener('click', () => openPairTvModal());
   $('tvWorkspaceSelect')?.addEventListener('change', async (e) => {
     const val = e.target.value;
     if (val === 'all') {
@@ -991,7 +1124,7 @@ function initGraphView() {
       const found = state.workspaces.find((w) => w.slug === val);
       if (found) {
         state.activeWorkspace = found;
-        $('workspaceSelect').value = found.slug;
+        renderShell();
       }
     }
     connectLiveStream();
@@ -1049,6 +1182,87 @@ function initGraphView() {
   });
 }
 
+// ---------------- TV VIEW ON THE GRAPH PAGE ----------------
+// Shows the real /tv page, so the web and the TV always look the same.
+
+let graphMode = '';
+let tvFrameUrl = '';
+try {
+  graphMode = localStorage.getItem('trail_graph_view') || '';
+} catch {
+  /* ignore */
+}
+// The TV view needs width; phones start in Explore.
+if (!['tv', 'explore'].includes(graphMode)) graphMode = window.innerWidth > 900 ? 'tv' : 'explore';
+
+function showsTv() {
+  return graphMode === 'tv';
+}
+
+const tvUrl = (embed = false) =>
+  `/tv${embed ? '?embed=1' : ''}#w=${encodeURIComponent($('graphAllWs').checked ? 'all' : state.activeWorkspace?.slug || 'all')}`;
+
+/** Runs the TV page only while it is on screen. */
+function renderGraphMode() {
+  const on = showsTv() && state.activeTab === 'graph' && !state.tvMode;
+  const url = on ? tvUrl(true) : '';
+  $('tab-graph').classList.toggle('tv-view', showsTv());
+  document.querySelectorAll('[data-graph-view]').forEach((b) => {
+    const current = b.dataset.graphView === graphMode;
+    b.classList.toggle('active', current);
+    b.setAttribute('aria-pressed', String(current));
+  });
+  if (url !== tvFrameUrl) {
+    tvFrameUrl = url;
+    syncDetails(null);
+    // A new frame each time: changing only the part after # would not reload the page.
+    const frame = $('tvFrame').cloneNode(false);
+    frame.removeAttribute('src');
+    frame.hidden = !url;
+    if (url) frame.src = url;
+    $('tvFrame').replaceWith(frame);
+  }
+  if (state.graphView) state.graphView.paused = on || state.activeTab !== 'graph';
+}
+
+function setGraphMode(mode) {
+  graphMode = mode;
+  try {
+    localStorage.setItem('trail_graph_view', mode);
+  } catch {
+    /* ignore */
+  }
+  renderGraphMode();
+  renderShell();
+  if (mode === 'explore') requestAnimationFrame(() => state.graphView?.resize());
+}
+
+/** In the TV view the details panel only takes space while something is selected. */
+function syncDetails(node) {
+  $('tab-graph').classList.toggle('has-details', Boolean(node));
+  document.querySelectorAll('.details-close').forEach((b) => b.remove());
+  if (!node || !showsTv()) return;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'btn sm details-close';
+  close.textContent = 'Close details';
+  close.addEventListener('click', () => syncDetails(null));
+  $('graphInspector').prepend(close);
+}
+
+document.querySelectorAll('[data-graph-view]').forEach((b) => b.addEventListener('click', () => setGraphMode(b.dataset.graphView)));
+
+window.addEventListener('message', (e) => {
+  if (e.origin !== window.location.origin || e.source !== $('tvFrame').contentWindow) return;
+  const { type, id } = e.data || {};
+  if (type === 'trail-find') openPalette();
+  if (type === 'trail-signed-out') window.location.reload();
+  if (type === 'trail-failed') toast('The TV view could not load. Use Explore for now.');
+  if (type !== 'trail-select') return;
+  if (id && state.graphView.nodeMap.has(id)) state.graphView.focusNode(id);
+  else syncDetails(null);
+});
+
 async function loadGraph() {
   const allWs = $('graphAllWs').checked;
   const tags = $('graphShowTags').checked ? '1' : '0';
@@ -1065,6 +1279,8 @@ async function loadGraph() {
   }
   state.graphView.setTvDisplayMode(state.tvMode);
   state.graphView.setData(data);
+  if (tvFrameUrl && !$('tvFrame').hidden) $('tvFrame').contentWindow.postMessage({ type: 'trail-reload' }, window.location.origin);
+  renderGraphMode();
   if (state.tvMode) {
     state.graphView.setLayout('constellation');
     $('layoutConstellationBtn')?.classList.add('active');
@@ -1249,6 +1465,7 @@ function connectLiveStream() {
 
 function setTvMode(enabled) {
   state.tvMode = Boolean(enabled);
+  renderGraphMode();
   document.body.classList.toggle('tv-mode', state.tvMode);
   $('tvHud').hidden = !state.tvMode;
   if (state.graphView) {
@@ -1595,23 +1812,31 @@ async function loadMemories() {
           </div>
           <span class="muted xs">${l.repo ? `${esc(l.repo)} · ` : ''}${l.reuse_count}× used</span>
         </div>
-        <h4>${esc(l.title)}</h4>
+        <button class="mem-title" type="button" aria-expanded="false">${esc(l.title)}</button>
         <div class="mem-body">${esc(l.body)}</div>
-        <div class="tag-row">
-          ${l.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join('')}
-          ${l.files.map((f) => `<span class="tag">${esc(f)}</span>`).join('')}
-        </div>
-        <div class="row between">
-          <span class="muted xs">${esc(l.author_name)}</span>
-          <div class="row gap-xs">
-            <button class="btn ghost xs" data-edit-mem="${esc(l.id)}">Edit</button>
-            <button class="btn danger xs" data-del-mem="${esc(l.id)}">Delete</button>
+        <div class="mem-more">
+          <div class="tag-row">
+            ${l.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join('')}
+            ${l.files.map((f) => `<span class="tag">${esc(f)}</span>`).join('')}
+          </div>
+          <div class="row between">
+            <span class="muted xs">${esc(l.author_name)}</span>
+            <div class="row gap-xs">
+              <button class="btn ghost xs" data-edit-mem="${esc(l.id)}">Edit</button>
+              <button class="btn danger xs" data-del-mem="${esc(l.id)}">Delete</button>
+            </div>
           </div>
         </div>
       </article>`;
     })
     .join('');
 
+  list.querySelectorAll('.mem-title').forEach((b) => {
+    b.addEventListener('click', () => {
+      const open = b.closest('.mem-card').classList.toggle('open');
+      b.setAttribute('aria-expanded', String(open));
+    });
+  });
   list.querySelectorAll('[data-edit-mem]').forEach((b) => {
     b.addEventListener('click', () => {
       const item = state.learnings.find((x) => x.id === b.dataset.editMem);
@@ -1635,8 +1860,6 @@ async function loadMemories() {
 
 $('memSearch').addEventListener('input', loadMemories);
 $('memKindFilter').addEventListener('change', loadMemories);
-$('newMemBtn').addEventListener('click', () => openMemoryModal());
-$('aiSuggestionsBtn').addEventListener('click', () => openAiSuggestionsModal());
 
 const AI_SUGGESTION_LABELS = {
   sharpen: 'Sharpen',
@@ -1645,218 +1868,428 @@ const AI_SUGGESTION_LABELS = {
   link: 'Link related',
 };
 
-function openAiSuggestionsModal() {
+const AI_INTERVALS = [15, 30, 60, 180, 360, 720, 1440, 10080];
+const intervalLabel = (m) => {
+  const [n, unit] = m % 1440 === 0 ? [m / 1440, 'day'] : m % 60 === 0 ? [m / 60, 'hour'] : [m, 'minute'];
+  return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
+};
+
+/** The AI column on the Memories page. Built new each time, so a late answer for another project cannot land in it. */
+function mountAiPanel() {
   const slug = state.activeWorkspace?.slug;
   if (!slug) return;
   const base = `/api/v1/workspaces/${encodeURIComponent(slug)}/curation`;
 
-  openModal(
-    'Local AI improvements',
-    `<div class="stack">
-       <div id="aiStatus" class="muted sm">Loading configuration…</div>
-       <div class="row gap-sm">
-         <button id="runAiBtn" class="btn primary sm">Run improvement pass</button>
-         <span class="muted xs">Calls are shared between the primary and its peers. Only high-confidence changes apply on their own, and every one can be undone.</span>
+  const root = document.createElement('div');
+  root.className = 'stack ai-panel';
+  root.innerHTML = `<h2>AI suggestions</h2>
+       <div class="ai-run">
+         <p id="aiStatus" class="muted sm" role="status">Loading…</p>
+         <button id="runAiBtn" class="btn primary" type="button" disabled>Check now</button>
        </div>
-       <h4 class="sm">Local models</h4>
-       <div id="aiTargets" class="stack sm"></div>
-       <h4 class="sm">To review</h4>
-       <div id="aiSuggestions" class="stack sm"></div>
-       <h4 class="sm">Applied by the local AI</h4>
-       <div id="aiAutoApplied" class="stack sm"></div>
-     </div>`,
-    (root) => {
-      const statusEl = root.querySelector('#aiStatus');
-      const listEl = root.querySelector('#aiSuggestions');
-      const autoEl = root.querySelector('#aiAutoApplied');
-      const runBtn = root.querySelector('#runAiBtn');
-      const targetsEl = root.querySelector('#aiTargets');
+       <section class="stack sm">
+         <h4>To review <span id="aiReviewCount" class="muted"></span></h4>
+         <div id="aiSuggestions" class="stack sm"></div>
+       </section>
+       <section class="stack sm">
+         <div><h4>Only ${esc(state.activeWorkspace.name)}</h4><p class="muted sm">Turn AI off for this project only.</p></div>
+         <div id="aiProject" class="ai-models"></div>
+       </section>
+       <section class="stack sm">
+         <div><h4>Automatic checks</h4><p class="muted sm">These apply to every project.</p></div>
+         <div id="aiSchedules" class="ai-models"></div>
+       </section>
+       <section class="stack sm">
+         <div><h4>What AI does on its own</h4><p class="muted sm">These apply to every project.</p></div>
+         <div id="aiOptions" class="ai-models"></div>
+       </section>
+       <section class="stack sm">
+         <div class="row between"><h4>AI models</h4><div id="aiAllSwitch"></div></div>
+         <div id="aiTargets" class="ai-models"></div>
+       </section>
+       <details>
+         <summary>Changes made by AI <span id="aiAppliedCount" class="muted"></span></summary>
+         <div id="aiAutoApplied" class="stack sm"></div>
+       </details>
+       <details>
+         <summary>Settings</summary>
+         <dl id="aiSettings" class="ai-settings"></dl>
+       </details>`;
+  $('aiPanel').replaceChildren(root);
 
-      // Kill switches: one per local model, plus one for all. Admins only; others just see the state.
-      function renderTargets(targets, paused) {
-        const isAdmin = state.user?.role === 'admin';
-        const anyOn = targets.some((t) => t.enabled);
-        targetsEl.innerHTML =
-          (paused ? '<div class="card muted sm">All local models are switched off. No local AI runs until one is switched on.</div>' : '') +
-          targets
-            .map(
-              (t) => `<div class="row between gap-sm">
-                <span class="sm"><span class="pill">${esc(t.role)}</span> ${esc(t.model)} <span class="muted xs">${esc(t.baseUrl)}</span></span>
-                <span class="row gap-xs">
-                  <span class="pill ${t.enabled ? '' : 'muted'}">${t.enabled ? 'on' : 'off'}</span>
-                  ${isAdmin ? `<button class="btn ${t.enabled ? 'ghost' : 'primary'} xs" data-switch="${esc(t.id)}" data-enable="${t.enabled ? 'false' : 'true'}">${t.enabled ? 'Stop' : 'Start'}</button>` : ''}
-                </span>
-              </div>`,
-            )
-            .join('') +
-          (isAdmin && targets.length > 1
-            ? `<div class="row gap-xs"><button class="btn ghost xs" data-switch="all" data-enable="${anyOn ? 'false' : 'true'}">${anyOn ? 'Stop all local AI' : 'Start all local AI'}</button></div>`
-            : '');
-        targetsEl.querySelectorAll('[data-switch]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            try {
-              await api(`${base}/switch`, { method: 'POST', body: { target: btn.dataset.switch, enabled: btn.dataset.enable === 'true' } });
-              toast(btn.dataset.enable === 'true' ? 'Local AI started' : 'Local AI stopped');
-              await render();
-            } catch (err) {
-              toast(err.message);
-              btn.disabled = false;
-            }
-          });
-        });
-      }
+  const statusEl = root.querySelector('#aiStatus');
+  const listEl = root.querySelector('#aiSuggestions');
+  const autoEl = root.querySelector('#aiAutoApplied');
+  const runBtn = root.querySelector('#runAiBtn');
+  const targetsEl = root.querySelector('#aiTargets');
+  const allEl = root.querySelector('#aiAllSwitch');
+  const schedulesEl = root.querySelector('#aiSchedules');
+  const optionsEl = root.querySelector('#aiOptions');
+  const projectEl = root.querySelector('#aiProject');
+  let running = false;
+  let paused = true;
 
-      async function render() {
-        const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
-          api(`${base}/suggestions`),
-          api(`${base}/suggestions?status=auto_applied&limit=30`),
-          api(`${base}/status`),
-        ]);
-        renderAutoApplied(autoApplied);
-        const worker = status.worker || {};
-        renderTargets(status.chat.targets || [], Boolean(worker.chatPaused));
-        runBtn.disabled = Boolean(worker.chatPaused);
-        const lastPass = worker.lastRunAt
-          ? ` · last pass ${new Date(worker.lastRunAt).toLocaleString()}`
-          : '';
-        const failures = worker.consecutiveFailures
-          ? ` · retrying (${worker.consecutiveFailures} failed)`
-          : '';
-        const gh = status.github;
-        const githubEffort =
-          gh?.enabled
-            ? ` · GitHub: ${Math.round(gh.sweepIntervalMs / 60000)}m sweep ×${gh.sweepFilesPerPass} files, ` +
-              `${gh.maxPRsPerPass} PRs, ${gh.maxFixesPerDay} fixes/day`
-            : '';
-        statusEl.textContent =
-          [
-            `Embeddings: ${status.embeddings.enabled ? status.embeddings.model : 'off'}`,
-            `Curation: ${status.curation.enabled ? `every ${Math.round(status.curation.intervalMs / 60000)} min` : 'off'}`,
-            status.curation.enabled
-              ? `${status.curation.batchSize} notes/pass, ≤${status.curation.maxAutoPerPass} edits, ≤${status.curation.maxLinksPerPass} links`
-              : '',
-            `Chat: ${(status.chat.targets || []).map((t) => t.model).join(' + ')}`,
-          ]
-            .filter(Boolean)
-            .join(' · ') +
-          githubEffort + lastPass + failures;
-
-        if (!suggestions.length) {
-          listEl.innerHTML = '<div class="card muted">No pending suggestions. Run a pass to let the local model review your learnings.</div>';
-          return;
+  // Kill switches: one per model, plus one for all. Admins only; others just see the state.
+  function renderTargets(targets) {
+    const isAdmin = state.user?.role === 'admin';
+    const anyOn = targets.some((t) => t.enabled);
+    targetsEl.innerHTML = targets
+      .map(
+        (t) => `<div class="ai-model">
+          <span class="grow"><b>${esc(t.model)}</b><small>${esc(t.role)} · ${esc(t.baseUrl)}</small></span>
+          <span class="muted sm">${t.enabled ? 'On' : 'Off'}</span>
+          ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
+        </div>`,
+      )
+      .join('');
+    allEl.innerHTML =
+      isAdmin && targets.length > 1
+        ? `<button class="btn sm" type="button" data-switch="all" data-enable="${!anyOn}">${anyOn ? 'Turn all off' : 'Turn all on'}</button>`
+        : '';
+    root.querySelectorAll('[data-switch]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const { switch: target, enable } = btn.dataset;
+        btn.disabled = true;
+        try {
+          await api(`${base}/switch`, { method: 'POST', body: { target, enabled: enable === 'true' } });
+          toast(enable === 'true' ? 'AI turned on' : 'AI turned off');
+          await render();
+          root.querySelector(`[data-switch="${CSS.escape(target)}"]`)?.focus();
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
         }
-        listEl.innerHTML = suggestions
-          .map((s) => {
-            const detail =
-              s.kind === 'sharpen'
-                ? `<p class="sm"><b>Proposed title:</b> ${esc(s.title)}</p><div class="mem-body sm">${esc(s.body)}</div>`
-                : s.kind === 'merge'
-                  ? `<p class="sm">Merge into: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
-                  : s.kind === 'link'
-                    ? `<p class="sm">Link to: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
-                    : '';
-            return `<article class="card">
-              <div class="row between">
-                <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
-                <span class="muted xs">${esc(s.created_at)}</span>
-              </div>
-              <h4>${esc(s.learning_title || s.learning_id)}</h4>
-              ${detail}
-              <p class="muted sm">${esc(s.rationale)}</p>
-              <div class="row gap-xs">
-                <button class="btn primary xs" data-apply="${esc(s.id)}">Apply</button>
-                <button class="btn ghost xs" data-dismiss="${esc(s.id)}">Dismiss</button>
-              </div>
-            </article>`;
-          })
-          .join('');
+      });
+    });
+  }
 
-        listEl.querySelectorAll('[data-apply]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
+  // Two schedules for the whole hub: memories and GitHub. Admins change them; others just see them.
+  function renderSchedules(schedules) {
+    const isAdmin = state.user?.role === 'admin';
+    const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+    const note = (s, missing) => {
+      if (!s.available) return missing;
+      if (!s.enabled) return 'Off. Nothing runs on its own.';
+      if (paused) return 'Waiting: all AI models are off.';
+      if (!s.nextRunAt) return 'Running soon';
+      return `Next: ${Date.parse(s.nextRunAt) <= Date.now() ? 'now' : when(s.nextRunAt)}${s.lastRunAt ? ` · Last: ${when(s.lastRunAt)}` : ''}`;
+    };
+    schedulesEl.innerHTML = [
+      ['memory', 'Improve memories', 'Turned off on this server.'],
+      ['github', 'Check GitHub repos', 'GitHub is not set up on this server.'],
+    ]
+      .filter(([id]) => schedules?.[id])
+      .map(([id, name, missing]) => {
+        const s = schedules[id];
+        const minutes = Math.round(s.intervalMs / 60000);
+        const choices = [...new Set([...AI_INTERVALS, minutes])].sort((a, b) => a - b);
+        const canEdit = isAdmin && s.available;
+        return `<div class="ai-model ai-schedule">
+          <span class="grow"><b>${name}</b><small>${esc(note(s, missing))}</small></span>
+          ${
+            canEdit
+              ? `<select class="input" aria-label="How often: ${name}" data-schedule="${id}"${s.enabled ? '' : ' disabled'}>${choices
+                  .map((m) => `<option value="${m}"${m === minutes ? ' selected' : ''}>${intervalLabel(m)}</option>`)
+                  .join('')}</select>
+                <button class="switch" type="button" role="switch" aria-checked="${s.enabled}" aria-label="${name}" data-schedule-switch="${id}"></button>`
+              : s.available && s.enabled
+                ? `<span class="muted sm">${intervalLabel(minutes)}</span>`
+                : ''
+          }
+        </div>`;
+      })
+      .join('');
+    const save = async (el, body, focus) => {
+      el.disabled = true;
+      try {
+        await api(`${base}/schedule`, { method: 'POST', body });
+        toast('Schedule saved');
+      } catch (err) {
+        toast(err.message);
+      }
+      await render().catch((err) => toast(err.message));
+      root.querySelector(focus)?.focus();
+    };
+    schedulesEl.querySelectorAll('[data-schedule]').forEach((el) =>
+      el.addEventListener('change', () =>
+        save(el, { target: el.dataset.schedule, interval_minutes: Number(el.value) }, `[data-schedule="${el.dataset.schedule}"]`),
+      ),
+    );
+    schedulesEl.querySelectorAll('[data-schedule-switch]').forEach((el) =>
+      el.addEventListener('click', () =>
+        save(
+          el,
+          { target: el.dataset.scheduleSwitch, enabled: el.getAttribute('aria-checked') !== 'true' },
+          `[data-schedule-switch="${el.dataset.scheduleSwitch}"]`,
+        ),
+      ),
+    );
+  }
+
+  /** This project's switches. A note shows when the same thing is off for every project. */
+  function renderProject(project, schedules, options) {
+    if (!project) return;
+    const memoryOff = schedules && !schedules.memory.enabled;
+    const issuesOff = options?.issues.value === 'off' || (schedules && !schedules.github.enabled);
+    const everywhere = 'Off for every project in the settings below.';
+    projectEl.innerHTML = [
+      ['memory', 'Improve memories', memoryOff ? everywhere : 'Check now still works when this is off.'],
+      ['issues', 'Solve GitHub issues', issuesOff ? everywhere : 'Covers all repos in this project.'],
+    ]
+      .map(
+        ([id, name, hint]) => `<div class="ai-model"><span class="grow"><b>${name}</b><small>${hint}</small></span>
+          <span class="muted sm">${project[id] ? 'On' : 'Off'}</span>
+          ${project.can_manage ? `<button class="switch" type="button" role="switch" aria-checked="${project[id]}" aria-label="${name} in this project" data-project-option="${id}"></button>` : ''}
+        </div>`,
+      )
+      .join('');
+    projectEl.querySelectorAll('[data-project-option]').forEach((el) =>
+      el.addEventListener('click', async () => {
+        const option = el.dataset.projectOption;
+        el.disabled = true;
+        try {
+          await api(`${base}/project`, { method: 'POST', body: { option, enabled: el.getAttribute('aria-checked') !== 'true' } });
+          toast('Choice saved');
+        } catch (err) {
+          toast(err.message);
+        }
+        await render().catch((err) => toast(err.message));
+        root.querySelector(`[data-project-option="${option}"]`)?.focus();
+      }),
+    );
+  }
+
+  function renderOptions(options) {
+    if (!options) return;
+    const isAdmin = state.user?.role === 'admin';
+    const { accept, issues } = options;
+    const scopes = [['off', 'Off'], ['own', 'Issues AI opened'], ['team', 'Also team issues']];
+    const row = (name, hint, control) =>
+      `<div class="ai-model ai-schedule"><span class="grow"><b>${name}</b><small>${hint}</small></span>${control}</div>`;
+    optionsEl.innerHTML =
+      row(
+        'Accept improvements',
+        accept.available ? 'You can undo each change. Rules, skills and unsafe changes wait for you.' : 'Turned off on this server.',
+        isAdmin && accept.available
+          ? `<button class="switch" type="button" role="switch" aria-checked="${accept.value === 'on'}" aria-label="Accept improvements" data-option="accept"></button>`
+          : `<span class="muted sm">${accept.value === 'on' ? 'On' : 'Off'}</span>`,
+      ) +
+      row(
+        'Solve GitHub issues',
+        issues.available ? 'AI opens a pull request. If it cannot solve an issue, the repo owner gets it.' : 'Turned off or not set up on this server.',
+        isAdmin && issues.available
+          ? `<select class="input" aria-label="Solve GitHub issues" data-option="issues">${scopes
+              .map(([v, label]) => `<option value="${v}"${v === issues.value ? ' selected' : ''}>${label}</option>`)
+              .join('')}</select>`
+          : `<span class="muted sm">${scopes.find(([v]) => v === issues.value)?.[1] || 'Off'}</span>`,
+      );
+    optionsEl.querySelectorAll('[data-option]').forEach((el) =>
+      el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'click', async () => {
+        const option = el.dataset.option;
+        const value = el.tagName === 'SELECT' ? el.value : el.getAttribute('aria-checked') === 'true' ? 'off' : 'on';
+        el.disabled = true;
+        try {
+          await api(`${base}/option`, { method: 'POST', body: { option, value } });
+          toast('Choice saved');
+        } catch (err) {
+          toast(err.message);
+        }
+        await render().catch((err) => toast(err.message));
+        root.querySelector(`[data-option="${option}"]`)?.focus();
+      }),
+    );
+  }
+
+  async function render() {
+    const [{ suggestions }, { suggestions: autoApplied }, status] = await Promise.all([
+      api(`${base}/suggestions`),
+      api(`${base}/suggestions?status=auto_applied&limit=30`),
+      api(`${base}/status`),
+    ]);
+    renderAutoApplied(autoApplied);
+    const worker = status.worker || {};
+    const targets = status.chat.targets || [];
+    paused = Boolean(worker.chatPaused);
+    renderTargets(targets);
+    renderSchedules(worker.schedules);
+    renderOptions(status.options);
+    renderProject(status.project, worker.schedules, status.options);
+    runBtn.disabled = running || paused;
+
+    const failed = worker.consecutiveFailures || 0;
+    const lastCheck = worker.lastRunAt ? `Last check: ${new Date(worker.lastRunAt).toLocaleString()}.` : 'No checks yet.';
+    statusEl.classList.toggle('status-error', !paused && failed > 0);
+    statusEl.textContent = paused
+      ? 'All AI models are off. Turn one on to check your memories.'
+      : failed
+        ? `The last ${failed === 1 ? 'check' : `${failed} checks`} failed. The hub will try again. ${lastCheck}`
+        : `${lastCheck} AI looks for memories to improve, merge or link.`;
+
+    const gh = status.github;
+    const settings = [
+      ['Search model', status.embeddings.enabled ? status.embeddings.model : 'Off'],
+    ];
+    if (status.curation.enabled) {
+      settings.push(
+        ['Memories per check', status.curation.batchSize],
+        ['Most edits per check', status.curation.maxAutoPerPass],
+        ['Most links per check', status.curation.maxLinksPerPass],
+      );
+    }
+    if (gh?.enabled) {
+      settings.push(
+        ['Files read per GitHub check', gh.sweepFilesPerPass],
+        ['Pull requests per check', gh.maxPRsPerPass],
+        ['Most GitHub fixes per day', gh.maxFixesPerDay],
+      );
+    }
+    root.querySelector('#aiSettings').innerHTML = settings
+      .map(([name, value]) => `<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`)
+      .join('');
+    root.querySelector('#aiReviewCount').textContent = suggestions.length;
+    root.querySelector('#aiAppliedCount').textContent = autoApplied.length >= 30 ? '30 latest' : autoApplied.length;
+
+    if (!suggestions.length) {
+      listEl.innerHTML = '<div class="card muted">Nothing to review.</div>';
+      return;
+    }
+    listEl.innerHTML = suggestions
+      .map((s) => {
+        const detail =
+          s.kind === 'sharpen'
+            ? `<p class="sm"><b>Proposed title:</b> ${esc(s.title)}</p><div class="mem-body sm">${esc(s.body)}</div>`
+            : s.kind === 'merge'
+              ? `<p class="sm">Merge into: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
+              : s.kind === 'link'
+                ? `<p class="sm">Link to: ${esc(s.duplicate_title || s.duplicate_of)}</p>`
+                : '';
+        return `<article class="card">
+          <div class="row between">
+            <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
+            <span class="muted xs">${esc(new Date(s.created_at).toLocaleString())}</span>
+          </div>
+          <h4>${esc(s.learning_title || s.learning_id)}</h4>
+          ${detail}
+          <p class="muted sm">${esc(s.rationale)}</p>
+          <div class="row gap-xs">
+            <button class="btn primary xs" data-apply="${esc(s.id)}">Apply</button>
+            <button class="btn ghost xs" data-dismiss="${esc(s.id)}">Dismiss</button>
+          </div>
+        </article>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-apply]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        await runSafely(
+          async () => {
             await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.apply)}/apply`, { method: 'POST' });
             toast('Suggestion applied');
             await render();
             await loadMemories();
-          });
-        });
-        listEl.querySelectorAll('[data-dismiss]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
+          },
+          (err) => {
+            btn.disabled = false;
+            toast(err.message);
+          },
+        );
+      });
+    });
+    listEl.querySelectorAll('[data-dismiss]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        await runSafely(
+          async () => {
             await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.dismiss)}/dismiss`, { method: 'POST' });
             toast('Suggestion dismissed');
             await render();
-          });
-        });
-      }
+          },
+          (err) => {
+            btn.disabled = false;
+            toast(err.message);
+          },
+        );
+      });
+    });
+  }
 
-      function renderAutoApplied(rows) {
-        if (!rows.length) {
-          autoEl.innerHTML = '<div class="card muted">Nothing applied automatically yet.</div>';
-          return;
-        }
-        autoEl.innerHTML = rows
-          .map((s) => {
-            const target =
-              s.kind === 'link' || s.kind === 'merge'
-                ? ` → ${esc(s.duplicate_title || s.duplicate_of || '')}`
-                : '';
-            const confidence = Number.isFinite(Number(s.confidence)) && s.confidence !== null
-              ? ` · ${Math.round(Number(s.confidence) * 100)}%`
-              : '';
-            return `<article class="card">
-              <div class="row between">
-                <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
-                <span class="muted xs">${esc(new Date(s.updated_at).toLocaleString())}${confidence}</span>
-              </div>
-              <h4>${esc(s.learning_title || s.learning_id)}${target}</h4>
-              <p class="muted sm">${esc(s.rationale)}</p>
-              <div class="row gap-xs">
-                <button class="btn ghost xs" data-revert="${esc(s.id)}">Undo</button>
-              </div>
-            </article>`;
-          })
-          .join('');
-        autoEl.querySelectorAll('[data-revert]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            try {
-              await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.revert)}/revert`, { method: 'POST' });
-              toast('Change undone. The local AI will not repeat it for a while.');
-              await render();
-              await loadMemories();
-            } catch (err) {
-              toast(err.message || 'Could not undo');
-              btn.disabled = false;
-            }
-          });
-        });
-      }
-
-      runBtn.addEventListener('click', async () => {
-        runBtn.disabled = true;
-        runBtn.textContent = 'Running…';
+  function renderAutoApplied(rows) {
+    if (!rows.length) {
+      autoEl.innerHTML = '<div class="card muted">AI has not changed anything yet.</div>';
+      return;
+    }
+    autoEl.innerHTML = rows
+      .map((s) => {
+        const target =
+          s.kind === 'link' || s.kind === 'merge'
+            ? ` → ${esc(s.duplicate_title || s.duplicate_of || '')}`
+            : '';
+        const confidence = Number.isFinite(Number(s.confidence)) && s.confidence !== null
+          ? ` · ${Math.round(Number(s.confidence) * 100)}%`
+          : '';
+        return `<article class="card">
+          <div class="row between">
+            <span class="pill">${esc(AI_SUGGESTION_LABELS[s.kind] || s.kind)}</span>
+            <span class="muted xs">${esc(new Date(s.updated_at).toLocaleString())}${confidence}</span>
+          </div>
+          <h4>${esc(s.learning_title || s.learning_id)}${target}</h4>
+          <p class="muted sm">${esc(s.rationale)}</p>
+          <div class="row gap-xs">
+            <button class="btn ghost xs" data-revert="${esc(s.id)}">Undo</button>
+          </div>
+        </article>`;
+      })
+      .join('');
+    autoEl.querySelectorAll('[data-revert]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
         try {
-          const result = await api(`${base}/run`, { method: 'POST' });
-          toast(
-            `Indexed ${result.embeddings?.indexed || 0} · linked ${result.semantic?.links || 0} · ` +
-              `auto-applied ${result.curation?.autoApplied?.length || 0} · ${result.curation?.suggested || 0} to review`,
-          );
+          await api(`${base}/suggestions/${encodeURIComponent(btn.dataset.revert)}/revert`, { method: 'POST' });
+          toast('Change undone. AI will not repeat it for a while.');
           await render();
           await loadMemories();
         } catch (err) {
-          toast(err.message || 'Improvement pass failed');
-        } finally {
-          runBtn.disabled = false;
-          runBtn.textContent = 'Run improvement pass';
+          toast(err.message || 'Could not undo');
+          btn.disabled = false;
         }
       });
+    });
+  }
 
-      render().catch((err) => {
-        statusEl.textContent = err.message || 'Could not load AI settings';
-      });
-    },
-  );
+  runBtn.addEventListener('click', async () => {
+    running = true;
+    runBtn.disabled = true;
+    runBtn.textContent = 'Checking…';
+    try {
+      const result = await api(`${base}/run`, { method: 'POST' });
+      toast(
+        `Check done: ${result.curation?.suggested || 0} to review, ` +
+          `${(result.curation?.autoApplied?.length || 0) + (result.semantic?.links || 0)} changes made`,
+      );
+      await render();
+      await loadMemories();
+    } catch (err) {
+      toast(err.message || 'The check failed');
+    } finally {
+      running = false;
+      runBtn.disabled = paused;
+      runBtn.textContent = 'Check now';
+    }
+  });
+
+  render().catch((err) => {
+    statusEl.textContent = err.message || 'Could not load AI settings';
+  });
 }
+
+/** Small screens show one at a time: the memories or the AI column. */
+function showAiPanel(open) {
+  $('tab-memories').classList.toggle('ai-open', open);
+  $('aiToggle').setAttribute('aria-expanded', String(open));
+  $('aiToggle').textContent = open ? 'Show memories' : 'AI suggestions';
+}
+$('aiToggle').addEventListener('click', () => showAiPanel(!$('tab-memories').classList.contains('ai-open')));
 
 function openMemoryModal(existing = null) {
   const wsSlug = existing?.workspaceSlug || state.activeWorkspace?.slug;
@@ -1965,7 +2398,6 @@ function renderBrandPreparedPreview() {
   });
   $('brandPrepCounter').textContent = `${state.brandPrepIndex + 1} / ${deck.slides.length}`;
   $('brandPrepTitle').textContent = `${deck.title} · ${slide.title}`;
-  $('brandExportPreparedLink').href = `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(deck.slug)}/export.html`;
 }
 
 function renderLogoCandidates() {
@@ -2146,7 +2578,7 @@ $('brandLogoFile').addEventListener('change', async (e) => {
   reader.readAsDataURL(file);
 });
 
-$('saveBrandBtn').addEventListener('click', async () => {
+async function saveBrand() {
   if (!state.activeWorkspace || !state.brand) return;
   const payload = {
     website: $('brandWebsite').value,
@@ -2168,7 +2600,7 @@ $('saveBrandBtn').addEventListener('click', async () => {
   if (prepared_deck) state.preparedDeck = prepared_deck;
   renderBrandForm();
   toast('Brand kit saved');
-});
+}
 
 $('fetchBrandBtn').addEventListener('click', async () => {
   if (!state.activeWorkspace) return;
@@ -2216,7 +2648,7 @@ $('brandPrepNext').addEventListener('click', () => {
     renderBrandPreparedPreview();
   }
 });
-$('brandSyncPreparedBtn').addEventListener('click', async () => {
+async function syncBrandPresentation() {
   if (!state.activeWorkspace) return;
   const { deck } = await api(
     `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/prepared`,
@@ -2226,21 +2658,21 @@ $('brandSyncPreparedBtn').addEventListener('click', async () => {
   state.brandPrepIndex = 0;
   renderBrandPreparedPreview();
   toast('Prepared presentation refreshed from Brand Kit & memories');
-});
-$('brandPresentBtn').addEventListener('click', () => {
+}
+function presentBrandDeck() {
   if (!state.preparedDeck) return;
   state.activeDeck = structuredClone(state.preparedDeck);
   state.activeSlideIndex = state.brandPrepIndex;
   openPresent();
-});
-$('brandOpenStudioBtn').addEventListener('click', () => {
+}
+function editBrandDeck() {
   if (state.preparedDeck) {
     state.activeDeck = structuredClone(state.preparedDeck);
     state.activeSlideIndex = state.brandPrepIndex;
   }
   switchTab('slides');
-});
-$('syncPreparedDeckBtn').addEventListener('click', async () => {
+}
+async function syncPreparedDeck() {
   if (!state.activeWorkspace) return;
   const { deck } = await api(
     `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/prepared`,
@@ -2251,7 +2683,7 @@ $('syncPreparedDeckBtn').addEventListener('click', async () => {
   state.activeSlideIndex = 0;
   await loadSlidesTab();
   toast('Prepared presentation synced');
-});
+}
 
 // ---------------- TAB 4: MARKETING SLIDE STUDIO ----------------
 
@@ -2577,13 +3009,11 @@ function renderSlideStudio() {
     $('slideEditorForm').innerHTML = '';
     $('deckFeedbackList').innerHTML = '';
     $('slideCounter').textContent = '0 / 0';
-    $('exportDeckLink').removeAttribute('href');
     return;
   }
 
   $('deckTitleInput').value = deck.title;
   $('deckAudienceInput').value = deck.audience || '';
-  $('exportDeckLink').href = `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(deck.slug)}/export.html`;
 
   state.activeSlideIndex = Math.max(0, Math.min(deck.slides.length - 1, state.activeSlideIndex));
   const slide = deck.slides[state.activeSlideIndex];
@@ -2825,7 +3255,7 @@ $('addFeedbackBtn').addEventListener('click', () => {
   renderFeedbackList(state.activeDeck);
 });
 
-$('newDeckBtn').addEventListener('click', () => {
+function openNewDeckModal() {
   if (!state.activeWorkspace) return;
   openModal(
     'New Marketing Slide Deck',
@@ -2855,9 +3285,9 @@ $('newDeckBtn').addEventListener('click', () => {
       });
     },
   );
-});
+}
 
-$('addSlideBtn').addEventListener('click', () => {
+function addSlide() {
   if (!state.activeDeck) return;
   state.activeDeck.slides.push({
     id: crypto.randomUUID(),
@@ -2874,7 +3304,7 @@ $('addSlideBtn').addEventListener('click', () => {
   });
   state.activeSlideIndex = state.activeDeck.slides.length - 1;
   renderSlideStudio();
-});
+}
 
 $('slidePrevBtn').addEventListener('click', () => {
   if (state.activeSlideIndex > 0) {
@@ -2888,39 +3318,40 @@ $('slideNextBtn').addEventListener('click', () => {
     renderSlideStudio();
   }
 });
-$('slideMoveUpBtn').addEventListener('click', () => {
+function moveSlideUp() {
   const i = state.activeSlideIndex;
   if (!state.activeDeck || i <= 0) return;
   const s = state.activeDeck.slides;
   [s[i - 1], s[i]] = [s[i], s[i - 1]];
   state.activeSlideIndex = i - 1;
   renderSlideStudio();
-});
-$('slideMoveDownBtn').addEventListener('click', () => {
+}
+function moveSlideDown() {
   const i = state.activeSlideIndex;
   if (!state.activeDeck || i >= state.activeDeck.slides.length - 1) return;
   const s = state.activeDeck.slides;
   [s[i + 1], s[i]] = [s[i], s[i + 1]];
   state.activeSlideIndex = i + 1;
   renderSlideStudio();
-});
-$('slideDupBtn').addEventListener('click', () => {
+}
+function duplicateSlide() {
   if (!state.activeDeck) return;
   const copy = structuredClone(state.activeDeck.slides[state.activeSlideIndex]);
   copy.id = crypto.randomUUID();
   state.activeDeck.slides.splice(state.activeSlideIndex + 1, 0, copy);
   state.activeSlideIndex++;
   renderSlideStudio();
-});
-$('slideDelBtn').addEventListener('click', () => {
-  if (!state.activeDeck || state.activeDeck.slides.length <= 1) return;
+}
+function removeSlide() {
+  if (!state.activeDeck) return;
+  if (state.activeDeck.slides.length <= 1) return toast('A deck needs at least one slide');
+  if (!confirm('Remove this slide?')) return;
   state.activeDeck.slides.splice(state.activeSlideIndex, 1);
   state.activeSlideIndex = Math.max(0, state.activeSlideIndex - 1);
   renderSlideStudio();
-});
+}
 
 $('slideAddAiKeyBtn').addEventListener('click', openAiProviderModal);
-$('connectAddAiKeyBtn').addEventListener('click', openAiProviderModal);
 $('slideTabChatBtn').addEventListener('click', () => setSlideRightTab('chat'));
 $('slideTabEditBtn').addEventListener('click', () => setSlideRightTab('edit'));
 
@@ -3488,8 +3919,7 @@ $('slideCliHandoffBtn').addEventListener('click', async () => {
     (body) => {
       const bindCopy = (btnId, srcId) => {
         body.querySelector(btnId).addEventListener('click', async () => {
-          await navigator.clipboard.writeText(body.querySelector(srcId).textContent);
-          toast('Copied to clipboard');
+          await copyText(body.querySelector(srcId).textContent);
         });
       };
       bindCopy('#copyCliPrompt', '#cliPromptText');
@@ -3499,7 +3929,7 @@ $('slideCliHandoffBtn').addEventListener('click', async () => {
   );
 });
 
-$('saveDeckBtn').addEventListener('click', async () => {
+async function saveDeck() {
   if (!state.activeWorkspace || !state.activeDeck) return;
   const { deck } = await api(
     `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}`,
@@ -3508,9 +3938,9 @@ $('saveDeckBtn').addEventListener('click', async () => {
   state.activeDeck = structuredClone(deck);
   await loadSlidesTab();
   toast('Slide deck saved');
-});
+}
 
-$('deleteDeckBtn').addEventListener('click', async () => {
+async function deleteDeck() {
   if (!state.activeWorkspace || !state.activeDeck) return;
   if (!confirm(`Delete deck "${state.activeDeck.title}"?`)) return;
   await api(
@@ -3521,7 +3951,7 @@ $('deleteDeckBtn').addEventListener('click', async () => {
   await loadWorkspaces();
   await loadSlidesTab();
   toast('Deck deleted');
-});
+}
 
 // Fullscreen Presenter
 function openPresent() {
@@ -3541,7 +3971,6 @@ function renderPresentSlide() {
   });
   $('presentCounter').textContent = `${state.activeSlideIndex + 1} / ${deck.slides.length}`;
 }
-$('presentDeckBtn').addEventListener('click', openPresent);
 $('presentExit').addEventListener('click', () => ($('presentOverlay').hidden = true));
 $('presentPrev').addEventListener('click', () => {
   if (state.activeSlideIndex > 0) {
@@ -3702,13 +4131,12 @@ function showReveal(title, items, note) {
     .join('')}${note ? `<div class="muted xs" style="margin-top:6px">${esc(note)}</div>` : ''}`;
   box.querySelectorAll('[data-copy-reveal]').forEach((b) =>
     b.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(items[Number(b.dataset.copyReveal)].value);
-      toast('Copied to clipboard');
+      await copyText(items[Number(b.dataset.copyReveal)].value);
     }),
   );
 }
 
-$('createCliCodeBtn').addEventListener('click', async () => {
+async function createCliCode() {
   if (!state.activeWorkspace) return toast('Select a workspace first');
   const r = await api('/api/cli/web/login-codes', {
     method: 'POST',
@@ -3719,7 +4147,7 @@ $('createCliCodeBtn').addEventListener('click', async () => {
     [{ value: r.command }],
     'One-time code, valid for 10 minutes. The device shows up below once it signs in.',
   );
-});
+}
 
 $('createTokenBtn').addEventListener('click', async () => {
   const name = $('newTokenName').value.trim() || 'Dev Machine';
@@ -3765,8 +4193,7 @@ $('createUserBtn').addEventListener('click', async () => {
 document.querySelectorAll('.copy-btn').forEach((btn) => {
   btn.addEventListener('click', async () => {
     const text = $(btn.dataset.copy).textContent;
-    await navigator.clipboard.writeText(text);
-    toast('Copied to clipboard');
+    await copyText(text);
   });
 });
 
