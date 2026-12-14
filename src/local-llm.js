@@ -196,6 +196,7 @@ export async function callLocalChat({
     switches.inflight.get(target.id).add(controller);
     let trace = null;
     let seenText = '';
+    let seenThinking = '';
     try {
       const endpoint = target.baseUrl.endsWith('/chat/completions')
         ? target.baseUrl
@@ -242,6 +243,8 @@ export async function callLocalChat({
       if (!r.ok) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
       const choice = data?.choices?.[0] || {};
       const result = messageText(choice.message?.content);
+      // Thinking models (qwen4 on the gateway) return their reasoning next to the answer.
+      seenThinking = messageText(choice.message?.reasoning_content ?? choice.message?.reasoning);
       const toolCalls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
       if (toolCalls.length) {
         const usage = data?.usage || {};
@@ -250,6 +253,7 @@ export async function callLocalChat({
           outputTokens: Number(usage.completion_tokens || 0),
           finish: choice.finish_reason || '',
           response: `calls ${toolCalls.map((c) => c.function?.name).filter(Boolean).join(', ')}`,
+          thinking: seenThinking,
         });
         return {
           result,
@@ -280,6 +284,7 @@ export async function callLocalChat({
         outputTokens: Number(usage.completion_tokens || 0),
         finish: choice.finish_reason || '',
         response: result,
+        thinking: seenThinking,
       });
       return {
         result,
@@ -293,7 +298,7 @@ export async function callLocalChat({
     } catch (err) {
       const reason = err?.name === 'AbortError' ? `timeout after ${limit}ms` : String(err?.message || err);
       failed.push(`${target.baseUrl} (${target.model}): ${reason}`);
-      trace?.end({ ok: false, error: reason, response: seenText });
+      trace?.end({ ok: false, error: reason, response: seenText, thinking: seenThinking });
     } finally {
       clearTimeout(timer);
       switches.inflight.get(target.id)?.delete(controller);

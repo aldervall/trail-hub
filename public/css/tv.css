@@ -627,6 +627,18 @@ a:focus-visible {
 .tv-log-line .ex.reply { border-left-color: rgba(196, 181, 253, 0.4); }
 .tv-log-line .ex.reply span { color: rgba(196, 181, 253, 0.9); }
 
+/* The model's reasoning: readable prose, warm tint, a little more room than the excerpts. */
+.tv-log-line .ex.think {
+  border-left-color: rgba(251, 191, 36, 0.45);
+  font-family: inherit;
+  font-style: italic;
+  font-size: 11.5px;
+  color: rgba(254, 243, 199, 0.72);
+  -webkit-line-clamp: 3;
+}
+.tv-log-line .ex.think span { color: rgba(251, 191, 36, 0.9); font-style: normal; }
+.tv-log.verbose .tv-log-line .ex.think { -webkit-line-clamp: 5; }
+
 /* Verbose lines take more room: let the log use the free height. */
 .tv-log.column.verbose { height: calc((100% - 90px) * 0.78); }
 

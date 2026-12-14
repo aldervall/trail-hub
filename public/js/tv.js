@@ -358,13 +358,15 @@ function logItems() {
   return items.sort((a, b) => b.at - a.at);
 }
 
-/** One model run: what ran, for which task, how long, and (verbose) what went in and out. */
+/** One model run: what ran, for which task, how long, what it was thinking, and (verbose) what went in and out. */
 function llmLine(call, opacity) {
   const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
   const outcome = call.ok
     ? `${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}${call.fallback ? ' · fallback' : ''}`
     : `failed after ${secs}: ${call.error || 'error'}`;
   const effort = call.effort ? ` · ${call.effort}` : '';
+  // What the model reasoned before answering: always shown, it is the most telling part.
+  const thinking = call.thinking_excerpt ? `<div class="ex think"><span>thinks</span> ${esc(call.thinking_excerpt)}</div>` : '';
   const extra = state.verbose
     ? `${call.prompt_excerpt ? `<div class="ex"><span>prompt</span> ${esc(call.prompt_excerpt)}</div>` : ''}${
         call.response_excerpt ? `<div class="ex reply"><span>model</span> ${esc(call.response_excerpt)}</div>` : ''
@@ -372,7 +374,7 @@ function llmLine(call, opacity) {
     : '';
   return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}" style="opacity:${opacity.toFixed(2)}">
         <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(call.model)}${esc(effort)}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
-        <div class="what">${esc(call.task)} → ${esc(outcome)}</div>${extra}
+        <div class="what">${esc(call.task)} → ${esc(outcome)}</div>${thinking}${extra}
       </li>`;
 }
 

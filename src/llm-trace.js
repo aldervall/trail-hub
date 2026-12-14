@@ -18,6 +18,8 @@ let seq = 0;
 
 export const PROMPT_EXCERPT = 240;
 export const RESPONSE_EXCERPT = 400;
+// What a thinking model reasoned before it answered (reasoning_content). Shown on the TV log.
+export const THINKING_EXCERPT = 420;
 
 /** Subscribe to llm_start / llm_end events. Returns an unsubscribe function. */
 export function onLlmEvent(listener) {
@@ -84,7 +86,7 @@ export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '
   let ended = false;
   return {
     id: base.id,
-    end({ ok = true, error = '', promptTokens = 0, outputTokens = 0, finish = '', response = '' } = {}) {
+    end({ ok = true, error = '', promptTokens = 0, outputTokens = 0, finish = '', response = '', thinking = '' } = {}) {
       if (ended) return;
       ended = true;
       const ms = Date.now() - startedAt;
@@ -100,6 +102,7 @@ export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '
         finish,
         prompt_excerpt: '',
         response_excerpt: kind === 'chat' ? excerpt(response, RESPONSE_EXCERPT) : '',
+        thinking_excerpt: kind === 'chat' ? excerpt(thinking, THINKING_EXCERPT) : '',
       });
     },
   };

@@ -36,6 +36,25 @@ describe('model-call tracing', () => {
     assert.equal(end.id, start.id);
   });
 
+  it('passes on what a thinking model reasoned, clipped and with secrets hidden', async () => {
+    const { events, off } = collect();
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'qwen4' }, peers: [] } } };
+    const reasoning = `The user wants a review. ${'Check the diff line by line. '.repeat(40)}`;
+    const fetchImpl = async () => json({ choices: [{ message: { content: 'ok', reasoning_content: reasoning }, finish_reason: 'stop' }] });
+    await runWithLlmContext({ workspaceId: 'w1', workspaceSlug: 'widget' }, () => callLocalChat({ prompt: 'hi', config, fetchImpl }));
+    const secret = traceCall({});
+    secret.end({ thinking: 'use token ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' });
+    off();
+    const end = events.find((e) => e.type === 'llm_end' && e.workspace_slug === 'widget');
+    assert.match(end.thinking_excerpt, /^The user wants a review\. Check the diff/);
+    assert.ok(end.thinking_excerpt.length <= 421, 'clipped');
+    assert.match(events.at(-1).thinking_excerpt, /^\[hidden/);
+    const quiet = collect();
+    await callLocalChat({ prompt: 'hi', config, fetchImpl: async () => json({ choices: [{ message: { content: 'ok' } }] }) });
+    quiet.off();
+    assert.equal(quiet.events.at(-1).thinking_excerpt, '', 'no reasoning, no block');
+  });
+
   it('carries the repo and file a call is about', () => {
     const { events, off } = collect();
     runWithLlmContext({ workspaceId: 'w1', repo: 'acme/widget', path: 'src/db.js', task: 'audit src/db.js' }, () => traceCall({ model: 'm' }).end());
