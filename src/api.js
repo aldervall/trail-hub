@@ -18,7 +18,7 @@ import {
   uniqueSlug,
   verifyPassword,
 } from './auth.js';
-import { defaultBrand, nowIso, serializeWorkspace, slugify } from './db.js';
+import { defaultBrand, normalizeAiBrief, nowIso, serializeWorkspace, slugify } from './db.js';
 import {
   buildMemoryGraph,
   createLearning,
@@ -679,7 +679,7 @@ export async function handleApiRequest(
           autoApply: config.ai?.curation?.autoApply !== false,
         },
         models: {
-          chat: config.ai?.localChat?.primary?.model || '',
+          chat: [...new Set(localTargets(config).map((t) => t.model))].join(' + '),
           embeddings: config.ai?.embeddings?.model || '',
         },
         suggestions: counts,
@@ -895,10 +895,12 @@ export async function handleApiRequest(
         const repos = Array.isArray(body.repos)
           ? body.repos.map((r) => String(r).trim()).filter(Boolean)
           : ws.repos;
+        const aiBrief =
+          body.ai_brief && typeof body.ai_brief === 'object' ? normalizeAiBrief({ ...ws.ai_brief, ...body.ai_brief }) : ws.ai_brief;
         if (!name) return sendJson(res, 400, { error: 'name cannot be empty' });
         db.prepare(
-          'UPDATE workspaces SET name = ?, description = ?, repos_json = ?, updated_at = ? WHERE id = ?',
-        ).run(name, description, JSON.stringify(repos), nowIso(), ws.id);
+          'UPDATE workspaces SET name = ?, description = ?, repos_json = ?, ai_brief_json = ?, updated_at = ? WHERE id = ?',
+        ).run(name, description, JSON.stringify(repos), JSON.stringify(aiBrief || {}), nowIso(), ws.id);
         return sendJson(res, 200, {
           workspace: serializeWorkspace(findAccessibleWorkspace(db, user, ws.id)),
         });

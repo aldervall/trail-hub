@@ -30,6 +30,12 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
   const writes = [];
   const comments = [];
   let fixIssuesOpen = false;
+  let sweepCleanup = false;
+  const pulls = new Map(); // number -> PR the fake API serves (merge gate tests)
+  const ci = new Map(); // head sha -> { runs, statuses }
+  const merges = [];
+  const deletedRefs = [];
+  const prComments = [];
   const openFixIssues = [
     {
       number: 12,
@@ -47,6 +53,14 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       labels: [{ name: 'trail-local-ai' }],
       html_url: 'https://github.test/acme/widget/issues/13',
     },
+    {
+      number: 14,
+      title: '[local AI] Split the legacy module',
+      body: 'Touches many files.',
+      state: 'open',
+      labels: [{ name: 'trail-local-ai' }, { name: 'cleanup' }, { name: 'needs-human' }],
+      html_url: 'https://github.test/acme/widget/issues/14',
+    },
   ];
   const github = {
     appId: '42',
@@ -63,6 +77,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     autoFix: true,
     fixConfidence: 0.9,
     maxFixesPerDay: 2,
+    autoMerge: true,
+    cleanupConfidence: 0.9,
+    maxCleanupIssuesPerDay: 2,
     mention: '@niklas',
     publicUrl: 'http://localhost:3400',
     enabled: true,
@@ -89,6 +106,16 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
             content: 'const q = "SELECT * FROM t WHERE id=?";\ndb.exec(q, [id]);\n',
             explanation: 'Bind user input instead of concatenating it.',
           },
+        ],
+      };
+    }
+    if (text.includes('You audit files') && sweepCleanup) {
+      return {
+        summary: 'dead code',
+        findings: [
+          { kind: 'cleanup', scope: 'local', path: 'src/db.js', line: 1, severity: 'low', title: 'Remove unused helper oldQuery', body: '`oldQuery` is called nowhere.', confidence: 0.95 },
+          { kind: 'cleanup', scope: 'wide', path: 'src/db.js', line: 2, severity: 'low', title: 'Remove the legacy db layer', body: 'Nothing imports it; removing it touches five files.', confidence: 0.95 },
+          { kind: 'cleanup', scope: 'local', path: 'src/db.js', line: 3, severity: 'low', title: 'Remove unused constant LIMIT', body: '`LIMIT` is never read.', confidence: 0.95 },
         ],
       };
     }
@@ -134,6 +161,27 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       return json({ total_count: 1, repositories: [{ full_name: 'acme/widget', name: 'widget', default_branch: 'main' }] });
     }
     if (path.startsWith('/repos/acme/widget/pulls?')) return json([{ number: 7 }]);
+    const pullMatch = path.match(/^\/repos\/acme\/widget\/pulls\/(\d+)$/);
+    if (pullMatch && pulls.has(Number(pullMatch[1]))) return json(pulls.get(Number(pullMatch[1])));
+    const mergeMatch = path.match(/^\/repos\/acme\/widget\/pulls\/(\d+)\/merge$/);
+    if (mergeMatch && method === 'PUT') {
+      merges.push({ number: Number(mergeMatch[1]), ...JSON.parse(init.body) });
+      return json({ merged: true });
+    }
+    const checkMatch = path.match(/^\/repos\/acme\/widget\/commits\/([^/]+)\/(check-runs|status)/);
+    if (checkMatch) {
+      const state = ci.get(checkMatch[1]) || { runs: [], statuses: [] };
+      return checkMatch[2] === 'status' ? json({ statuses: state.statuses }) : json({ total_count: state.runs.length, check_runs: state.runs });
+    }
+    if (path.startsWith('/repos/acme/widget/git/refs/heads/') && method === 'DELETE') {
+      deletedRefs.push(path.slice('/repos/acme/widget/git/refs/heads/'.length));
+      return new Response(null, { status: 204 });
+    }
+    const prCommentMatch = path.match(/^\/repos\/acme\/widget\/issues\/(\d+)\/comments$/);
+    if (prCommentMatch && method === 'POST' && pulls.has(Number(prCommentMatch[1]))) {
+      prComments.push({ number: Number(prCommentMatch[1]), ...JSON.parse(init.body) });
+      return json({ html_url: `https://github.test${path}#issuecomment-9` });
+    }
     if (path === '/repos/acme/widget/pulls/7') {
       return json({ number: 7, state: 'open', title: 'Add parser', body: 'Parses input', head: { sha: 'abc123' }, html_url: 'https://github.test/acme/widget/pull/7' });
     }
@@ -283,6 +331,23 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(repoKey.key, 'github.com/acme/widget');
   });
 
+  it('stores a project AI brief and puts it in the review prompt', async () => {
+    const r = await fetch(`${base}/api/v1/workspaces/${ws.slug}`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ ai_brief: { prod_url: 'https://widget.example', prod_host: 'prod-1', prod_dir: '/opt/widget', instructions: 'Keep the public API stable.', extra: 'ignored' } }),
+    });
+    assert.equal(r.status, 200);
+    const { workspace } = await r.json();
+    assert.deepEqual(workspace.ai_brief, { prod_url: 'https://widget.example', prod_host: 'prod-1', prod_dir: '/opt/widget', instructions: 'Keep the public API stable.' });
+    const again = await fetch(`${base}/api/v1/workspaces/${ws.slug}`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ description: 'Widgets' }),
+    });
+    assert.equal((await again.json()).workspace.ai_brief.prod_dir, '/opt/widget', 'a PATCH without ai_brief keeps it');
+  });
+
   it('reviews a PR once per commit with a COMMENT review and gated inline comments', async () => {
     const result = await runGithubPass();
     assert.deepEqual(result.errors, []);
@@ -308,6 +373,12 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     const events = app.db.prepare("SELECT tool FROM memory_events WHERE workspace_id = ? AND tool LIKE 'ai_%'").all(ws.id).map((r) => r.tool);
     assert.ok(events.includes('ai_github_review') && events.includes('ai_tool'));
     assert.equal(app.improvements.status().today.reviewed, 1);
+    const reviewPrompt = chats.map((c) => c.messages[0].content).find((t) => t.startsWith('You review pull requests'));
+    assert.match(reviewPrompt, /Code: GitHub acme\/widget, default branch main/);
+    assert.match(reviewPrompt, /Production site: https:\/\/widget\.example/);
+    assert.match(reviewPrompt, /Production server: prod-1, directory \/opt\/widget/);
+    assert.match(reviewPrompt, /Team instructions: Keep the public API stable\./);
+    assert.doesNotMatch(reviewPrompt, /Standing orders/, 'reviews get the context, not the orders');
 
     await runGithubPass();
     assert.equal(reviews.length, 1, 'same head commit is not reviewed twice');
@@ -373,9 +444,116 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     ]);
     assert.equal(app.improvements.status().today.fixes, 1);
 
+    const systems = chats.map((c) => c.messages[0].content);
+    const fixPrompt = systems.find((t) => t.startsWith('You fix GitHub issues'));
+    assert.match(fixPrompt, /Standing orders: .*merged automatically once all CI checks pass.*remove old and unused code/);
+    assert.match(fixPrompt, /Production site: https:\/\/widget\.example/);
+    assert.match(systems.find((t) => t.startsWith('You audit files')), /Standing orders/);
+    assert.match(prs[0].body, /merged automatically once every CI check passes/);
+    assert.ok(!chats.some((c) => c.messages.some((m) => String(m.content || '').includes('Issue #14'))), 'needs-human issues are left to a person');
+
     await runGithubPass();
     assert.equal(prs.length, 1, 'an unchanged issue is not fixed twice');
     assert.equal(comments.length, 2);
+  });
+
+  it('merges its own fix PR only once every CI check passed', async () => {
+    const old = new Date(Date.now() - 3_600_000).toISOString();
+    const head = prs[0].head;
+    const status = () => app.db.prepare("SELECT status FROM github_findings WHERE kind = 'issue_fix' AND ref = 'issue#12'").get().status;
+    pulls.set(8, { number: 8, state: 'open', title: '[local AI] Fix #12', head: { ref: head, sha: 'fixsha' }, mergeable: true, created_at: old, html_url: 'https://github.test/acme/widget/pull/8' });
+
+    ci.set('fixsha', { runs: [{ status: 'in_progress', conclusion: null }], statuses: [] });
+    await runGithubPass();
+    assert.equal(merges.length, 0, 'pending checks: wait');
+    assert.equal(status(), 'posted');
+
+    ci.set('fixsha', { runs: [{ status: 'completed', conclusion: 'success' }], statuses: [{ state: 'pending' }] });
+    await runGithubPass();
+    assert.equal(merges.length, 0, 'a pending commit status also waits');
+
+    await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/repos`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ full_name: 'acme/widget', auto_merge: false }),
+    });
+    ci.set('fixsha', { runs: [{ status: 'completed', conclusion: 'success' }, { status: 'completed', conclusion: 'skipped' }], statuses: [{ state: 'success' }] });
+    await runGithubPass();
+    assert.equal(merges.length, 0, 'the per-repo toggle stops merging');
+
+    await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/repos`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ full_name: 'acme/widget', auto_merge: true }),
+    });
+    await runGithubPass();
+    assert.deepEqual(merges, [{ number: 8, sha: 'fixsha', merge_method: 'squash', commit_title: '[local AI] Fix #12 (#8)' }]);
+    assert.deepEqual(deletedRefs, [head]);
+    assert.equal(status(), 'merged');
+    assert.equal(app.improvements.status().today.merges, 1);
+    assert.equal(app.improvements.status().today.fixes, 1);
+    const events = app.db.prepare("SELECT tool FROM memory_events WHERE workspace_id = ? AND tool = 'ai_github_merge'").all(ws.id);
+    assert.equal(events.length, 1);
+
+    await runGithubPass();
+    assert.equal(merges.length, 1, 'a merged PR is not touched again');
+  });
+
+  it('never merges without CI, on a failed check, or a PR it did not open', async () => {
+    const old = new Date(Date.now() - 3_600_000).toISOString();
+    const ts = new Date().toISOString();
+    const add = (number, pr, checks) => {
+      pulls.set(number, { number, state: 'open', title: `PR ${number}`, mergeable: true, created_at: old, html_url: `https://github.test/acme/widget/pull/${number}`, ...pr });
+      ci.set(pr.head.sha, checks);
+      app.db
+        .prepare(
+          `INSERT INTO github_findings (id, workspace_id, repo, kind, ref, title, status, github_url, source_hash, created_at, updated_at)
+           VALUES (?, ?, 'acme/widget', 'issue_fix', ?, 't', 'posted', ?, ?, ?, ?)`,
+        )
+        .run(`f${number}`, ws.id, `issue#${number}`, `https://github.test/acme/widget/pull/${number}`, `h${number}`, ts, ts);
+    };
+    const green = { runs: [{ status: 'completed', conclusion: 'success' }], statuses: [] };
+    add(20, { head: { ref: 'trail-local-ai/issue-20-aaaaaaa', sha: 's20' } }, { runs: [], statuses: [] }); // no CI
+    add(21, { head: { ref: 'trail-local-ai/issue-21-aaaaaaa', sha: 's21' } }, { runs: [{ status: 'completed', conclusion: 'failure' }], statuses: [] });
+    add(22, { head: { ref: 'feature/by-a-person', sha: 's22' } }, green); // not its branch
+    add(23, { head: { ref: 'trail-local-ai/issue-23-aaaaaaa', sha: 's23' }, created_at: ts }, { runs: [], statuses: [] }); // brand new, CI may not have started
+    add(24, { head: { ref: 'trail-local-ai/issue-24-aaaaaaa', sha: 's24' }, mergeable: false }, green);
+    add(25, { head: { ref: 'trail-local-ai/issue-25-aaaaaaa', sha: 's25' }, draft: true }, green);
+
+    const before = merges.length;
+    await runGithubPass();
+    assert.equal(merges.length, before, 'none of these is merged');
+    const st = (n) => app.db.prepare('SELECT status FROM github_findings WHERE id = ?').get(`f${n}`).status;
+    assert.deepEqual([20, 21, 22, 23, 24, 25].map(st), ['needs_merge', 'checks_failed', 'posted', 'posted', 'merge_conflict', 'posted']);
+    assert.deepEqual(prComments.map((c) => c.number).sort(), [20, 21, 24]);
+    assert.ok(prComments.every((c) => /@niklas I am not merging this automatically/.test(c.body)));
+
+    await runGithubPass();
+    assert.deepEqual(prComments.map((c) => c.number).sort(), [20, 21, 24], 'each gets one comment only');
+    // These fake PRs would count toward today's fix cap in later tests.
+    app.db.prepare("DELETE FROM github_findings WHERE id IN ('f20', 'f21', 'f22', 'f23', 'f24', 'f25')").run();
+    for (const n of [20, 21, 22, 23, 24, 25]) pulls.delete(n);
+  });
+
+  it('turns unused code into cleanup issues, capped per day, wide ones for a person', async () => {
+    sweepCleanup = true;
+    app.db.prepare('UPDATE github_repos SET last_sweep_at = NULL').run();
+    const before = issues.length;
+    await runGithubPass();
+    const opened = issues.slice(before);
+    assert.deepEqual(
+      opened.map((i) => [i.title, i.labels]),
+      [
+        ['[local AI] Remove unused helper oldQuery', ['trail-local-ai', 'cleanup']],
+        ['[local AI] Remove the legacy db layer', ['trail-local-ai', 'cleanup', 'needs-human']],
+      ],
+      'the third is over the daily cleanup cap',
+    );
+    assert.match(opened[0].body, /\*\*CLEANUP\*\*/);
+    assert.match(opened[1].body, /leaves it to a person/);
+    const kinds = app.db.prepare("SELECT COUNT(*) AS c FROM github_findings WHERE kind = 'cleanup'").get().c;
+    assert.equal(kinds, 3, 'all three are kept in the tab');
+    sweepCleanup = false;
   });
 
   it('solves team issues only when chosen, retries failures, and hands over to the owner', async () => {
@@ -461,6 +639,10 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(defaults.github.maxAutoIssuesPerPR, 2);
     assert.equal(defaults.github.sweepIntervalMs, 3_600_000);
     assert.equal(defaults.github.maxFixesPerPass, 3);
+    assert.equal(defaults.github.autoMerge, true);
+    assert.equal(defaults.github.cleanupConfidence, 0.9);
+    assert.equal(defaults.github.maxCleanupIssuesPerDay, 3);
+    assert.equal(loadConfig({ GITHUB_AUTO_MERGE: '0' }).github.autoMerge, false);
 
     const cfg = loadConfig({
       GITHUB_MAX_PRS_PER_PASS: '6',

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Trail Hub — Team Memory, Graph, Brand & Slides</title>
-  <link rel="stylesheet" href="/style.css?v=20261203g" />
+  <link rel="stylesheet" href="/style.css?v=20261215a" />
 </head>
 <body>
   <!-- Auth / First-Run Gate -->
@@ -386,7 +386,7 @@
             <div class="row between">
               <div>
                 <h3>GitHub <span class="pc-inline" data-project-name></span></h3>
-                <p class="muted sm">The local AI reviews pull requests with a comment (it never approves, blocks or pushes code) and can sweep files for bugs.</p>
+                <p class="muted sm">The local AI reviews pull requests with a comment, sweeps files for bugs and unused code, fixes its own issues in a PR, and merges those PRs only once every CI check passes. It never approves, blocks or merges anyone else's PR.</p>
               </div>
               <div id="ghActions" class="row gap-xs"></div>
             </div>
@@ -402,6 +402,20 @@
               </select>
             </div>
             <div id="ghFindings" class="stack xs"></div>
+          </div>
+
+          <div class="card stack">
+            <div>
+              <h3>AI brief <span class="pc-inline" data-project-name></span></h3>
+              <p class="muted sm">Every local AI prompt for this project gets this, plus its GitHub repos. It tells the AI to report problems as issues, fix them, merge its own PRs once CI passes, and remove old and unused code. No secrets: this text is sent to the AI gateway.</p>
+            </div>
+            <form id="aiBriefForm" class="stack xs">
+              <label><span>Production site</span><input id="aiBriefUrl" class="input" type="url" maxlength="300" placeholder="https://example.com" /></label>
+              <label><span>Production server</span><input id="aiBriefHost" class="input" type="text" maxlength="300" placeholder="prod-1 (10.0.0.10)" /></label>
+              <label><span>Directory on the server</span><input id="aiBriefDir" class="input" type="text" maxlength="300" placeholder="/opt/app" /></label>
+              <label><span>Extra instructions</span><textarea id="aiBriefInstructions" class="input" rows="3" maxlength="2000" placeholder="Anything else the AI should always follow on this project"></textarea></label>
+              <div class="row"><button class="btn primary sm" type="submit">Save brief</button></div>
+            </form>
           </div>
 
           <div class="card stack">
@@ -558,6 +572,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261203g"></script>
+  <script type="module" src="/js/app.js?v=20261215a"></script>
 </body>
 </html>

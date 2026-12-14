@@ -135,11 +135,12 @@ or both:
 - **Background AI** (memory cleanup, GitHub review, `/api/llm/v1`): set
   `LOCAL_LLM_GATEWAY_API_KEY` in `.env`, then run
   `docker compose up -d --force-recreate trail-hub` (a plain restart keeps the old
-  values). It shares calls with the primary and peers, and has its own Stop/Start
-  button in **Local AI**. To use only the gateway, stop the others there.
+  values). It is the only built-in chat server; self-hosted servers join it only
+  when `LOCAL_LLM_PRIMARY_URL` / `LOCAL_LLM_PEER_URLS` are set. Each has its own
+  Stop/Start button in **Local AI**.
 - **Slide studio**: **+ AI Key** → **Aldervall AI Gateway**, and paste the key.
 
-The default model id is `gemma12b`. If the gateway lists another id at `/v1/models`,
+The default model id is `qwen4-35b-a3b-balanced`. If the gateway lists another id at `/v1/models`,
 set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
 
 ---
@@ -184,8 +185,8 @@ at `GET /api/v1/workspaces/:slug/curation/status`.
 
 ## GitHub & Tools for the Local AI
 
-Each project has a **GitHub & Tools** tab. There the local AI (the self-hosted
-Gemma chain) can be given access to GitHub repositories and to MCP servers.
+Each project has a **GitHub & Tools** tab. There the local AI (the chat pool)
+can be given access to GitHub repositories and to MCP servers.
 
 ### Create the GitHub App (once per hub)
 
@@ -201,6 +202,7 @@ Gemma chain) can be given access to GitHub repositories and to MCP servers.
    - Contents: Read & write (needed for fix branches; reviews alone only need Read)
    - Pull requests: Read & write
    - Issues: Read & write
+   - Checks: Read and Commit statuses: Read (needed to merge the AI's own fix PRs once CI passes)
 4. Subscribe to these **events:** Pull request, Installation, Installation repositories.
 5. Under *Private keys*, choose **Generate a private key**. Then put the following in `.env` on the hub:
 
@@ -223,6 +225,9 @@ GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
 GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
 GITHUB_MAX_FIXES_PER_PASS=3       # issues attempted per worker pass
 GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
+GITHUB_AUTO_MERGE=1               # squash-merge its own fix PRs once every CI check passes
+GITHUB_CLEANUP_CONFIDENCE=0.9     # unused-code findings at or above this become issues
+GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
 ```
 
 6. Restart with `docker compose up -d`. A project's admin or owner can now press
@@ -230,6 +235,14 @@ GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
 
 ### What the local AI does in a repository
 
+- **AI brief.** Each project has an **AI brief** card in the tab: the production
+  site, the production server, the directory the app runs from, and extra
+  instructions. Every review, sweep and fix prompt gets it, plus the repo and its
+  default branch, so the AI knows where the code and prod live. The sweep and
+  fix prompts also get standing orders: report problems as issues, fix what is
+  safe, merge its own PRs once CI passes, and remove old and unused code. The
+  brief is sent to the AI gateway, so put no secrets in it. The AI has no shell
+  access to the server; that information is only context.
 - **Pull requests.** Each open PR gets one review per head commit. It is always
   a plain *comment* review: the AI never approves or blocks a PR, and never
   pushes to the default branch. The review contains:
@@ -248,14 +261,28 @@ GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
   `GITHUB_SWEEP_INTERVAL_MS` the AI reads `GITHUB_SWEEP_FILES_PER_PASS` files in
   rotation. It opens a `trail-local-ai` issue only when a finding is high
   severity with confidence ≥ `GITHUB_ISSUE_CONFIDENCE`, capped by
-  `GITHUB_MAX_ISSUES_PER_DAY`. It never reopens a finding.
+  `GITHUB_MAX_ISSUES_PER_DAY`. It never reopens a finding. It also looks for
+  old and unused code (functions, exports, files and branches nothing uses).
+  Those become `trail-local-ai` + `cleanup` issues at confidence ≥
+  `GITHUB_CLEANUP_CONFIDENCE`, capped by `GITHUB_MAX_CLEANUP_ISSUES_PER_DAY`.
+  A cleanup that would touch more than two files also gets `needs-human`, and the
+  AI leaves it to a person.
 - **Fixing its own issues.** Open issues labelled `trail-local-ai` are attempted
   on each pass (per-repo **Auto-fix AI issues** toggle in the tab). The local AI
   reads the affected files and memories; if it is confident it writes complete
   replacement files to a new `trail-local-ai/issue-*` branch and opens a PR that
   says `Fixes #N`. It never commits to the default branch, and caps work with
   `GITHUB_MAX_FIXES_PER_PASS` and `GITHUB_MAX_FIXES_PER_DAY`. Every patch is
-  checked against always-follow rules before any file is written.
+  checked against always-follow rules before any file is written. Issues labelled
+  `needs-human` are skipped.
+- **Merging its own PRs.** On a later pass the AI squash-merges a fix PR it
+  opened, once every check run and commit status on the head commit has passed
+  (per-repo **Merge its own PRs when CI passes** toggle, `GITHUB_AUTO_MERGE`).
+  It merges with the head SHA pinned, so a branch that moved is not merged, and
+  then deletes its branch; `Fixes #N` closes the issue. A repository without CI
+  checks is never merged automatically. When CI fails, the PR conflicts, or
+  there is no CI, the AI comments once and leaves the PR to a person. It never
+  merges a PR it did not open.
 - **Which issues.** In **AI suggestions → Solve GitHub issues**, an admin picks off,
   issues the AI opened (default), or also unassigned issues from people with access
   to the repo. Issues from strangers are never attempted.

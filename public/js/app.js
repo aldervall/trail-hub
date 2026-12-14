@@ -499,8 +499,29 @@ async function loadIntegrationsTab() {
     api(`${base}/mcp-servers`).catch((err) => ({ error: err.message, servers: [] })),
   ]);
   renderGitHub(base, gh);
+  renderAiBrief(base);
   renderMcp(base, mcp);
   await loadFindings(base);
+}
+
+/** The project's standing brief for the local AI (stored on the workspace). */
+function renderAiBrief(base) {
+  const b = state.activeWorkspace?.ai_brief || {};
+  const fields = { aiBriefUrl: 'prod_url', aiBriefHost: 'prod_host', aiBriefDir: 'prod_dir', aiBriefInstructions: 'instructions' };
+  for (const [id, key] of Object.entries(fields)) $(id).value = b[key] || '';
+  $('aiBriefForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const ai_brief = Object.fromEntries(Object.entries(fields).map(([id, key]) => [key, $(id).value.trim()]));
+    try {
+      const { workspace } = await api(base, { method: 'PATCH', body: { ai_brief } });
+      Object.assign(state.activeWorkspace, workspace);
+      const listed = state.workspaces.find((w) => w.id === workspace.id);
+      if (listed && listed !== state.activeWorkspace) Object.assign(listed, workspace);
+      toast('AI brief saved');
+    } catch (err) {
+      toast(err.message);
+    }
+  };
 }
 
 function renderGitHub(base, gh) {
@@ -533,7 +554,7 @@ function renderGitHub(base, gh) {
           (r) => `<div class="int-row">
             <div class="int-row-head"><b>${esc(r.full_name)}</b><span class="muted xs">${esc(r.default_branch)}${r.last_sweep_at ? ` · swept ${esc(new Date(r.last_sweep_at).toLocaleString())}` : ''}</span></div>
             <div class="int-flags">
-              ${['enabled', 'review_prs', 'sweep', 'auto_fix']
+              ${['enabled', 'review_prs', 'sweep', 'auto_fix', 'auto_merge']
                 .map(
                   (key) => `<label class="toggle-chip"><input type="checkbox" data-repo="${esc(r.full_name)}" data-flag="${key}" ${r[key] ? 'checked' : ''} ${gh.can_manage ? '' : 'disabled'} />${
                     {
@@ -541,6 +562,7 @@ function renderGitHub(base, gh) {
                       review_prs: 'Review PRs',
                       sweep: 'Sweep files (may open issues)',
                       auto_fix: 'Solve issues (opens PR)',
+                      auto_merge: 'Merge its own PRs when CI passes',
                     }[key]
                   }</label>`,
                 )
@@ -2765,7 +2787,7 @@ function openAiProviderModal() {
         anthropic: { name: 'Anthropic Claude', base: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
         gemini: { name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
         openai: { name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
-        'aldervall-gateway': { name: 'Aldervall AI Gateway', base: 'https://ai.aldervall.se/v1', model: 'gemma12b' },
+        'aldervall-gateway': { name: 'Aldervall AI Gateway', base: 'https://ai.aldervall.se/v1', model: 'qwen4-35b-a3b-balanced' },
         'openai-compatible': { name: 'OpenRouter / Local LLM', base: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5' },
       };
       body.querySelector('#aiTypeSel').addEventListener('change', (e) => {

@@ -335,6 +335,9 @@ export function openDatabase(dbPath) {
   if (!workspaceCols.has('ignored_repos_json')) {
     db.exec("ALTER TABLE workspaces ADD COLUMN ignored_repos_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!workspaceCols.has('ai_brief_json')) {
+    db.exec("ALTER TABLE workspaces ADD COLUMN ai_brief_json TEXT NOT NULL DEFAULT '{}';");
+  }
   if (!learningCols.has('scope')) {
     db.exec("ALTER TABLE learnings ADD COLUMN scope TEXT NOT NULL DEFAULT 'team';");
   }
@@ -521,6 +524,9 @@ export function openDatabase(dbPath) {
   if (!repoCols.has('auto_fix')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_fix INTEGER NOT NULL DEFAULT 1;');
   }
+  if (!repoCols.has('auto_merge')) {
+    db.exec('ALTER TABLE github_repos ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 1;');
+  }
 
   return db;
 }
@@ -561,8 +567,23 @@ export function serializeWorkspace(row) {
     name: row.name,
     description: row.description,
     repos: parseJson(row.repos_json, []),
+    ai_brief: normalizeAiBrief(parseJson(row.ai_brief_json, {})),
     created_at: row.created_at,
     updated_at: row.updated_at,
+  };
+}
+
+/**
+ * A project's standing brief for the local AI: where prod runs, plus extra
+ * instructions. It is sent to the model provider, so it must hold no secrets.
+ */
+export function normalizeAiBrief(raw = {}) {
+  const field = (key, max) => String(raw?.[key] ?? '').trim().slice(0, max);
+  return {
+    prod_url: field('prod_url', 300),
+    prod_host: field('prod_host', 300),
+    prod_dir: field('prod_dir', 300),
+    instructions: field('instructions', 2000),
   };
 }
 
