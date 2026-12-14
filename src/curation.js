@@ -253,14 +253,14 @@ function applyRow(db, workspaceId, row, user, status = 'applied') {
   return { ...row, status, previous_json: previous, link_id: linkId };
 }
 
-// Small models report inflated confidence, so an automatic rewrite must also
-// keep every hard fact: numbers, CLI flags, paths and `code` from the original.
-const FACT_RE = /`[^`]+`|(?<![\w-])--?[a-z][\w-]*|\b\d+(?:[.:]\d+)*\b|[\w.~-]*\/[\w./-]+/gi;
-
-export function keepsFacts(before, after) {
-  const target = String(after || '').toLowerCase();
-  const facts = String(before || '').match(FACT_RE) || [];
-  return facts.every((fact) => target.includes(fact.toLowerCase().replace(/^`|`$/g, '')));
+/**
+ * Sharpened notes are always applied (the team decided they never wait for a
+ * person; every change can be undone). Only protected notes are never
+ * rewritten, and a note edited after the suggestion keeps the person's edit.
+ */
+function sharpenApplies(row, learning) {
+  if (!row.title || !row.body) return false;
+  return !(learning.updated_at && row.created_at && learning.updated_at > row.created_at);
 }
 
 /** The strict gates for applying a model proposal without a person. */
@@ -268,13 +268,7 @@ function passesAutoGate(settings, row, { learning, other, similarity }) {
   if (!settings.autoApply || !learning) return false;
   const confidence = Number(row.confidence);
   if (learning.always_follow || learning.kind === 'skill' || learning.kind === 'rule') return false;
-  if (row.kind === 'sharpen') {
-    if (!(confidence >= settings.autoConfidence) || !row.title) return false;
-    const before = String(learning.body || '').length || 1;
-    const ratio = String(row.body || '').length / before;
-    if (ratio < 0.6 || ratio > 1.6) return false;
-    return keepsFacts(`${learning.title}\n${learning.body}`, `${row.title}\n${row.body}`);
-  }
+  if (row.kind === 'sharpen') return sharpenApplies(row, learning);
   if (row.kind === 'merge') {
     if (!other || other.always_follow || other.kind === 'skill' || other.kind === 'rule') return false;
     return confidence >= settings.autoConfidence && similarity >= settings.mergeThreshold;
@@ -471,7 +465,7 @@ export async function runCurationForWorkspace(
     const b = other ? vectorsById.get(other.id) : null;
     const similarity = a && b ? cosine(a, b) : 0;
     if (
-      autoApplied.length < settings.maxAutoPerPass &&
+      (kind === 'sharpen' || autoApplied.length < settings.maxAutoPerPass) &&
       passesAutoGate(settings, row, { learning, other, similarity })
     ) {
       try {
@@ -538,10 +532,7 @@ export function acceptPending(db, config, workspace) {
     if (!learning || (row.duplicate_of && !other)) continue;
     if (row.kind !== 'link' && (guarded(learning) || (other && guarded(other)))) continue;
     if (row.kind === 'sharpen') {
-      if (!row.title || !row.body || learning.updated_at > row.created_at) continue;
-      if (!keepsFacts(`${learning.title}\n${learning.body}`, `${row.title}\n${row.body}`)) continue;
-      const ratio = row.body.length / (String(learning.body || '').length || 1);
-      if (ratio < 0.6 || ratio > 1.6) continue;
+      if (!sharpenApplies(row, learning)) continue;
     } else if (row.kind === 'merge') {
       const a = vectors.get(learning.id);
       const b = other && vectors.get(other.id);

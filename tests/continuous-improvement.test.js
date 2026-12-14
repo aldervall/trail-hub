@@ -16,7 +16,6 @@ import {
   createImprovementWorker,
   dismissLearningSuggestion,
   listSuggestions,
-  keepsFacts,
   revertLearningSuggestion,
   runCurationForWorkspace,
   runSemanticPass,
@@ -237,7 +236,8 @@ describe('Continuous improvement with self-hosted local AI', () => {
     assert.equal(result.choices[0].message.content, 'local answer');
   });
 
-  it('proposes only reviewable suggestions and applies them explicitly', async () => {
+  it('with auto-apply off, proposes reviewable suggestions and applies them explicitly', async () => {
+    const manual = { ...app.config, ai: { ...app.config.ai, curation: { ...app.config.ai.curation, autoApply: false } } };
     let run = 0;
     curationReply = (prompt) => {
       run += 1;
@@ -255,7 +255,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
       };
     };
 
-    const first = await runCurationForWorkspace(app.db, app.config, ws, { fetchImpl });
+    const first = await runCurationForWorkspace(app.db, manual, ws, { fetchImpl });
     assert.equal(first.suggested, 1);
     const pending = listSuggestions(app.db, ws.id, { status: 'pending' });
     assert.equal(pending.length, 1);
@@ -266,7 +266,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
     const updated = app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(deploy.id);
     assert.equal(updated.title, 'Clear deployment guide');
 
-    const second = await runCurationForWorkspace(app.db, app.config, ws, { fetchImpl });
+    const second = await runCurationForWorkspace(app.db, manual, ws, { fetchImpl });
     assert.equal(second.suggested, 1);
     const next = listSuggestions(app.db, ws.id, { status: 'pending' })[0];
     assert.ok(next);
@@ -390,7 +390,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
       );
     });
 
-    it('auto-sharpens only behind the confidence gate and never touches always-follow notes', async () => {
+    it('always applies sharpened notes, whatever the confidence, but never touches always-follow notes', async () => {
       const gate = await makeWs('Gate Lab');
       const plain = note(gate, 'Plain note');
       const guarded = note(gate, 'Guarded note', { always_follow: true });
@@ -403,12 +403,13 @@ describe('Continuous improvement with self-hosted local AI', () => {
         ],
       });
       const result = await runCurationForWorkspace(app.db, app.config, gate, { fetchImpl });
-      assert.deepEqual(result.autoApplied.map((a) => a.learning_id), [plain.id]);
-      assert.equal(result.suggested, 2);
+      assert.deepEqual(result.autoApplied.map((a) => a.learning_id).sort(), [plain.id, shaky.id].sort());
+      assert.equal(result.suggested, 1, 'only the always-follow note waits');
+      assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(shaky.id).title, 'Shaky, sharper', 'low confidence is applied too');
       assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(plain.id).title, 'Plain note, sharper');
       assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(guarded.id).title, 'Guarded note');
 
-      const row = listSuggestions(app.db, gate.id, { status: 'auto_applied' })[0];
+      const row = listSuggestions(app.db, gate.id, { status: 'auto_applied' }).find((r) => r.learning_id === plain.id);
       const res = await fetch(`${base}/api/v1/workspaces/${gate.slug}/curation/suggestions/${row.id}/revert`, {
         method: 'POST',
         headers: { cookie },
@@ -472,7 +473,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
       const apart = note(lab, 'Unrelated note');
       const ok = add('sharpen', good, { title: 'Good note, clear', body: 'Good note body, clearer' });
       add('sharpen', rule, { title: 'Rule, clear', body: 'Rule note body, clearer' });
-      add('sharpen', facts, { title: 'Fact note', body: 'Wait a while, then run the tests.' });
+      const dropsFacts = add('sharpen', facts, { title: 'Fact note', body: 'Wait a while, then run the tests.' });
       add('sharpen', edited, { title: 'Edited, clear', body: 'Edited note body, clearer', at: '2000-01-01' });
       add('stale', fresh);
       add('merge', apart, { duplicate_of: other.id }); // no vectors: likeness unknown
@@ -487,8 +488,8 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal((await post({ option: 'accept', value: 'off' })).status, 200);
       assert.deepEqual(acceptPending(app.db, app.config, lab), []);
       assert.equal((await post({ option: 'accept', value: 'on' })).status, 200);
-      assert.deepEqual(acceptPending(app.db, app.config, lab).map((a) => a.id), [ok]);
-      assert.equal(listSuggestions(app.db, lab.id).length, 5);
+      assert.deepEqual(acceptPending(app.db, app.config, lab).map((a) => a.id).sort(), [ok, dropsFacts].sort(), 'sharpened notes are always applied');
+      assert.equal(listSuggestions(app.db, lab.id).length, 4, 'the always-follow note, the edited note, the young note and the unknown merge wait');
       assert.equal(app.db.prepare('SELECT title FROM learnings WHERE id = ?').get(good.id).title, 'Good note, clear');
 
       const undo = await fetch(`${base}/api/v1/workspaces/${lab.slug}/curation/suggestions/${ok}/revert`, { method: 'POST', headers: { cookie } });
@@ -534,13 +535,6 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.equal(app.db.prepare('SELECT body FROM learnings WHERE id = ?').get(long.id).body.length > 5000, true);
     });
 
-    it('refuses automatic rewrites that drop a number, flag, path or code span', () => {
-      const before = 'Deploy with docker compose up -d --build; codes expire after 10 minutes. See src/live.js and `npm test`.';
-      assert.equal(keepsFacts(before, 'Use `docker compose up -d --build`. Codes last 10 minutes (src/live.js, npm test).'), true);
-      assert.equal(keepsFacts(before, 'Use docker compose up --build. Codes last 10 minutes (src/live.js, npm test).'), false);
-      assert.equal(keepsFacts(before, 'Use docker compose up -d --build. Codes expire quickly (src/live.js, npm test).'), false);
-      assert.equal(keepsFacts(before, 'Use docker compose up -d --build. Codes last 10 minutes, npm test.'), false);
-    });
 
     it('publishes AI work to the right project with memory node ids for the TV', async () => {
       const events = [];
