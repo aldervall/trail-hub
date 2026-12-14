@@ -445,7 +445,65 @@ function renderShell() {
     primary.innerHTML = `${icon(ACTIONS[page.primary].icon)}${esc(actionLabel(ACTIONS[page.primary]))}`;
   }
   $('pageMore').hidden = !menuItems(page.more).length;
+  refreshAiSwitch();
 }
+
+/**
+ * The Local AI master switch in the sidebar, above the project button. Everyone
+ * sees whether the AI runs; admins can turn every model on or off from here.
+ */
+const aiSwitch = { slug: '', at: 0, busy: false };
+async function refreshAiSwitch(force = false) {
+  const bar = $('aiSwitchBar');
+  const slug = state.activeWorkspace?.slug;
+  if (!slug) {
+    bar.hidden = true;
+    return;
+  }
+  if (!force && (aiSwitch.busy || (slug === aiSwitch.slug && Date.now() - aiSwitch.at < 30_000))) return;
+  aiSwitch.slug = slug;
+  aiSwitch.at = Date.now();
+  const base = `/api/v1/workspaces/${encodeURIComponent(slug)}/curation`;
+  let status;
+  try {
+    status = await api(`${base}/status`);
+  } catch {
+    bar.hidden = true;
+    return;
+  }
+  const targets = status.chat?.targets || [];
+  if (!targets.length) {
+    bar.hidden = true;
+    return;
+  }
+  const on = targets.filter((t) => t.enabled);
+  const working = Boolean(status.worker?.running || status.worker?.current);
+  const models = [...new Set((on.length ? on : targets).map((t) => t.model))].join(' + ');
+  const isAdmin = state.user?.role === 'admin';
+  bar.hidden = false;
+  bar.classList.toggle('on', on.length > 0);
+  bar.innerHTML = `<i class="ai-dot" aria-hidden="true"></i>
+    <span class="grow"><b>Local AI ${on.length ? (working ? 'working' : 'on') : 'off'}</b><small title="${esc(models)}">${esc(models)}</small></span>
+    ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${on.length > 0}" aria-label="Local AI for every project"></button>` : ''}`;
+  bar.querySelector('.switch')?.addEventListener('click', async (e) => {
+    const enable = on.length === 0;
+    e.currentTarget.disabled = true;
+    aiSwitch.busy = true;
+    try {
+      await api(`${base}/switch`, { method: 'POST', body: { target: 'all', enabled: enable } });
+      toast(enable ? 'Local AI turned on' : 'Local AI turned off');
+    } catch (err) {
+      toast(err.message);
+    }
+    aiSwitch.busy = false;
+    await refreshAiSwitch(true);
+    bar.querySelector('.switch')?.focus();
+    if (document.querySelector('.ai-panel')) mountAiPanel();
+  });
+}
+setInterval(() => {
+  if (!document.hidden) refreshAiSwitch(true);
+}, 60_000);
 
 const openPalette = initPalette({ box: $('palette'), input: $('paletteInput'), list: $('paletteList'), getItems: paletteItems });
 
@@ -1938,14 +1996,12 @@ function mountAiPanel() {
         (t) => `<div class="ai-model">
           <span class="grow"><b>${esc(t.model)}</b><small>${esc(t.role)} · ${esc(t.baseUrl)}</small></span>
           <span class="muted sm">${t.enabled ? 'On' : 'Off'}</span>
-          ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
+          ${isAdmin && targets.length > 1 ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
         </div>`,
       )
       .join('');
-    allEl.innerHTML =
-      isAdmin && targets.length > 1
-        ? `<button class="btn sm" type="button" data-switch="all" data-enable="${!anyOn}">${anyOn ? 'Turn all off' : 'Turn all on'}</button>`
-        : '';
+    // The master On/Off lives in the sidebar, above the project button.
+    allEl.innerHTML = `<span class="muted sm">${anyOn ? 'On' : 'Off'} · switch in the menu</span>`;
     root.querySelectorAll('[data-switch]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const { switch: target, enable } = btn.dataset;
@@ -1954,6 +2010,7 @@ function mountAiPanel() {
           await api(`${base}/switch`, { method: 'POST', body: { target, enabled: enable === 'true' } });
           toast(enable === 'true' ? 'AI turned on' : 'AI turned off');
           await render();
+          refreshAiSwitch(true);
           root.querySelector(`[data-switch="${CSS.escape(target)}"]`)?.focus();
         } catch (err) {
           toast(err.message);
