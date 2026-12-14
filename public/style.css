@@ -148,6 +148,18 @@ textarea { resize: vertical; }
 .side-btn b { font-weight: 600; }
 .side-btn small { color: var(--muted); font-size: 13px; line-height: 18px; }
 .side-btn.find { background: transparent; border-color: var(--border-strong); color: var(--muted); }
+/* Local AI master switch, above the project button. */
+.side-ai {
+  display: flex; align-items: center; gap: var(--space-2); min-height: 44px; flex-shrink: 0;
+  padding: var(--space-2) var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--well);
+}
+.side-ai b, .side-ai small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-ai b { font-weight: 600; }
+.side-ai small { color: var(--muted); font-size: 13px; line-height: 18px; }
+.side-ai .ai-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+.side-ai.on { border-color: var(--emerald); }
+.side-ai.on .ai-dot { background: var(--emerald); }
 .grow { flex: 1; min-width: 0; }
 kbd { font: 13px var(--mono); color: var(--muted); }
 .project-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; background: hsl(var(--project-hue, 210), 70%, 60%); }
