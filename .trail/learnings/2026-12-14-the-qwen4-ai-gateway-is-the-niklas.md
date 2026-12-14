@@ -3,7 +3,7 @@ title: The qwen4 AI gateway is the only built-in chat server; the old LM Studio 
 author: Niklas
 date: 2026-12-14
 branch: feature/aldervall-ai-gateway
-cost: { minutes: 8, tokens: 157919 }
+cost: { minutes: 11, tokens: 178369 }
 id: l-87b54559
 scope: repo
 status: active
@@ -17,6 +17,9 @@ touches:
   - src/github-review.js
   - src/prompts.js
   - src/db.js
+  - ".env.example"
+  - README.md
+  - public/index.html
 ---
 
 ## Decided
@@ -30,6 +33,9 @@ On 2026-12-15 Niklas asked the local AI to always report problems as issues, fix
 - Every project has an AI brief (prod site, prod server, directory, extra instructions) that goes into every GitHub prompt with the repo. The sweep and fix prompts also get the standing orders; reviews get only the context, so the orders don't turn reviews into style nitpicks.
 
 In the code: mergeOwnPulls / ciState and the cleanup branch of sweepRepo in src/github-review.js, projectBrief / fixSystem in src/prompts.js, workspaces.ai_brief_json and github_repos.auto_merge in src/db.js, GITHUB_AUTO_MERGE / GITHUB_CLEANUP_CONFIDENCE / GITHUB_MAX_CLEANUP_ISSUES_PER_DAY in src/config.js.
+Prod (10.10.0.21:/opt/trail, reached as root, runs `main`) had its primary server pointed at the gateway URL. The primary sends no API key, so on 2026-12-15 every local AI pass for all projects failed with "Invalid API key provided": no reviews, sweeps or fixes. The gateway must be configured only through LOCAL_LLM_GATEWAY_*, which is the only path that sends the key.
+
+In the code: LOCAL_LLM_GATEWAY_API_KEY / _URL / _MODEL in src/config.js; primary and peers never get an Authorization header (src/local-llm.js).
 
 ## Tried and ruled out
 Finding the model id without a key: every path (/, /v1/models, /api/tags, /health) answers 401.
@@ -42,3 +48,6 @@ Finding the model id without a key: every path (/, /v1/models, /api/tags, /healt
 - A PR younger than 10 minutes with no checks counts as "CI not started yet", not "no CI".
 - The brief is sent to the AI gateway: no secrets in it. The model has no shell access; the server and directory are only context.
 - The fix daily cap counts every non-handoff issue_fix row, so merged PRs still count toward GITHUB_MAX_FIXES_PER_DAY.
+- Check prod with `docker logs trail-hub | grep "local-ai\] pass finished"`: "All local chat endpoints failed ... Invalid API key" means a keyless server is pointed at the gateway.
+- Prod's .env still had LOCAL_LLM_FALLBACK_* (no longer read) and a model id the gateway doesn't serve. Ask the gateway for its model list (/v1/models with the key) before setting any model id.
+- Feature branches here fall behind `main` quickly. Bring `main` in before deploying, because prod runs `main`.
