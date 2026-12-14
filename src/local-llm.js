@@ -6,11 +6,7 @@
 
 import { traceCall } from './llm-trace.js';
 
-const DEFAULT_CHAT = {
-  primary: { baseUrl: 'http://10.10.0.47:1234/v1', model: 'google/gemma-4-12b-qat' },
-  peers: [{ baseUrl: 'http://10.10.0.45:1234/v1', model: 'google/gemma-4-12b-qat' }],
-  timeoutMs: 120_000,
-};
+const DEFAULT_CHAT = { primary: null, peers: [], gateway: null, timeoutMs: 120_000 };
 
 /**
  * Small models sometimes cut a JSON answer off mid-list or close a bracket with
@@ -216,9 +212,9 @@ export async function callLocalChat({
             { role: 'user', content: userPrompt },
           ];
 
-      // Gemma 4 is a thinking model: on a small context window the reasoning
-      // can use up the budget and leave `content` empty. Structured calls only
-      // need the JSON, so ask both servers (Ollama, Lemonade) to skip thinking.
+      // Thinking models can spend a small context window on reasoning and leave
+      // `content` empty. Structured calls only need the JSON, so they send the
+      // configured reasoning_effort (default 'none': skip thinking).
       const reasoningEffort = config?.ai?.localChat?.reasoningEffort ?? 'none';
       const payload = { model: target.model, temperature, messages };
       if ((jsonSchema || tools?.length) && reasoningEffort) payload.reasoning_effort = reasoningEffort;

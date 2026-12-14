@@ -35,30 +35,32 @@ export function loadConfig(env = process.env) {
   };
   const gatewayKey = (env.LOCAL_LLM_GATEWAY_API_KEY || '').trim();
   const localChat = {
+    // Optional self-hosted servers (no key). Nothing is built in: a server joins
+    // the pool only when its URL and model are set in the environment.
     primary: {
-      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL || 'http://10.10.0.47:1234/v1'),
-      model: (env.LOCAL_LLM_PRIMARY_MODEL || 'google/gemma-4-12b-qat').trim(),
+      baseUrl: trimUrl(env.LOCAL_LLM_PRIMARY_URL),
+      model: (env.LOCAL_LLM_PRIMARY_MODEL || '').trim(),
     },
     // Servers equivalent to the primary: calls are spread across primary + peers
-    // round-robin. LOCAL_LLM_PEER_URLS is comma-separated; set it empty to disable.
-    peers: (env.LOCAL_LLM_PEER_URLS ?? 'http://10.10.0.45:1234/v1')
+    // round-robin. LOCAL_LLM_PEER_URLS is comma-separated.
+    peers: (env.LOCAL_LLM_PEER_URLS || '')
       .split(',')
       .map((u) => trimUrl(u.trim()))
       .filter(Boolean)
       .map((baseUrl) => ({
         baseUrl,
-        model: (env.LOCAL_LLM_PEER_MODEL || env.LOCAL_LLM_PRIMARY_MODEL || 'google/gemma-4-12b-qat').trim(),
+        model: (env.LOCAL_LLM_PEER_MODEL || env.LOCAL_LLM_PRIMARY_MODEL || '').trim(),
       })),
     // Keyed OpenAI-compatible gateway that joins the pool. Without a key it stays out.
     gateway: gatewayKey
       ? {
           baseUrl: trimUrl(env.LOCAL_LLM_GATEWAY_URL || 'https://ai.aldervall.se/v1'),
-          model: (env.LOCAL_LLM_GATEWAY_MODEL || 'gemma12b').trim(),
+          model: (env.LOCAL_LLM_GATEWAY_MODEL || 'qwen4-35b-a3b-balanced').trim(),
           apiKey: gatewayKey,
         }
       : null,
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
-    // 'none' skips Gemma 4 thinking on JSON calls (empty answers on small windows); '' keeps it.
+    // reasoning_effort sent on JSON/tool calls: 'none' skips thinking, '' leaves it to the model.
     reasoningEffort: (env.LOCAL_LLM_REASONING_EFFORT ?? 'none').trim(),
   };
   const embeddings = {
@@ -123,6 +125,12 @@ export function loadConfig(env = process.env) {
     fixConfidence: clamp01(env.GITHUB_FIX_CONFIDENCE, 0.9),
     maxFixesPerPass: Math.max(1, Number.parseInt(env.GITHUB_MAX_FIXES_PER_PASS || '3', 10) || 3),
     maxFixesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_FIXES_PER_DAY || '1', 10) || 0),
+    // The AI squash-merges its own fix PRs once every CI check on the head passed.
+    // A repo with no CI checks is never merged automatically.
+    autoMerge: env.GITHUB_AUTO_MERGE !== '0' && env.GITHUB_AUTO_MERGE !== 'false',
+    // Dead code / structure findings from the sweep become `cleanup` issues.
+    cleanupConfidence: clamp01(env.GITHUB_CLEANUP_CONFIDENCE, 0.9),
+    maxCleanupIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_CLEANUP_ISSUES_PER_DAY || '3', 10) || 0),
     // Who gets @mentioned on fixes/handoffs. Comma- or space-separated handles
     // are allowed; an empty value falls back to the repository owner.
     mention: String(env.GITHUB_MENTION || '').trim(),

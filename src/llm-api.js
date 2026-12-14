@@ -9,9 +9,10 @@ import { readJsonBody, sendJson } from './http-utils.js';
  * trail CLI to run `trail build --deep` without its own key:
  *
  *   GRAFT_PROVIDER=openai GRAFT_BASE_URL=https://<hub>/api/llm/v1
- *   GRAFT_API_KEY=<trl_ workspace token> GRAFT_MODEL=gemma4:e2b
+ *   GRAFT_API_KEY=<trl_ workspace token> GRAFT_MODEL=local
  *
- * HUB_LLM_BACKEND=local (default) uses the self-hosted Ollama → Lemonade chain;
+ * HUB_LLM_BACKEND=local (default) uses the local chat pool (gateway and any
+ * self-hosted servers, see local-llm.js);
  * `claude` uses the bundled Claude Code CLI login. Auth is a hub Bearer token
  * (`trail login` or an MCP token). Only models in HUB_LLM_MODELS run; any other
  * id is served by the first. At most HUB_LLM_CONCURRENCY calls run at once.
@@ -22,7 +23,8 @@ const MAX_BODY = 16 * 1024 * 1024;
 
 export function llmSettings(env = process.env) {
   const backend = String(env.HUB_LLM_BACKEND || 'local').toLowerCase() === 'claude' ? 'claude' : 'local';
-  const defaults = backend === 'local' ? ['gemma4:e2b', 'Gemma-4-E2B-it-GGUF'] : ['haiku'];
+  // For `local` the id is only a label: the pool picks the real model.
+  const defaults = backend === 'local' ? ['local'] : ['haiku'];
   const models = String(env.HUB_LLM_MODELS || defaults.join(','))
     .split(',')
     .map((s) => s.trim())

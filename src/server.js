@@ -95,7 +95,7 @@ export function createApp(overrides = {}) {
       return handleCliRequest(db, config, req, res, url);
     }
 
-    // Shared OpenAI-compatible LLM (local Ollama → Lemonade chain) for trail build --deep
+    // Shared OpenAI-compatible LLM (the local chat pool) for trail build --deep
     if (path.startsWith('/api/llm/')) {
       return handleLlm(req, res, url);
     }

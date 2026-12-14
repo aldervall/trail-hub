@@ -402,8 +402,8 @@ function renderLlmPill() {
   }
   el.classList.toggle('working', running.length > 0);
   el.textContent = running.length
-    ? `OLLAMA · ${running.length} in flight · ${running[0].model}`
-    : `OLLAMA · idle · last ${state.llmTps} tok/s`;
+    ? `LOCAL AI · ${running.length} in flight · ${running[0].model}`
+    : `LOCAL AI · idle · last ${state.llmTps} tok/s`;
   el.hidden = false;
   syncTopInset();
 }

@@ -45,7 +45,7 @@ export const PROVIDER_PRESETS = {
   'aldervall-gateway': {
     label: 'Aldervall AI Gateway',
     defaultBaseUrl: 'https://ai.aldervall.se/v1',
-    defaultModel: 'gemma12b',
+    defaultModel: 'qwen4-35b-a3b-balanced',
   },
   'openai-compatible': {
     label: 'OpenAI-Compatible (OpenRouter / GPUStack / Ollama)',

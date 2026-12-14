@@ -159,8 +159,14 @@ describe('kill switches for the local models', () => {
 });
 
 describe('AI gateway', () => {
-  const env = { DATA_DIR: mkdtempSync(join(tmpdir(), 'trail-gateway-')), LOCAL_LLM_PRIMARY_URL: 'http://a/v1', LOCAL_LLM_PEER_URLS: 'http://b/v1' };
+  const env = { DATA_DIR: mkdtempSync(join(tmpdir(), 'trail-gateway-')), LOCAL_LLM_PRIMARY_URL: 'http://a/v1', LOCAL_LLM_PRIMARY_MODEL: 'm', LOCAL_LLM_PEER_URLS: 'http://b/v1' };
   const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+
+  it('is the only server built in: no env means an empty pool, a key alone means just the gateway', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'trail-gateway-'));
+    assert.deepEqual(localTargets(loadConfig({ DATA_DIR: dir })), []);
+    assert.deepEqual(localTargets(loadConfig({ DATA_DIR: dir, LOCAL_LLM_GATEWAY_API_KEY: 'k' })).map((t) => t.id), ['gateway']);
+  });
 
   it('stays out of the pool without a key', () => {
     assert.deepEqual(localTargets(loadConfig(env)).map((t) => t.id), ['primary', 'peer-1']);
@@ -171,7 +177,7 @@ describe('AI gateway', () => {
     const targets = localTargets(cfg);
     assert.equal(targets[2].id, 'gateway');
     assert.equal(targets[2].baseUrl, 'https://ai.aldervall.se/v1');
-    assert.equal(targets[2].model, 'gemma12b');
+    assert.equal(targets[2].model, 'qwen4-35b-a3b-balanced');
     assert.ok(!JSON.stringify(targets).includes('secret-key'));
     const seen = new Map();
     for (let i = 0; i < 3; i += 1) {

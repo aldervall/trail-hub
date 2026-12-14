@@ -1,5 +1,5 @@
 /**
- * Live trace of every local-model call, so the TV view can show each Ollama run
+ * Live trace of every local-model call, so the TV view can show each run
  * on the project it belongs to. Nothing here is persisted: events go to
  * listeners (the live hub) and are gone.
  *

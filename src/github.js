@@ -148,7 +148,7 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       as(installationId, 'GET', `${repoPath(fullName)}/pulls/${number}/files?per_page=100`),
     listIssues: (installationId, fullName, { labels = '', state = 'open' } = {}) =>
       as(installationId, 'GET', `${repoPath(fullName)}/issues?state=${state}&per_page=100${labels ? `&labels=${encodeURIComponent(labels)}` : ''}`),
-    /** Always a plain COMMENT review: the local AI never approves or blocks a PR. */
+    /** Always a plain COMMENT review: the local AI never approves or blocks a PR (it only merges its own). */
     createPullReview: (installationId, fullName, number, { commitId, body, comments = [] }) =>
       as(installationId, 'POST', `${repoPath(fullName)}/pulls/${number}/reviews`, {
         body: { commit_id: commitId, event: 'COMMENT', body, comments },
@@ -176,5 +176,19 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       }),
     createPull: (installationId, fullName, { title, head, base, body }) =>
       as(installationId, 'POST', `${repoPath(fullName)}/pulls`, { body: { title, head, base, body } }),
+
+    // Merge flow: the reviewer merges only its own PRs, only when every check on
+    // the head commit passed, and pins the head SHA so a moved head is refused.
+    getCheckRuns: (installationId, fullName, sha) =>
+      as(installationId, 'GET', `${repoPath(fullName)}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`),
+    getCombinedStatus: (installationId, fullName, sha) =>
+      as(installationId, 'GET', `${repoPath(fullName)}/commits/${encodeURIComponent(sha)}/status`),
+    mergePull: (installationId, fullName, number, { sha, title = '', method = 'squash' }) =>
+      as(installationId, 'PUT', `${repoPath(fullName)}/pulls/${number}/merge`, {
+        body: { sha, merge_method: method, ...(title ? { commit_title: title } : {}) },
+      }),
+    /** Deletes a branch the AI created; callers only pass `trail-local-ai/` branches. */
+    deleteBranch: (installationId, fullName, branch) =>
+      as(installationId, 'DELETE', `${repoPath(fullName)}/git/refs/heads/${refPath(branch)}`),
   };
 }
