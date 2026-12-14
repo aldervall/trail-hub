@@ -67,6 +67,70 @@ export function parseJsonObject(text) {
   }
 }
 
+/**
+ * Read an OpenAI-compatible reply into the non-streamed shape, whether the
+ * server streamed it (text/event-stream) or not. While it streams, onDelta gets
+ * the thinking and answer text so far. Tool calls arrive in pieces and are
+ * joined by index.
+ */
+export async function readChatReply(r, onDelta = () => {}) {
+  const type = String(r.headers?.get?.('content-type') || '');
+  if (!type.includes('text/event-stream') || !r.body) return r.json().catch(() => ({}));
+  const message = { role: 'assistant', content: '', reasoning_content: '' };
+  const calls = [];
+  let finish = null;
+  let usage = null;
+  let error = null;
+  const handle = (raw) => {
+    const line = raw.trim();
+    if (!line.startsWith('data:')) return; // `: keep-alive` comments and blank lines
+    const body = line.slice(5).trim();
+    if (!body || body === '[DONE]') return;
+    let d;
+    try {
+      d = JSON.parse(body);
+    } catch {
+      return;
+    }
+    if (d.error) {
+      error = d.error;
+      return;
+    }
+    if (d.usage) usage = d.usage;
+    const choice = d.choices?.[0];
+    if (!choice) return;
+    if (choice.finish_reason) finish = choice.finish_reason;
+    const delta = choice.delta || {};
+    const think = delta.reasoning_content ?? delta.reasoning;
+    if (typeof think === 'string') message.reasoning_content += think;
+    if (typeof delta.content === 'string') message.content += delta.content;
+    for (const part of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+      const i = Number.isInteger(part.index) ? part.index : calls.length;
+      calls[i] ||= { id: '', type: 'function', function: { name: '', arguments: '' } };
+      if (part.id) calls[i].id = part.id;
+      if (part.type) calls[i].type = part.type;
+      if (part.function?.name) calls[i].function.name += part.function.name;
+      if (part.function?.arguments) calls[i].function.arguments += part.function.arguments;
+    }
+    if (think || delta.content) onDelta({ thinking: message.reasoning_content, text: message.content });
+  };
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for await (const chunk of r.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let at;
+    while ((at = buffer.indexOf('\n')) >= 0) {
+      handle(buffer.slice(0, at));
+      buffer = buffer.slice(at + 1);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer) handle(buffer);
+  if (error) return { error };
+  if (calls.length) message.tool_calls = calls.filter(Boolean);
+  return { choices: [{ message, finish_reason: finish }], usage: usage || {} };
+}
+
 function messageText(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -196,6 +260,7 @@ export async function callLocalChat({
     switches.inflight.get(target.id).add(controller);
     let trace = null;
     let seenText = '';
+    let seenThinking = '';
     try {
       const endpoint = target.baseUrl.endsWith('/chat/completions')
         ? target.baseUrl
@@ -218,6 +283,11 @@ export async function callLocalChat({
       const reasoningEffort = config?.ai?.localChat?.reasoningEffort ?? 'none';
       const payload = { model: target.model, temperature, messages };
       if ((jsonSchema || tools?.length) && reasoningEffort) payload.reasoning_effort = reasoningEffort;
+      // Stream, so the TV can show the thinking and answer as they are written.
+      if (config?.ai?.localChat?.stream !== false) {
+        payload.stream = true;
+        payload.stream_options = { include_usage: true };
+      }
       if (tools?.length) payload.tools = tools;
       const lastTurn = messages[messages.length - 1];
       trace = traceCall({
@@ -238,10 +308,12 @@ export async function callLocalChat({
         },
         body: JSON.stringify(payload),
       });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
+      const data = r.ok ? await readChatReply(r, (so_far) => trace.progress(so_far)) : await r.json().catch(() => ({}));
+      if (!r.ok || data?.error) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
       const choice = data?.choices?.[0] || {};
       const result = messageText(choice.message?.content);
+      // Thinking models (qwen4 on the gateway) return their reasoning next to the answer.
+      seenThinking = messageText(choice.message?.reasoning_content ?? choice.message?.reasoning);
       const toolCalls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
       if (toolCalls.length) {
         const usage = data?.usage || {};
@@ -250,6 +322,7 @@ export async function callLocalChat({
           outputTokens: Number(usage.completion_tokens || 0),
           finish: choice.finish_reason || '',
           response: `calls ${toolCalls.map((c) => c.function?.name).filter(Boolean).join(', ')}`,
+          thinking: seenThinking,
         });
         return {
           result,
@@ -280,6 +353,7 @@ export async function callLocalChat({
         outputTokens: Number(usage.completion_tokens || 0),
         finish: choice.finish_reason || '',
         response: result,
+        thinking: seenThinking,
       });
       return {
         result,
@@ -293,7 +367,7 @@ export async function callLocalChat({
     } catch (err) {
       const reason = err?.name === 'AbortError' ? `timeout after ${limit}ms` : String(err?.message || err);
       failed.push(`${target.baseUrl} (${target.model}): ${reason}`);
-      trace?.end({ ok: false, error: reason, response: seenText });
+      trace?.end({ ok: false, error: reason, response: seenText, thinking: seenThinking });
     } finally {
       clearTimeout(timer);
       switches.inflight.get(target.id)?.delete(controller);

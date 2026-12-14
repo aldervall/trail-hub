@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { onLlmEvent, runWithLlmContext, traceCall } from '../src/llm-trace.js';
-import { callLocalChat } from '../src/local-llm.js';
+import { callLocalChat, readChatReply } from '../src/local-llm.js';
 import { createLiveHub } from '../src/live.js';
 import { openDatabase } from '../src/db.js';
 import { createUserWithStarterWorkspace } from '../src/auth.js';
@@ -34,6 +34,25 @@ describe('model-call tracing', () => {
     assert.equal(end.response_excerpt, 'looks fine');
     assert.equal(end.output_tokens, 120);
     assert.equal(end.id, start.id);
+  });
+
+  it('passes on what a thinking model reasoned, clipped and with secrets hidden', async () => {
+    const { events, off } = collect();
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'qwen4' }, peers: [] } } };
+    const reasoning = `The user wants a review. ${'Check the diff line by line. '.repeat(40)}`;
+    const fetchImpl = async () => json({ choices: [{ message: { content: 'ok', reasoning_content: reasoning }, finish_reason: 'stop' }] });
+    await runWithLlmContext({ workspaceId: 'w1', workspaceSlug: 'widget' }, () => callLocalChat({ prompt: 'hi', config, fetchImpl }));
+    const secret = traceCall({});
+    secret.end({ thinking: 'use token ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' });
+    off();
+    const end = events.find((e) => e.type === 'llm_end' && e.workspace_slug === 'widget');
+    assert.match(end.thinking_excerpt, /^The user wants a review\. Check the diff/);
+    assert.ok(end.thinking_excerpt.length <= 421, 'clipped');
+    assert.match(events.at(-1).thinking_excerpt, /^\[hidden/);
+    const quiet = collect();
+    await callLocalChat({ prompt: 'hi', config, fetchImpl: async () => json({ choices: [{ message: { content: 'ok' } }] }) });
+    quiet.off();
+    assert.equal(quiet.events.at(-1).thinking_excerpt, '', 'no reasoning, no block');
   });
 
   it('carries the repo and file a call is about', () => {
@@ -70,6 +89,105 @@ describe('model-call tracing', () => {
     assert.notEqual(ends[0].model, ends[1].model);
     assert.match(ends[0].error, /busy/);
     assert.equal(ends[1].task, 'curating memories');
+  });
+});
+
+/** A streamed (SSE) chat reply, sent in small chunks with pauses, like a real server. */
+const sse = (deltas, { usage = null, pauseMs = 0, extra = [] } = {}) => {
+  const lines = [
+    ': keep-alive',
+    ...deltas.map((d) => `data: ${JSON.stringify({ choices: [{ delta: d.delta || {}, finish_reason: d.finish || null }] })}`),
+    ...extra,
+    ...(usage ? [`data: ${JSON.stringify({ choices: [], usage })}`] : []),
+    'data: [DONE]',
+  ];
+  const enc = new TextEncoder();
+  const body = new ReadableStream({
+    async start(controller) {
+      for (const line of lines) {
+        const text = `${line}\n\n`;
+        // Split mid-line so the reader must join chunks.
+        controller.enqueue(enc.encode(text.slice(0, 7)));
+        controller.enqueue(enc.encode(text.slice(7)));
+        if (pauseMs) await new Promise((r) => setTimeout(r, pauseMs));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+};
+
+describe('streamed replies', () => {
+  it('joins thinking, answer, tool-call pieces and usage into one reply', async () => {
+    const seen = [];
+    const data = await readChatReply(
+      sse(
+        [
+          { delta: { reasoning_content: 'The user ' } },
+          { delta: { reasoning_content: 'wants a search.' } },
+          { delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'search_memories', arguments: '{"que' } }] } },
+          { delta: { tool_calls: [{ index: 0, function: { arguments: 'ry":"deploy"}' } }] } },
+          { delta: { content: 'Searching' } },
+          { delta: { content: ' now.' }, finish: 'tool_calls' },
+        ],
+        { usage: { prompt_tokens: 30, completion_tokens: 12 } },
+      ),
+      (soFar) => seen.push(soFar),
+    );
+    const message = data.choices[0].message;
+    assert.equal(message.reasoning_content, 'The user wants a search.');
+    assert.equal(message.content, 'Searching now.');
+    assert.deepEqual(message.tool_calls, [{ id: 'c1', type: 'function', function: { name: 'search_memories', arguments: '{"query":"deploy"}' } }]);
+    assert.equal(data.choices[0].finish_reason, 'tool_calls');
+    assert.deepEqual(data.usage, { prompt_tokens: 30, completion_tokens: 12 });
+    assert.deepEqual(seen.at(-1), { thinking: 'The user wants a search.', text: 'Searching now.' });
+  });
+
+  it('reads a plain JSON reply from a server that does not stream, and reports a mid-stream error', async () => {
+    const plain = await readChatReply(json({ choices: [{ message: { content: 'ok' } }] }));
+    assert.equal(plain.choices[0].message.content, 'ok');
+    const broken = await readChatReply(sse([{ delta: { content: 'par' } }], { extra: ['data: {"error":{"message":"the engine ended"}}'] }));
+    assert.deepEqual(broken, { error: { message: 'the engine ended' } });
+  });
+
+  it('asks to stream, sends live progress a few times a second, and fails over on a mid-stream error', async () => {
+    const { events, off } = collect();
+    const bodies = [];
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'qwen4' }, peers: [] } } };
+    const words = Array.from({ length: 12 }, (_, i) => ({ delta: { reasoning_content: `step ${i}. ` } }));
+    const fetchImpl = async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return sse([...words, { delta: { content: '{"ok":true}' }, finish: 'stop' }], { pauseMs: 60 });
+    };
+    const out = await runWithLlmContext({ workspaceId: 'w1', workspaceSlug: 'widget', task: 'curating memories' }, () =>
+      callLocalChat({ prompt: 'hi', jsonSchema: { type: 'object' }, config, fetchImpl }),
+    );
+    off();
+    assert.equal(bodies[0].stream, true);
+    assert.deepEqual(bodies[0].stream_options, { include_usage: true });
+    assert.deepEqual(out.structured_output, { ok: true });
+    const deltas = events.filter((e) => e.type === 'llm_delta');
+    assert.ok(deltas.length >= 2 && deltas.length <= 6, `throttled, got ${deltas.length}`);
+    assert.equal(deltas[0].workspace_slug, 'widget');
+    assert.equal(deltas[0].phase, 'thinking');
+    assert.match(deltas.at(-1).thinking_tail, /step \d+\.$/);
+    assert.match(events.find((e) => e.type === 'llm_end').thinking_excerpt, /^step 0\. step 1\./);
+
+    const failed = collect();
+    await assert.rejects(
+      callLocalChat({ prompt: 'hi', config, fetchImpl: async () => sse([{ delta: { content: 'x' } }], { extra: ['data: {"error":{"message":"GPU fatal"}}'] }) }),
+      /GPU fatal/,
+    );
+    failed.off();
+    assert.equal(failed.events.find((e) => e.type === 'llm_end').ok, false);
+
+    const noStream = [];
+    await callLocalChat({
+      prompt: 'hi',
+      config: { ai: { localChat: { ...config.ai.localChat, stream: false } } },
+      fetchImpl: async (u, init) => (noStream.push(JSON.parse(init.body)), json({ choices: [{ message: { content: 'ok' } }] })),
+    });
+    assert.equal(noStream[0].stream, undefined, 'LOCAL_LLM_STREAM=0 turns it off');
   });
 });
 
@@ -124,5 +242,29 @@ describe('live hub: model calls', () => {
     assert.equal(db.prepare('SELECT COUNT(*) AS c FROM memory_events').get().c, before, 'not persisted');
     assert.equal(connect([workspace.id], true).frames().find((f) => f.event === 'hello').data.llm_active.length, 0, 'finished calls are not listed');
     [plain, verbose, other].forEach((c) => c.close());
+  });
+
+  it('streams live thinking to the project; the answer text only in verbose mode', async () => {
+    const plain = connect([workspace.id], false);
+    const verbose = connect([workspace.id], true);
+    await runWithLlmContext({ workspaceId: workspace.id, workspaceSlug: workspace.slug, task: 'review PR #7' }, async () => {
+      const t = traceCall({ model: 'qwen4' });
+      t.progress({ thinking: 'The diff adds eval', text: '' });
+      t.progress({ thinking: 'too soon, throttled', text: '' });
+      await new Promise((r) => setTimeout(r, 300));
+      t.progress({ thinking: 'The diff adds eval on input.', text: '{"summary":' });
+      const late = connect([workspace.id], false); // joins mid-call: sees the thinking so far
+      const running = late.frames().find((f) => f.event === 'hello').data.llm_active[0];
+      assert.equal(running.thinking_tail, 'The diff adds eval on input.');
+      assert.ok(!('response_tail' in running));
+      late.close();
+      t.end({ response: 'done' });
+    });
+    const deltas = (c) => c.frames().filter((f) => f.event === 'llm_delta').map((f) => f.data);
+    assert.deepEqual(deltas(plain).map((d) => d.thinking_tail), ['The diff adds eval', 'The diff adds eval on input.']);
+    assert.ok(deltas(plain).every((d) => !('response_tail' in d)), 'no answer text without verbose');
+    assert.equal(deltas(verbose).at(-1).response_tail, '{"summary":');
+    assert.equal(deltas(verbose).at(-1).phase, 'writing');
+    [plain, verbose].forEach((c) => c.close());
   });
 });
