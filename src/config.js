@@ -60,6 +60,8 @@ export function loadConfig(env = process.env) {
         }
       : null,
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
+    // Streamed replies let the TV show the model thinking live; 0 for servers that cannot stream.
+    stream: env.LOCAL_LLM_STREAM !== '0' && env.LOCAL_LLM_STREAM !== 'false',
     // reasoning_effort sent on JSON/tool calls: 'none' skips thinking, '' leaves it to the model.
     reasoningEffort: (env.LOCAL_LLM_REASONING_EFFORT ?? 'none').trim(),
   };

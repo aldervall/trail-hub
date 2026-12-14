@@ -639,6 +639,36 @@ a:focus-visible {
 .tv-log-line .ex.think span { color: rgba(251, 191, 36, 0.9); font-style: normal; }
 .tv-log.verbose .tv-log-line .ex.think { -webkit-line-clamp: 5; }
 
+/* A call still running: full strength, the newest text at the end, a blinking cursor. */
+.tv-log-line.live { opacity: 1; }
+.tv-log-line.live .what { color: rgba(253, 230, 138, 0.85); }
+/* Anchored to the bottom, so when the text outgrows the box the newest words stay in view. */
+.tv-log-line.live .ex {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+.tv-log-line.live .ex p { margin: 0; }
+.tv-log-line.live .ex.think {
+  max-height: 4.4em;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 1.2em);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 1.2em);
+  color: rgba(254, 243, 199, 0.9);
+}
+.tv-log-line.live .ex.reply { max-height: 4.2em; }
+.tv-log-line .cursor {
+  display: inline-block;
+  width: 0.5em;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.12em;
+  background: rgba(251, 191, 36, 0.85);
+  animation: tv-cursor 1s steps(1) infinite;
+}
+@keyframes tv-cursor { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .tv-log-line .cursor { animation: none; } }
+
 /* Verbose lines take more room: let the log use the free height. */
 .tv-log.column.verbose { height: calc((100% - 90px) * 0.78); }
 

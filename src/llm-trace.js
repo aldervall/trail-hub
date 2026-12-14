@@ -20,8 +20,19 @@ export const PROMPT_EXCERPT = 240;
 export const RESPONSE_EXCERPT = 400;
 // What a thinking model reasoned before it answered (reasoning_content). Shown on the TV log.
 export const THINKING_EXCERPT = 420;
+// Live progress of a running call: the newest part of the text, a few times a second.
+export const LIVE_TAIL = 360;
+export const LIVE_EVERY_MS = 250;
 
-/** Subscribe to llm_start / llm_end events. Returns an unsubscribe function. */
+/** The last `max` characters of text, with secrets hidden. */
+export function tail(text, max) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!flat) return '';
+  const clipped = flat.length > max ? `…${flat.slice(-max)}` : flat;
+  return secretReason(clipped) ? '[hidden: looks like a secret]' : clipped;
+}
+
+/** Subscribe to llm_start / llm_delta / llm_end events. Returns an unsubscribe function. */
 export function onLlmEvent(listener) {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -84,8 +95,27 @@ export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '
   };
   emit({ type: 'llm_start', ...base, prompt_excerpt: kind === 'chat' ? excerpt(prompt, PROMPT_EXCERPT) : '' });
   let ended = false;
+  let lastProgress = 0;
   return {
     id: base.id,
+    /** Text so far while a reply streams in. Sent at most every LIVE_EVERY_MS. */
+    progress({ thinking = '', text = '' } = {}) {
+      if (ended || kind !== 'chat') return;
+      const now = Date.now();
+      if (now - lastProgress < LIVE_EVERY_MS) return;
+      lastProgress = now;
+      emit({
+        type: 'llm_delta',
+        id: base.id,
+        workspace_id: base.workspace_id,
+        workspace_slug: base.workspace_slug,
+        model: base.model,
+        task: base.task,
+        phase: text ? 'writing' : 'thinking',
+        thinking_tail: tail(thinking, LIVE_TAIL),
+        response_tail: tail(text, LIVE_TAIL),
+      });
+    },
     end({ ok = true, error = '', promptTokens = 0, outputTokens = 0, finish = '', response = '', thinking = '' } = {}) {
       if (ended) return;
       ended = true;

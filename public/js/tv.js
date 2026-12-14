@@ -358,6 +358,32 @@ function logItems() {
   return items.sort((a, b) => b.at - a.at);
 }
 
+/** A model call still running: its thinking (and, verbose, its answer) as it is written. */
+function liveLine(call) {
+  const secs = Math.max(0, Math.round((Date.now() - (Date.parse(call.started_at || '') || Date.now())) / 1000));
+  const phase = call.phase === 'writing' ? 'writing' : call.thinking_tail ? 'thinking' : 'waiting for the model';
+  const cursor = '<i class="cursor" aria-hidden="true"></i>';
+  const think = call.thinking_tail
+    ? `<div class="ex think"><p><span>thinks</span> ${esc(call.thinking_tail)}${call.phase === 'writing' ? '' : cursor}</p></div>`
+    : '';
+  const reply =
+    state.verbose && call.response_tail ? `<div class="ex reply"><p><span>writes</span> ${esc(call.response_tail)}${cursor}</p></div>` : '';
+  return `<li class="tv-log-line llm live">
+        <div class="head"><span class="t">${secs} s</span><span class="who">${esc(call.model || '')}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
+        <div class="what">${esc(call.task || 'model call')} · ${phase}…</div>${think}${reply}
+      </li>`;
+}
+
+// Live text arrives a few times a second: draw at most once per frame.
+let liveFrame = 0;
+function scheduleLog() {
+  if (liveFrame) return;
+  liveFrame = requestAnimationFrame(() => {
+    liveFrame = 0;
+    renderLog();
+  });
+}
+
 /** One model run: what ran, for which task, how long, what it was thinking, and (verbose) what went in and out. */
 function llmLine(call, opacity) {
   const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
@@ -385,18 +411,20 @@ function renderLog() {
   const lines = logItems().slice(0, max).reverse(); // newest at the bottom
   const total = lines.length;
   const fade = column ? 0.11 : 0.14;
-  $('tvLogLines').innerHTML = lines
-    .map((item, i) => {
-      const age = total - 1 - i; // 0 = newest
-      const opacity = Math.max(0.1, 1 - age * fade);
-      if (item.call) return llmLine(item.call, opacity);
-      const d = describeEvent(item.ev);
-      return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
+  const running = [...state.llm.values()].filter((c) => c.kind !== 'embed').slice(-2);
+  $('tvLogLines').innerHTML =
+    lines
+      .map((item, i) => {
+        const age = total - 1 - i + running.length; // 0 = newest; running calls sit below
+        const opacity = Math.max(0.1, 1 - age * fade);
+        if (item.call) return llmLine(item.call, opacity);
+        const d = describeEvent(item.ev);
+        return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
         <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
         <div class="what">${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
       </li>`;
-    })
-    .join('');
+      })
+      .join('') + running.map(liveLine).join('');
 }
 
 /** Top bar: is the model busy right now, and how fast was the last answer. */
@@ -875,7 +903,20 @@ function connectStream() {
       state.llm.set(call.id, call);
       state.graphView?.llmStart(call);
       renderLlmPill();
+      scheduleLog();
       if (call.repo) renderRepoMaps();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  es.addEventListener('llm_delta', (msg) => {
+    try {
+      const delta = JSON.parse(msg.data);
+      const call = state.llm.get(delta.id);
+      if (!call) return;
+      Object.assign(call, { phase: delta.phase, thinking_tail: delta.thinking_tail || '', response_tail: delta.response_tail || '' });
+      scheduleLog();
     } catch {
       /* ignore */
     }
