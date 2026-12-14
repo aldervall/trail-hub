@@ -3,7 +3,7 @@ title: The qwen4 AI gateway is the only built-in chat server; the old LM Studio 
 author: Niklas
 date: 2026-12-14
 branch: feature/aldervall-ai-gateway
-cost: { minutes: 11, tokens: 178369 }
+cost: { minutes: 12, tokens: 180508 }
 id: l-87b54559
 scope: repo
 status: active
@@ -36,6 +36,9 @@ In the code: mergeOwnPulls / ciState and the cleanup branch of sweepRepo in src/
 Prod (10.10.0.21:/opt/trail, reached as root, runs `main`) had its primary server pointed at the gateway URL. The primary sends no API key, so on 2026-12-15 every local AI pass for all projects failed with "Invalid API key provided": no reviews, sweeps or fixes. The gateway must be configured only through LOCAL_LLM_GATEWAY_*, which is the only path that sends the key.
 
 In the code: LOCAL_LLM_GATEWAY_API_KEY / _URL / _MODEL in src/config.js; primary and peers never get an Authorization header (src/local-llm.js).
+The Stop/Start buttons in the Local AI panel are saved per model id (`primary`, `peer-N`, `gateway`) in the database and reloaded on startup. Changing .env and recreating the container does not turn a switched-off model back on. On 2026-12-15 prod's gateway had been switched off since Dec 5, so after the .env fix the worker still only tried the dead primary.
+
+In the code: table local_ai_switches, loadLocalAiSwitches in src/local-ai-switches.js, POST /curation/switch (admins).
 
 ## Tried and ruled out
 Finding the model id without a key: every path (/, /v1/models, /api/tags, /health) answers 401.
@@ -51,3 +54,5 @@ Finding the model id without a key: every path (/, /v1/models, /api/tags, /healt
 - Check prod with `docker logs trail-hub | grep "local-ai\] pass finished"`: "All local chat endpoints failed ... Invalid API key" means a keyless server is pointed at the gateway.
 - Prod's .env still had LOCAL_LLM_FALLBACK_* (no longer read) and a model id the gateway doesn't serve. Ask the gateway for its model list (/v1/models with the key) before setting any model id.
 - Feature branches here fall behind `main` quickly. Bring `main` in before deploying, because prod runs `main`.
+- After pointing the pool somewhere new, check the panel (or local_ai_switches) and press Start on the model that should run. Ids are positions, not servers: a switch saved for `primary` applies to whatever the primary is now.
+- A direct callLocalChat from a script ignores the saved switches, so it can succeed while the worker fails. Check the worker's "[local-ai] pass finished" log line instead.
