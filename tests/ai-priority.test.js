@@ -1,0 +1,69 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { ROTATION, fixLimit, rankProject, rankProjects } from '../src/ai-priority.js';
+
+const HOUR = 3_600_000;
+const now = Date.parse('2026-12-15T12:00:00Z');
+const at = (msAgo) => new Date(now - msAgo).toISOString();
+const repo = (over = {}) => ({
+  repo: 'acme/widget',
+  fix: { enabled: true, open: 0, today: 0, base: 1, ...over.fix },
+  sweep: { enabled: true, lastSweepAt: at(2 * HOUR), intervalMs: HOUR, ...over.sweep },
+});
+const memory = (over = {}) => ({ enabled: true, changed: 0, lastRunAt: at(2 * HOUR), intervalMs: HOUR, ...over });
+
+describe('local AI task ranking', () => {
+  it('puts a repo with many open issues ahead of memory and code', () => {
+    const [top] = rankProject({ now, memory: memory({ changed: 5 }), repos: [repo({ fix: { open: 6 } })] });
+    assert.equal(top.task, 'fix');
+    assert.equal(top.intent, 'Solving GitHub issue');
+    assert.equal(top.why, '6 open issues');
+  });
+
+  it('moves on from the task it did last on a project', () => {
+    const signals = { now, memory: memory({ changed: 5 }), repos: [repo()] };
+    assert.equal(rankProject(signals)[0].task, 'memory');
+    const after = rankProject({ ...signals, lastTask: 'memory' });
+    assert.equal(after[0].task, 'sweep');
+    assert.equal(after.find((c) => c.task === 'memory').score, Math.round((20 + 4 * 5) * ROTATION));
+  });
+
+  it('skips a memory check when no note changed and the last one is recent', () => {
+    const mem = rankProject({ now, memory: memory({ changed: 0, lastRunAt: at(3 * HOUR) }), repos: [] })[0];
+    assert.equal(mem.score, 0);
+    assert.equal(mem.why, 'nothing new');
+    // A day without a check is worth one even with nothing new.
+    assert.ok(rankProject({ now, memory: memory({ lastRunAt: at(30 * HOUR) }), repos: [] })[0].score > 0);
+    assert.equal(rankProject({ now, memory: memory({ lastRunAt: null }) })[0].why, 'never checked');
+    const empty = rankProject({ now, memory: memory({ total: 0, lastRunAt: null }) })[0];
+    assert.deepEqual([empty.score, empty.why], [0, 'no notes yet']);
+    // Never before its interval.
+    assert.equal(rankProject({ now, memory: memory({ changed: 9, lastRunAt: at(HOUR / 2) }) })[0].score, 0);
+  });
+
+  it('stops fixing at the daily limit, which rises for a busy repo', () => {
+    assert.equal(fixLimit(2, 1), 1);
+    assert.equal(fixLimit(5, 1), 3);
+    assert.equal(fixLimit(8, 4), 4);
+    const full = rankProject({ now, repos: [repo({ fix: { open: 2, today: 1 } })] }).find((c) => c.task === 'fix');
+    assert.equal(full.score, 0);
+    assert.match(full.why, /daily limit/);
+    const busy = rankProject({ now, repos: [repo({ fix: { open: 6, today: 1 } })] }).find((c) => c.task === 'fix');
+    assert.ok(busy.score > 0);
+  });
+
+  it('does not sweep a repo again before the GitHub interval', () => {
+    const sweep = rankProject({ now, repos: [repo({ sweep: { lastSweepAt: at(HOUR / 4) } })] }).find((c) => c.task === 'sweep');
+    assert.equal(sweep.score, 0);
+    assert.equal(rankProject({ now, repos: [repo({ sweep: { lastSweepAt: null } })] })[0].why, 'never swept');
+  });
+
+  it('orders projects by their best task', () => {
+    const order = rankProjects([
+      { ws: { slug: 'quiet' }, signals: { now, memory: memory(), repos: [] } },
+      { ws: { slug: 'busy' }, signals: { now, repos: [repo({ fix: { open: 9 } })] } },
+      { ws: { slug: 'notes' }, signals: { now, memory: memory({ changed: 3 }), repos: [] } },
+    ]).map((p) => p.ws.slug);
+    assert.deepEqual(order, ['busy', 'notes', 'quiet']);
+  });
+});

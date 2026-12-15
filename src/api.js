@@ -600,6 +600,14 @@ export async function handleApiRequest(
       return handleGitHubSetup(db, config, res, url, user, { fetchImpl });
     }
 
+    /** Worker status with the "Up next" list cut to the user's own projects. */
+    const workerFor = (who) => {
+      const worker = improvements?.status?.() || null;
+      if (!worker) return null;
+      const slugs = new Set(getAccessibleWorkspaces(db, who).map((w) => w.slug));
+      return { ...worker, queue: (worker.queue || []).filter((q) => slugs.has(q.slug)) };
+    };
+
     // Local AI status for the TV panel: what the worker is doing across the user's projects
     if (path === '/api/v1/ai/status' && method === 'GET') {
       const accessible = getAccessibleWorkspaces(db, user);
@@ -670,6 +678,7 @@ export async function handleApiRequest(
             lastError: worker.lastError ? 'One or more projects failed in the last pass' : null,
             current: worker.current && visible(worker.current.workspaceSlug) ? worker.current : worker.current ? { phase: worker.current.phase } : null,
             recent: (worker.recent || []).filter((r) => visible(r.workspaceSlug)),
+            queue: (worker.queue || []).filter((q) => visible(q.slug)),
           }
         : null;
       return sendJson(res, 200, {
@@ -1073,7 +1082,7 @@ export async function handleApiRequest(
             : null,
           options: aiOptions(db, config),
           project: { ...projectAiOptions(db, ws.id), can_manage: canManage(db, user, wsRow) },
-          worker: improvements?.status?.() || null,
+          worker: workerFor(user),
           chat: {
             targets: localTargets(config),
             primary: {

@@ -741,4 +741,46 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     const anon = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/folders?repo=acme/widget`);
     assert.ok([401, 403].includes(anon.status), 'needs a session');
   });
+
+  it('counts the issues the AI may solve for the ranking, and allows more fixes for a busy repo', async () => {
+    const mine = (n, extra = []) => ({ number: 100 + n, title: `[local AI] Ranked issue ${n}`, body: `body ${n}`, state: 'open', labels: [{ name: 'trail-local-ai' }, ...extra] });
+    const listed = [1, 2, 3, 4, 5].map((n) => mine(n)).concat(mine(6, [{ name: 'needs-human' }]));
+    const reviewer = createGitHubReviewer(app.db, app.config, {
+      client: { listIssues: async (i, r, { labels }) => (labels ? listed : []) },
+      fetchImpl: async () => {
+        throw new Error('no model calls while ranking');
+      },
+    });
+    const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(ws.id);
+    const [widget] = (await reviewer.signals(wsRow)).filter((r) => r.repo === 'acme/widget');
+    assert.equal(widget.fix.enabled, true);
+    assert.equal(widget.fix.open, 5, 'the issue handed to a person is not counted');
+    assert.equal(widget.fix.base, 2);
+    assert.equal(widget.sweep.enabled, true);
+  });
+
+  it('a scheduled pass gives the project its one best task and lists what is up next', async () => {
+    // No open issues; a repo that was never swept is due for one.
+    fixIssuesOpen = false;
+    app.db.prepare("UPDATE github_repos SET last_sweep_at = NULL WHERE full_name = 'acme/widget'").run();
+    app.db.prepare('DELETE FROM project_ai_tasks WHERE workspace_id = ?').run(ws.id);
+    let result;
+    for (let i = 0; i < 50 && !result; i += 1) {
+      const r = await app.improvements.runOnce({ embeddings: false, curation: false, ranked: true });
+      if (!r.skipped) result = r;
+      else await new Promise((done) => setTimeout(done, 20));
+    }
+    assert.ok(result, 'worker stayed busy');
+    assert.deepEqual(result.ranked.ran, [{ workspace: ws.slug, task: 'sweep', repo: 'acme/widget' }]);
+    assert.ok(app.db.prepare("SELECT 1 FROM project_ai_tasks WHERE workspace_id = ? AND task = 'sweep'").get(ws.id));
+    const plan = app.db.prepare("SELECT summary FROM memory_events WHERE workspace_id = ? AND tool = 'ai_plan' ORDER BY rowid DESC").get(ws.id);
+    assert.equal(plan.summary, 'Improving GitHub code in acme/widget — never swept');
+    // Up next is worked out again after the pass: the sweep just ran.
+    const row = app.improvements.status().queue.find((q) => q.slug === ws.slug);
+    assert.equal(row.rank, null);
+    assert.ok(row.why);
+    assert.ok(Array.isArray(row.next));
+    const status = await (await fetch(`${base}/api/v1/ai/status`, { headers: { cookie } })).json();
+    assert.ok(status.worker.queue.some((q) => q.slug === ws.slug));
+  });
 });

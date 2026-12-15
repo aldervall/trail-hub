@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
 import { TASK, intentFor } from './ai-intent.js';
+import { rankProjects } from './ai-priority.js';
 import { LocalAiOffError, allTargetsOff, callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
@@ -662,6 +663,8 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     last: null,
     current: null,
     lastProvider: null,
+    queue: [], // "Up next": each project's ranked tasks, best project first
+    queueAt: null,
     today: { date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, merges: 0, toolCalls: 0, deduped: 0 },
     recent: [],
   };
@@ -717,7 +720,32 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     return result;
   }
 
+  /** When each ranked task last ran on a project, and the task done last (for rotation). */
+  function lastRuns(workspaceId) {
+    const rows = db.prepare('SELECT task, last_run_at FROM project_ai_tasks WHERE workspace_id = ? ORDER BY last_run_at DESC').all(workspaceId);
+    return { last: rows[0]?.task || '', at: Object.fromEntries(rows.map((r) => [r.task, r.last_run_at])) };
+  }
+  const markRun = (workspaceId, task) =>
+    db
+      .prepare(
+        `INSERT INTO project_ai_tasks (workspace_id, task, last_run_at) VALUES (?, ?, ?)
+         ON CONFLICT(workspace_id, task) DO UPDATE SET last_run_at = excluded.last_run_at`,
+      )
+      .run(workspaceId, task, new Date().toISOString());
+
+  /** Shared notes, and how many are new or changed since the memory check last looked at them. */
+  const noteCounts = (workspaceId) => {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS total, SUM(CASE WHEN last_curated_at IS NULL OR updated_at > last_curated_at THEN 1 ELSE 0 END) AS changed
+           FROM learnings WHERE workspace_id = ? AND status = 'active' AND scope != 'personal'`,
+      )
+      .get(workspaceId);
+    return { total: Number(row.total) || 0, changed: Number(row.changed) || 0 };
+  };
+
   async function curateWorkspace(ws) {
+    markRun(ws.id, 'memory');
     stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'linking', since: new Date().toISOString() };
     publish(ws, 'ai_working', `Local AI started a memory check on ${ws.name}`, {
       nodeIds: memNodes(ws),
@@ -864,6 +892,91 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     return { reviewed, workspaces: rows.length, errors };
   }
 
+  /**
+   * Ranks every project's tasks (src/ai-priority.js). `memory` / `github` say which
+   * kinds are due this pass. Returns projects best first, each with its ranked tasks.
+   */
+  async function rankAll({ memory = true, github = true } = {}) {
+    const plan = schedules();
+    const memoryOn = memory && plan.memory.enabled && config?.ai?.curation?.enabled;
+    const githubOn = github && plan.github.enabled && Boolean(reviewer);
+    const projects = [];
+    for (const ws of workspaces()) {
+      const runs = lastRuns(ws.id);
+      const signals = {
+        lastTask: runs.last,
+        memory: memoryOn && projectAiOptions(db, ws.id).memory
+          ? { enabled: true, ...noteCounts(ws.id), lastRunAt: runs.at.memory || null, intervalMs: plan.memory.intervalMs }
+          : null,
+        repos: githubOn ? await reviewer.signals(ws).catch(() => []) : [],
+      };
+      projects.push({ ws, signals });
+    }
+    return rankProjects(projects);
+  }
+
+  /** What the TV and the Local AI page show as "Up next": one row per project, best first. */
+  function setQueue(ranked) {
+    let rank = 0;
+    stats.queue = ranked
+      .filter((p) => p.ranked.length)
+      .map((p) => {
+        const [top, ...rest] = p.ranked;
+        const row = (c) => ({ task: c.task, repo: c.repo, intent: c.intent, why: c.why, score: c.score });
+        return { rank: top.score ? (rank += 1) : null, workspace: p.ws.name, slug: p.ws.slug, ...row(top), next: rest.map(row) };
+      });
+    stats.queueAt = new Date().toISOString();
+  }
+
+  /** The scheduled pass: each project gets its single best task, best project first. */
+  async function rankedPass(due) {
+    const errors = [];
+    const ran = [];
+    const ranked = await rankAll(due);
+    setQueue(ranked);
+    for (const { ws, ranked: tasks } of ranked) {
+      const top = tasks[0];
+      if (!top?.score) continue;
+      publish(ws, 'ai_plan', `${top.intent}${top.repo ? ` in ${top.repo}` : ''} — ${top.why}`, {
+        nodeIds: memNodes(ws),
+        meta: { task: top.task, repo: top.repo || undefined, why: top.why, score: top.score, chosen: top.intent },
+      });
+    }
+    for (const { ws, ranked: tasks } of ranked) {
+      const top = tasks[0];
+      if (!top?.score) continue;
+      stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: top.task === 'memory' ? 'curating' : 'sweeping', task: top.task, since: new Date().toISOString() };
+      try {
+        if (top.task === 'memory') {
+          await inProject(ws, TASK.memory, () => curateWorkspace(ws));
+        } else {
+          markRun(ws.id, top.task);
+          const r = await reviewer.runTask(ws, top.task, top.repo);
+          errors.push(...r.errors.map((e) => `${ws.slug}/${top.repo}: ${e}`));
+        }
+        ran.push({ workspace: ws.slug, task: top.task, repo: top.repo });
+      } catch (err) {
+        if (err instanceof LocalAiOffError) break;
+        errors.push(`${ws.slug}: ${errorText(err)}`);
+        if (top.task === 'memory') {
+          publish(ws, 'ai_improvement_error', `Local AI could not review ${ws.name}: ${errorText(err)}`, { nodeIds: memNodes(ws), meta: { error: errorText(err) } });
+        }
+      }
+    }
+    // The AI's own PRs merge once their checks pass, whatever task the project got.
+    if (due.github && reviewer) {
+      for (const { ws, signals } of ranked) {
+        for (const r of signals.repos) {
+          const merged = await reviewer.runTask(ws, 'merge', r.repo).catch((err) => ({ errors: [errorText(err)] }));
+          errors.push(...(merged.errors || []).map((e) => `${ws.slug}/${r.repo}: ${e}`));
+        }
+      }
+    }
+    // Show what comes next, now that this pass has changed the picture.
+    setQueue(await rankAll(due).catch(() => ranked));
+    return { ran, errors };
+  }
+
   async function runOnce(options = {}) {
     if (running) return { skipped: true, reason: 'running' };
     running = true;
@@ -873,10 +986,21 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       const chatOff = allTargetsOff(config);
       const off = { skipped: true, reason: 'switched off', errors: [] };
       const embeddings = options.embeddings === false ? { skipped: true, errors: [] } : await indexAll();
-      const curation = options.curation === false ? { skipped: true, errors: [] } : chatOff ? off : await curateAll();
-      const github = options.github === false ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: options.githubPhases });
-      const errors = [...(embeddings.errors || []), ...(curation.errors || []), ...(github.errors || [])];
-      const result = { embeddings, curation, github, errors };
+      let curation;
+      let github;
+      let ranked = null;
+      if (options.ranked) {
+        // Scheduled: people's PRs first, then each project's best-ranked task.
+        const due = { memory: options.curation !== false, github: options.github !== false };
+        github = !due.github ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: ['reviews'] });
+        ranked = chatOff ? off : await rankedPass(due);
+        curation = { skipped: !due.memory, errors: [] };
+      } else {
+        curation = options.curation === false ? { skipped: true, errors: [] } : chatOff ? off : await curateAll();
+        github = options.github === false ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: options.githubPhases });
+      }
+      const errors = [...(embeddings.errors || []), ...(curation.errors || []), ...(github.errors || []), ...(ranked?.errors || [])];
+      const result = { embeddings, curation, github, ranked, errors };
       stats.runs += 1;
       stats.lastRunAt = new Date().toISOString();
       stats.last = result;
@@ -943,7 +1067,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
         github: plan.github.enabled && tick >= nextGithubAt,
       };
       if (due.embeddings || due.curation || due.github) {
-        const result = await runOnce(due);
+        const result = await runOnce({ ...due, ranked: true });
         if (result.skipped) {
           // Another pass is busy: try again soon.
           const soon = Date.now() + 30_000;
@@ -991,7 +1115,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     // First pass happens on boot, so new memories are indexed and reviewed at once.
     setImmediate(async () => {
       if (stopped) return;
-      await runOnce(first);
+      await runOnce({ ...first, ranked: true });
       planNext(first);
       scheduleNext();
     });
@@ -1023,6 +1147,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       ...stats,
       today: { ...stats.today },
       recent: [...stats.recent],
+      queue: stats.queue.map((row) => ({ ...row, next: [...row.next] })),
     };
   }
 

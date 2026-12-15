@@ -1945,6 +1945,10 @@ function mountAiPanel() {
          <p id="aiStatus" class="muted sm" role="status">Loading…</p>
          <button id="runAiBtn" class="btn primary" type="button" disabled>Check now</button>
        </div>
+       <section id="aiQueueSection" class="stack sm" hidden>
+         <div><h4>Up next</h4><p class="muted sm">Each check, every project gets its best-ranked task. What ran last on a project ranks lower next time.</p></div>
+         <div id="aiQueue" class="ai-models"></div>
+       </section>
        <section class="stack sm">
          <h4>To review <span id="aiReviewCount" class="muted"></span></h4>
          <div id="aiSuggestions" class="stack sm"></div>
@@ -2021,6 +2025,23 @@ function mountAiPanel() {
   }
 
   // Two schedules for the whole hub: memories and GitHub. Admins change them; others just see them.
+  // Up next: each project's ranked tasks, best project first (src/ai-priority.js).
+  function renderQueue(worker) {
+    const rows = worker.queue || [];
+    root.querySelector('#aiQueueSection').hidden = !rows.length;
+    const busy = worker.current?.workspaceSlug || '';
+    const where = (q) => (q.repo ? ` in ${q.repo}` : '');
+    root.querySelector('#aiQueue').innerHTML = rows
+      .map((q) => {
+        const later = (q.next || []).map((n) => `${n.intent}${where(n)}: ${n.why}`).join(' · ');
+        return `<div class="ai-model${q.rank ? '' : ' muted'}">
+          <span class="grow"><b>${q.rank ? `${q.rank}. ` : ''}${esc(q.intent)}${esc(where(q))} · ${esc(q.workspace)}</b><small>${esc(q.rank ? q.why : `Nothing due: ${q.why}`)}${later ? ` · later: ${esc(later)}` : ''}</small></span>
+          <span class="muted sm">${q.slug === busy ? 'Working now' : ''}</span>
+        </div>`;
+      })
+      .join('');
+  }
+
   function renderSchedules(schedules) {
     const isAdmin = state.user?.role === 'admin';
     const when = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
@@ -2169,6 +2190,7 @@ function mountAiPanel() {
     paused = Boolean(worker.chatPaused);
     renderTargets(targets);
     renderSchedules(worker.schedules);
+    renderQueue(worker);
     renderOptions(status.options);
     renderProject(status.project, worker.schedules, status.options);
     runBtn.disabled = running || paused;

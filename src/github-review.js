@@ -17,6 +17,7 @@ import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
 import { TASK, taskLabel } from './ai-intent.js';
+import { fixLimit } from './ai-priority.js';
 import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
 import { fixSystem, learnSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
@@ -679,6 +680,10 @@ export function createGitHubReviewer(
     });
   }
 
+  /** Issues the AI may try: not ones a person was asked to take. */
+  const solvableIssues = async (repoRow, scope) =>
+    (await issuesToSolve(repoRow, scope)).filter((issue) => !(issue.labels || []).some((l) => (typeof l === 'string' ? l : l?.name) === HUMAN_LABEL));
+
   /** Fix confident AI issues in a branch + PR; hand the rest to a person or a bigger AI. */
   async function fixIssues(ws, repoRow) {
     const result = { attempted: 0, prs: 0, handoffs: 0, errors: [] };
@@ -688,16 +693,16 @@ export function createGitHubReviewer(
     const base = repoRow.default_branch || 'main';
     const mention = mentionFor(config, repo);
     const owner = repo.split('/')[0];
-    const open = (await issuesToSolve(repoRow, scope))
-      .filter((issue) => !(issue.labels || []).some((l) => (typeof l === 'string' ? l : l?.name) === HUMAN_LABEL))
-      .slice(0, gh.maxFixesPerPass ?? DEFAULT_MAX_FIXES_PER_PASS);
+    const solvable = await solvableIssues(repoRow, scope);
+    const open = solvable.slice(0, gh.maxFixesPerPass ?? DEFAULT_MAX_FIXES_PER_PASS);
+    const dailyLimit = fixLimit(solvable.length, gh.maxFixesPerDay ?? 1);
     const autoMerge = gh.autoMerge !== false && Boolean(repoRow.auto_merge);
     let postedToday = fixesToday(repo);
     let handedToday = handoffsToday(repo);
 
     for (const listed of open) {
       const number = Number(listed.number);
-      if (!number || postedToday >= (gh.maxFixesPerDay ?? 1) || handedToday >= MAX_HANDOFFS_PER_DAY) continue;
+      if (!number || postedToday >= dailyLimit || handedToday >= MAX_HANDOFFS_PER_DAY) continue;
       const issue = (await client.getIssue(repoRow.installation_id, repo, number).catch(() => listed)) || listed;
       const hash = issueHash(repo, issue);
       if (handled(hash)) continue;
@@ -1101,6 +1106,49 @@ export function createGitHubReviewer(
     return results;
   }
 
+  /** What the ranking needs per repo (src/ai-priority.js): open issues, fixes today, last sweep. */
+  async function signals(ws) {
+    const scope = aiOptions(db, config).issues.value;
+    const canFix = gh.autoFix !== false && scope !== 'off' && projectAiOptions(db, ws.id).issues;
+    const intervalMs = aiSchedules(db, config).github.intervalMs;
+    const out = [];
+    for (const repoRow of reposFor(ws.id)) {
+      const fixOn = canFix && Boolean(repoRow.auto_fix);
+      const open = fixOn ? (await solvableIssues(repoRow, scope).catch(() => [])).length : 0;
+      out.push({
+        repo: repoRow.full_name,
+        fix: { enabled: fixOn, open, today: fixOn ? fixesToday(repoRow.full_name) : 0, base: gh.maxFixesPerDay ?? 1 },
+        sweep: { enabled: Boolean(repoRow.sweep) && (gh.sweepFilesPerPass ?? 5) > 0, lastSweepAt: repoRow.last_sweep_at || null, intervalMs },
+      });
+    }
+    return out;
+  }
+
+  /** One task on one repo: a ranked 'fix' or 'sweep', or 'merge' (the AI's own green PRs, no model call). */
+  async function runTaskInner(ws, task, repo) {
+    const repoRow = reposFor(ws.id).find((r) => r.full_name === repo);
+    const result = { repo, task, swept: 0, prs: 0, merged: 0, errors: [] };
+    if (!repoRow) return result;
+    try {
+      ensureRepoOnWorkspace(db, ws.id, repoShortName(repoRow.full_name));
+      if (task === 'merge' && gh.autoMerge !== false && repoRow.auto_merge) {
+        const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
+        result.merged = merges.merged;
+        result.errors.push(...merges.errors);
+      }
+      if (task === 'sweep') result.swept = (await sweepRepo(ws, repoRow)).swept;
+      if (task === 'fix') {
+        const fixes = await fixIssues(ws, repoRow);
+        result.prs = fixes.prs;
+        result.errors.push(...fixes.errors);
+      }
+    } catch (err) {
+      result.errors.push(err.message);
+    }
+    return result;
+  }
+  const runTask = (ws, task, repo) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runTaskInner(ws, task, repo));
+
   // Every model call made for this project is traced against it (TV view).
   const runWorkspace = (ws, opts) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runWorkspaceInner(ws, opts));
 
@@ -1128,5 +1176,5 @@ export function createGitHubReviewer(
     return rows.length;
   }
 
-  return { runWorkspace, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
+  return { runWorkspace, runTask, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
 }

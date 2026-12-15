@@ -23,6 +23,7 @@ export const INTENT = Object.freeze({
   ai_github_handoff: 'Handing issue to a person',
   ai_github_merge: 'Merging PR',
   ai_tool: 'Reading code',
+  ai_plan: 'Planning',
 });
 
 /** Model-call tasks: the intent first, then what it is about. */

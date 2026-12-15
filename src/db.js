@@ -492,6 +492,14 @@ export function openDatabase(dbPath) {
       PRIMARY KEY (workspace_id, id)
     );
 
+    -- When the local AI last ran each ranked task ('memory', 'fix', 'sweep') on a project, for rotation.
+    CREATE TABLE IF NOT EXISTS project_ai_tasks (
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      task TEXT NOT NULL,
+      last_run_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task)
+    );
+
     -- How often the local AI works on its own ('memory', 'github'). No row: server settings.
     CREATE TABLE IF NOT EXISTS local_ai_schedules (
       id TEXT PRIMARY KEY,

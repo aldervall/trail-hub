@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1600" />
   <title>Trail Live — TV Memory Map</title>
-  <link rel="stylesheet" href="/css/tv.css?v=20261215r" />
+  <link rel="stylesheet" href="/css/tv.css?v=20261215s" />
 </head>
 <body>
   <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
@@ -91,12 +91,18 @@
     <svg id="tvRepoLinks" class="tv-repo-links" aria-hidden="true"></svg>
     <div id="tvRepoCards" class="tv-repo-cards"></div>
 
+    <!-- What the local AI does next: each project's best-ranked task -->
+    <section id="tvQueue" class="tv-queue" hidden aria-label="Up next">
+      <h2>Up next</h2>
+      <ol id="tvQueueList"></ol>
+    </section>
+
     <!-- Frameless low-opacity log in bottom-right corner; lights up when streaming -->
     <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
       <ol id="tvLogLines" class="tv-log-lines"></ol>
     </section>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261215q"></script>
+  <script type="module" src="/js/tv.js?v=20261215s"></script>
 </body>
 </html>
