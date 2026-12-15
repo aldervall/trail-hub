@@ -106,6 +106,27 @@ describe('Trail CLI API (/api/cli)', () => {
     assert.equal((await call('GET', '/api/cli/me')).status, 401);
   });
 
+  it('does not bring back a repo removed in the hub; Restore does', async () => {
+    const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
+    const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
+    const auth = { authorization: `Bearer ${token}` };
+    const repo = { key: 'github.com/x/side-tool', name: 'side-tool' };
+    await call('POST', '/api/cli/repos', repo, auth);
+    const keys = async () => (await call('GET', '/api/cli/me', null, auth)).json.repos.map((r) => r.key);
+    assert.ok((await keys()).includes(repo.key));
+
+    assert.equal((await call('DELETE', `/api/v1/workspaces/${slug}/repos/side-tool`, {}, { cookie })).status, 200);
+    assert.ok(!(await keys()).includes(repo.key));
+    // A later CLI sync of the same repo must not quietly re-add it (that hid the Restore button).
+    await call('PUT', '/api/cli/learnings', { repo, learnings: [] }, auth);
+    await call('POST', '/api/cli/repos', repo, auth);
+    assert.ok(!(await keys()).includes(repo.key));
+
+    assert.equal((await call('POST', `/api/v1/workspaces/${slug}/repos/side-tool/restore`, null, { cookie })).status, 200);
+    await call('POST', '/api/cli/repos', repo, auth);
+    assert.ok((await keys()).includes(repo.key));
+  });
+
   it('lists CLI devices with kind and IP, and renames them', async () => {
     const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
     const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;

@@ -8,7 +8,7 @@ import {
   logActivity,
 } from './auth.js';
 import { nowIso } from './db.js';
-import { getTeamOverview } from './memory.js';
+import { getTeamOverview, isRepoIgnored } from './memory.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 /**
@@ -127,6 +127,8 @@ function cleanRepo(repo) {
 }
 
 function ensureRepo(db, workspaceId, repo, addedBy) {
+  // A repo removed from the project stays removed; Restore in Manage repos brings it back.
+  if (isRepoIgnored(db, workspaceId, repo.key)) return;
   db.prepare(
     'INSERT OR IGNORE INTO workspace_repos (workspace_id, key, name, added_by, created_at) VALUES (?, ?, ?, ?, ?)',
   ).run(workspaceId, repo.key, repo.name, addedBy, nowIso());
