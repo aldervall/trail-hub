@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
-import { ensureRepoOnWorkspace } from '../src/memory.js';
+import { createLearning } from '../src/memory.js';
+import { foldProjectRepos, serializeWorkspace } from '../src/db.js';
 
 describe('Trail Hub end-to-end', () => {
   let app;
@@ -161,7 +162,7 @@ describe('Trail Hub end-to-end', () => {
     assert.ok(graph.json.edges.some((e) => e.type === 'depends_on' && e.explicit === true));
   });
 
-  it('removes unwanted repos from memories while keeping the learnings', async () => {
+  it('keeps one repo per project, and every memory in the project hangs off it', async () => {
     const auth = { Cookie: adminCookie };
     const patched = await reqJson(`/api/v1/workspaces/${workspaceSlug}`, {
       method: 'PATCH',
@@ -169,90 +170,53 @@ describe('Trail Hub end-to-end', () => {
       body: { repos: ['small-hours', 'demo-repository', 'small-hours-music'] },
     });
     assert.equal(patched.res.status, 200);
-
-    const teams = await reqJson('/api/v1/teams', { headers: auth });
-    const newMember = await reqJson('/api/v1/users', {
-      method: 'POST',
-      headers: auth,
-      body: {
-        username: 'repomember',
-        password: 'memberpassword123',
-        team_id: teams.json.teams[0].id,
-      },
-    });
-    assert.equal(newMember.res.status, 201);
-    const memberLogin = await reqJson('/api/v1/auth/login', {
-      method: 'POST',
-      body: { username: 'repomember', password: 'memberpassword123' },
-    });
-    const memberAuth = { Cookie: memberLogin.res.headers.get('set-cookie').split(';')[0] };
-
-    const forbidden = await reqJson(`/api/v1/workspaces/${workspaceSlug}/repos/demo-repository`, {
-      method: 'DELETE',
-      headers: memberAuth,
-      body: { reassignTo: 'small-hours' },
-    });
-    assert.equal(forbidden.res.status, 403);
+    assert.equal(patched.json.workspace.project_repo, 'small-hours', 'only the first repo is kept');
+    assert.deepEqual(patched.json.workspace.repos, ['small-hours']);
 
     const demo = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
       method: 'POST',
       headers: auth,
-      body: {
-        title: 'Demo repo note',
-        body: 'This note came from a demo repository.',
-        kind: 'learning',
-        repo: 'demo-repository',
-      },
+      body: { title: 'Demo repo note', body: 'This note came from a demo repository.', kind: 'learning', repo: 'demo-repository' },
     });
     assert.equal(demo.res.status, 201);
 
-    const before = await reqJson(`/api/v1/graph?workspace=${workspaceSlug}`, { headers: auth });
-    assert.ok(before.json.nodes.some((n) => n.type === 'repo' && n.label === 'demo-repository'));
-
-    const removed = await reqJson(`/api/v1/workspaces/${workspaceSlug}/repos/${encodeURIComponent('demo-repository')}`, {
-      method: 'DELETE',
-      headers: auth,
-      body: { reassignTo: 'small-hours' },
-    });
-    assert.equal(removed.res.status, 200);
-    assert.equal(removed.json.removed, true);
-    assert.equal(removed.json.counts.learnings, 1);
-    assert.deepEqual(removed.json.repos, ['small-hours', 'small-hours-music']);
-
-    // GitHub/CLI sync must not silently add the removed repo back.
-    const afterRemoval = await reqJson(`/api/v1/workspaces/${workspaceSlug}`, { headers: auth });
-    ensureRepoOnWorkspace(app.db, afterRemoval.json.workspace.id, 'demo-repository');
-    const afterSync = await reqJson(`/api/v1/workspaces/${workspaceSlug}`, { headers: auth });
-    assert.deepEqual(afterSync.json.workspace.repos, ['small-hours', 'small-hours-music']);
-
-    const music = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, {
-      method: 'POST',
-      headers: auth,
-      body: {
-        title: 'Music repo note',
-        body: 'This note came from the music demo.',
-        kind: 'learning',
-        repo: 'small-hours-music',
-      },
-    });
-    assert.equal(music.res.status, 201);
-    const cleared = await reqJson(`/api/v1/workspaces/${workspaceSlug}/repos/small-hours-music`, {
-      method: 'DELETE',
-      headers: auth,
-      body: {},
-    });
-    assert.equal(cleared.res.status, 200);
-    assert.equal(cleared.json.counts.learnings, 1);
-    assert.deepEqual(cleared.json.repos, ['small-hours']);
-
+    const graph = await reqJson(`/api/v1/graph?workspace=${workspaceSlug}`, { headers: auth });
+    const repoNodes = graph.json.nodes.filter((n) => n.type === 'repo');
+    assert.deepEqual(repoNodes.map((n) => n.label), ['small-hours']);
+    assert.ok(graph.json.edges.some((e) => e.type === 'in_repo' && e.source === repoNodes[0].id && e.target === `mem:${demo.json.learning.id}`));
     const learnings = await reqJson(`/api/v1/workspaces/${workspaceSlug}/learnings`, { headers: auth });
-    assert.equal(learnings.json.learnings.find((l) => l.id === demo.json.learning.id).repo, 'small-hours');
-    assert.equal(learnings.json.learnings.find((l) => l.id === music.json.learning.id).repo, '');
+    assert.equal(learnings.json.learnings.find((l) => l.id === demo.json.learning.id).repo, 'demo-repository', 'memories are never rewritten');
+  });
 
-    const after = await reqJson(`/api/v1/graph?workspace=${workspaceSlug}`, { headers: auth });
-    assert.ok(!after.json.nodes.some((n) => n.type === 'repo' && n.label === 'demo-repository'));
-    assert.ok(!after.json.nodes.some((n) => n.type === 'repo' && n.label === 'small-hours-music'));
-    assert.ok(after.json.nodes.some((n) => n.type === 'repo' && n.label === 'small-hours'));
+  it('folds an old multi-repo project into one repo, keeping its memories', () => {
+    const db = app.db;
+    const team = db.prepare('SELECT team_id FROM workspaces WHERE slug = ?').get(workspaceSlug).team_id;
+    const user = db.prepare('SELECT * FROM users LIMIT 1').get();
+    const ts = new Date().toISOString();
+    const id = 'fold-ws';
+    db.prepare("INSERT INTO workspaces (id, team_id, slug, name, description, repos_json, ignored_repos_json, created_at, updated_at) VALUES (?, ?, 'incident-hub', 'Incident Hub', '', ?, ?, ?, ?)").run(
+      id,
+      team,
+      JSON.stringify(['incident-hub', 'nginx-proxy-manager', 'Infra', 'Sunshine']),
+      JSON.stringify(['trail-hub']),
+      ts,
+      ts,
+    );
+    for (const key of ['github.com/aldervall/nginx-proxy-manager', 'github.com/aldervall/incident-hub', 'github.com/aldervall/infra']) {
+      db.prepare("INSERT INTO workspace_repos (workspace_id, key, name, added_by, created_at) VALUES (?, ?, ?, 'cli', ?)").run(id, key, key.split('/').pop(), ts);
+    }
+    const topics = ['webhook retries back off', 'alerts dedupe by fingerprint', 'pager rotation lives in the db'];
+    for (let i = 0; i < 3; i += 1) createLearning(db, id, user, { title: `Incident: ${topics[i]}`, body: `Why ${topics[i]} in this service.`, kind: 'learning', source: 'test', repo: 'github.com/aldervall/incident-hub' });
+    createLearning(db, id, user, { title: 'Infra hosts run Proxmox', body: 'The infra repo provisions Proxmox hosts.', kind: 'learning', source: 'test', repo: 'github.com/aldervall/infra' });
+
+    foldProjectRepos(db);
+    const ws = serializeWorkspace(db.prepare('SELECT * FROM workspaces WHERE id = ?').get(id));
+    assert.equal(ws.project_repo, 'aldervall/incident-hub', 'no GitHub repo: the one named like the project, in owner/name form');
+    assert.deepEqual(ws.repos, ['aldervall/incident-hub']);
+    assert.deepEqual(ws.removed_repos, []);
+    assert.deepEqual(db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ?').all(id).map((r) => r.key), ['github.com/aldervall/incident-hub']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM learnings WHERE workspace_id = ?').get(id).c, 4, 'no memory is deleted');
+    db.prepare('DELETE FROM workspaces WHERE id = ?').run(id);
   });
 
   it('manages brand kit, uploads logo, creates slide deck, and exports standalone HTML', async () => {

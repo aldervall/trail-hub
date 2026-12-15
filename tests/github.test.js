@@ -12,7 +12,7 @@ import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
 import { onLlmEvent } from '../src/llm-trace.js';
 import { createImprovementWorker } from '../src/curation.js';
-import { summonFrom } from '../src/integrations-api.js';
+import { summonFrom, syncRepos } from '../src/integrations-api.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -824,47 +824,46 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.ok([401, 403].includes(anon.status), 'needs a session');
   });
 
-  it('restores a removed repo with its GitHub connection, so the folder map comes back', async () => {
+  it('connects only the project\'s one repo of those the install grants, and hangs every memory off it', async () => {
     const connected = () => app.db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ?').all(ws.id).map((r) => r.full_name);
     assert.deepEqual(connected(), ['acme/widget']);
-    const before = app.db.prepare('SELECT * FROM github_repos WHERE workspace_id = ?').get(ws.id);
-    // Removing the short name removes the same repo under every spelling, GitHub included.
-    const removed = await fetch(`${base}/api/v1/workspaces/${ws.slug}/repos/widget`, {
-      method: 'DELETE',
-      headers: { cookie, 'content-type': 'application/json' },
-      body: '{}',
-    });
-    assert.equal(removed.status, 200);
-    assert.deepEqual(connected(), []);
-    const after = await (await fetch(`${base}/api/v1/workspaces/${ws.slug}`, { headers: { cookie } })).json();
-    assert.deepEqual((after.workspace || after).removed_repos, ['widget']);
-
-    const restored = await fetch(`${base}/api/v1/workspaces/${ws.slug}/repos/widget/restore`, { method: 'POST', headers: { cookie } });
-    assert.equal(restored.status, 200);
-    const body = await restored.json();
-    assert.deepEqual(body.github, ['acme/widget']);
+    // One GitHub account install is shared by every project linked to it: the other repos stay out.
+    syncRepos(app.db, ws.id, '123', [
+      { full_name: 'acme/widget', name: 'widget', default_branch: 'main' },
+      { full_name: 'acme/other', name: 'other', default_branch: 'main' },
+    ]);
     assert.deepEqual(connected(), ['acme/widget']);
-    const ws2 = await (await fetch(`${base}/api/v1/workspaces/${ws.slug}`, { headers: { cookie } })).json();
-    assert.deepEqual((ws2.workspace || ws2).removed_repos, []);
-    const folders = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/folders?repo=acme/widget`, { headers: { cookie } });
-    assert.equal(folders.status, 200, 'the TV folder map works again');
-    // Keep the repo's switches as the later tests expect them.
-    app.db
-      .prepare('UPDATE github_repos SET sweep = ?, auto_fix = ?, auto_merge = ?, review_prs = ?, last_sweep_path = ?, last_sweep_at = ? WHERE workspace_id = ? AND full_name = ?')
-      .run(before.sweep, before.auto_fix, before.auto_merge, before.review_prs, before.last_sweep_path, before.last_sweep_at, ws.id, 'acme/widget');
-    const again = await fetch(`${base}/api/v1/workspaces/${ws.slug}/repos/widget/restore`, { method: 'POST', headers: { cookie } });
-    assert.equal(again.status, 404, 'nothing left to restore');
-    // Two spellings of the same repo make one graph node, marked as connected to GitHub.
+    assert.deepEqual(app.db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ?').all(ws.id).map((r) => r.key), ['github.com/acme/widget']);
+
+    const available = await (await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/available`, { headers: { cookie } })).json();
+    assert.equal(available.project_repo, 'acme/widget');
+    assert.deepEqual(available.repos.map((r) => r.full_name), ['acme/widget']);
+    const notGranted = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/repo`, {
+      method: 'PUT',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ full_name: 'acme/nope' }),
+    });
+    assert.equal(notGranted.status, 404);
+    const before = app.db.prepare('SELECT sweep, auto_fix FROM github_repos WHERE workspace_id = ?').get(ws.id);
+    const same = await fetch(`${base}/api/v1/workspaces/${ws.slug}/github/repo`, {
+      method: 'PUT',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ full_name: 'acme/widget' }),
+    });
+    assert.equal(same.status, 200);
+    assert.equal((await same.json()).project_repo, 'acme/widget');
+    assert.deepEqual({ ...app.db.prepare('SELECT sweep, auto_fix FROM github_repos WHERE workspace_id = ?').get(ws.id) }, { ...before }, 'picking the same repo keeps its switches');
+
+    // One memory place: memories tagged with other repo names hang off the project's repo node.
     const user = app.db.prepare('SELECT * FROM users LIMIT 1').get();
-    createLearning(app.db, ws.id, user, { title: 'Widget CLI note', body: 'Saved from the CLI.', kind: 'learning', source: 'test', repo: 'github.com/acme/widget' });
-    createLearning(app.db, ws.id, user, { title: 'Local-only note', body: 'Not on GitHub.', kind: 'learning', source: 'test', repo: 'scratch-tools' });
+    const cliNote = createLearning(app.db, ws.id, user, { title: 'Widget CLI note', body: 'Saved from the CLI.', kind: 'learning', source: 'test', repo: 'github.com/acme/widget' });
+    const strayNote = createLearning(app.db, ws.id, user, { title: 'Stray note', body: 'Tagged with an old repo name.', kind: 'learning', source: 'test', repo: 'scratch-tools' });
     const graph = await (await fetch(`${base}/api/v1/graph?workspace=${ws.slug}`, { headers: { cookie } })).json();
     const repoNodes = graph.nodes.filter((n) => n.type === 'repo');
-    const widget = repoNodes.filter((n) => n.id === `repo:${ws.id}:widget`);
-    assert.equal(widget.length, 1);
-    assert.equal(widget[0].label, 'acme/widget');
-    assert.equal(widget[0].meta.github, true);
-    assert.equal(repoNodes.find((n) => n.label === 'scratch-tools').meta.github, false, 'a memory-only repo gets no GitHub mark');
+    assert.deepEqual(repoNodes.map((n) => [n.id, n.label, n.meta.github]), [[`repo:${ws.id}:widget`, 'acme/widget', true]]);
+    for (const note of [cliNote, strayNote]) {
+      assert.ok(graph.edges.some((e) => e.type === 'in_repo' && e.source === `repo:${ws.id}:widget` && e.target.endsWith(note.id)), note.title);
+    }
   });
 
   it('researches better ways on the web and opens an improvement issue only with a source it really saw', async () => {

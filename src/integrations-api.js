@@ -6,7 +6,7 @@
 
 import { readJsonBody, sendJson } from './http-utils.js';
 import { createGitHubClient, readState, signState, verifyWebhook } from './github.js';
-import { ensureRepoOnWorkspace, isRepoIgnored } from './memory.js';
+import { isProjectRepo, projectRepo, repoIdentity, setProjectRepo } from './memory.js';
 import { repoShortName } from './github-review.js';
 import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
 import { decryptSecret } from './ai.js';
@@ -43,35 +43,41 @@ export async function resyncGitHub(db, config, workspaceId, { fetchImpl = fetch,
   return synced;
 }
 
-function syncRepos(db, workspaceId, installationId, repos) {
+/**
+ * One repo per project: of the repos an installation grants, only the project's
+ * own repo is connected. The others are never added (one GitHub account install
+ * is shared by every project linked to it). A project without a repo yet gets
+ * the granted repo named like the project, if exactly one is.
+ */
+export function syncRepos(db, workspaceId, installationId, repos) {
   const ts = nowIso();
-  const upsert = db.prepare(
-    `INSERT INTO github_repos (workspace_id, full_name, installation_id, default_branch, enabled, review_prs, sweep, created_at)
-     VALUES (?, ?, ?, ?, 1, 1, 0, ?)
-     ON CONFLICT(workspace_id, full_name) DO UPDATE SET installation_id = excluded.installation_id, default_branch = excluded.default_branch`,
-  );
-  const repoKey = db.prepare(
-    'INSERT OR IGNORE INTO workspace_repos (workspace_id, key, name, added_by, created_at) VALUES (?, ?, ?, ?, ?)',
-  );
-  const keep = new Set();
-  for (const r of repos) {
-    const fullName = String(r.full_name);
-    // A repo removed from project memories stays out even if GitHub still grants it.
-    if (isRepoIgnored(db, workspaceId, fullName)) {
-      db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, fullName);
-      db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ? AND key = ?').run(workspaceId, `github.com/${fullName}`.toLowerCase());
-      continue;
-    }
-    keep.add(fullName);
-    upsert.run(workspaceId, fullName, String(installationId), r.default_branch || 'main', ts);
-    repoKey.run(workspaceId, `github.com/${fullName}`.toLowerCase(), r.name || repoShortName(fullName), 'GitHub App', ts);
-    ensureRepoOnWorkspace(db, workspaceId, repoShortName(fullName));
+  if (!projectRepo(db, workspaceId)) {
+    const ws = db.prepare('SELECT slug, name FROM workspaces WHERE id = ?').get(workspaceId);
+    const names = new Set([repoIdentity(ws?.slug), repoIdentity(String(ws?.name || '').replace(/\s+/g, '-'))].filter(Boolean));
+    const matches = repos.filter((r) => names.has(repoIdentity(r.full_name)));
+    if (matches.length === 1) setProjectRepo(db, workspaceId, matches[0].full_name);
   }
-  // Repos the installation no longer grants are dropped from this project.
+  const mine = repos.find((r) => isProjectRepo(db, workspaceId, r.full_name));
+  if (mine) {
+    const fullName = String(mine.full_name);
+    // The repo's real owner/name replaces a bare name the CLI may have set.
+    setProjectRepo(db, workspaceId, fullName);
+    db.prepare(
+      `INSERT INTO github_repos (workspace_id, full_name, installation_id, default_branch, enabled, review_prs, sweep, created_at)
+       VALUES (?, ?, ?, ?, 1, 1, 0, ?)
+       ON CONFLICT(workspace_id, full_name) DO UPDATE SET installation_id = excluded.installation_id, default_branch = excluded.default_branch`,
+    ).run(workspaceId, fullName, String(installationId), mine.default_branch || 'main', ts);
+    db.prepare('INSERT OR IGNORE INTO workspace_repos (workspace_id, key, name, added_by, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      workspaceId,
+      `github.com/${fullName}`.toLowerCase(),
+      mine.name || repoShortName(fullName),
+      'GitHub App',
+      ts,
+    );
+  }
+  // Everything else this installation had connected here goes: not the project's repo, or no longer granted.
   for (const row of db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ? AND installation_id = ?').all(workspaceId, String(installationId))) {
-    if (!keep.has(row.full_name)) {
-      db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, row.full_name);
-    }
+    if (!mine || row.full_name !== mine.full_name) db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, row.full_name);
   }
 }
 
@@ -87,6 +93,7 @@ function githubStatus(db, config, ws) {
   return {
     configured: Boolean(config.github?.enabled),
     app: config.github?.appSlug || '',
+    project_repo: projectRepo(db, ws.id),
     installations: installs,
     repos: repos.map((r) => ({
       full_name: r.full_name,
@@ -248,6 +255,42 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     db.prepare('DELETE FROM github_repos WHERE workspace_id = ?').run(ws.id);
     db.prepare('DELETE FROM github_installations WHERE workspace_id = ?').run(ws.id);
     return sendJson(res, 200, { ok: true });
+  }
+
+  // The repos the project's GitHub installations grant: what the "Project repo" dropdown offers.
+  if (sub === '/github/available' && method === 'GET') {
+    if (!config.github?.enabled) return sendJson(res, 200, { project_repo: projectRepo(db, ws.id), repos: [] });
+    const gh = improvements?.reviewer?.client || createGitHubClient(config.github);
+    const repos = [];
+    for (const { installation_id: id, account_login: account } of db.prepare('SELECT installation_id, account_login FROM github_installations WHERE workspace_id = ?').all(ws.id)) {
+      const granted = await gh.listInstallationRepos(id).catch(() => []);
+      for (const r of granted || []) repos.push({ full_name: r.full_name, installation_id: String(id), account });
+    }
+    repos.sort((a, b) => a.full_name.localeCompare(b.full_name));
+    return sendJson(res, 200, { project_repo: projectRepo(db, ws.id), repos });
+  }
+
+  // Choose the project's one repo. GitHub work, the TV folder map and CLI syncs all follow it.
+  if (sub === '/github/repo' && method === 'PUT') {
+    if (!manage) return deny();
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    const wanted = String(body.full_name || '').trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(wanted)) return sendJson(res, 400, { error: 'Pick a repository as owner/name' });
+    const gh = improvements?.reviewer?.client || createGitHubClient(config.github);
+    for (const { installation_id: id } of db.prepare('SELECT installation_id FROM github_installations WHERE workspace_id = ?').all(ws.id)) {
+      const granted = (await gh.listInstallationRepos(id).catch(() => [])) || [];
+      if (!granted.some((r) => r.full_name === wanted)) continue;
+      const before = projectRepo(db, ws.id);
+      if (repoIdentity(before) !== repoIdentity(wanted)) {
+        // A different repo: the old one's GitHub work and CLI link stop here.
+        db.prepare('DELETE FROM github_repos WHERE workspace_id = ?').run(ws.id);
+        db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ?').run(ws.id);
+      }
+      setProjectRepo(db, ws.id, wanted);
+      syncRepos(db, ws.id, id, granted);
+      return sendJson(res, 200, githubStatus(db, config, ws));
+    }
+    return sendJson(res, 404, { error: `${wanted} is not granted to this project's GitHub App installation` });
   }
 
   if (sub === '/github/repos' && method === 'PATCH') {
