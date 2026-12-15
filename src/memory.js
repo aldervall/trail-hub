@@ -467,6 +467,9 @@ export function deleteLearningLink(db, workspaceId, linkId) {
 }
 
 /** Compare short names, full GitHub names and github.com/owner/name keys. */
+/** The graph node of a repo: the same for every spelling of it. */
+export const repoNodeIdFor = (workspaceId, repo) => `repo:${workspaceId}:${repoIdentity(repo)}`;
+
 export function repoIdentity(value) {
   return String(value || '')
     .trim()
@@ -501,6 +504,18 @@ export function ensureRepoOnWorkspace(db, workspaceId, repoName) {
       workspaceId,
     );
   }
+}
+
+/** Undo a removal: the repo may come back from GitHub and the CLI. Memories keep whatever tag they have now. */
+export function restoreRepoToWorkspace(db, workspaceId, repoName) {
+  const target = repoIdentity(repoName);
+  const row = db.prepare('SELECT ignored_repos_json FROM workspaces WHERE id = ?').get(workspaceId);
+  if (!target || !row) return { restored: false };
+  const ignored = parseJson(row.ignored_repos_json, []);
+  const remaining = ignored.filter((r) => repoIdentity(r) !== target);
+  if (remaining.length === ignored.length) return { restored: false };
+  db.prepare('UPDATE workspaces SET ignored_repos_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(remaining), nowIso(), workspaceId);
+  return { restored: true, repo: repoName };
 }
 
 /**
@@ -612,27 +627,37 @@ export function buildMemoryGraph(
       },
     });
 
-    const repoSet = new Set(ws.repos);
     const learnings = listLearnings(db, ws.id, {
       status: includeArchived ? 'all' : 'active',
       viewerUserId,
     });
 
-    for (const l of learnings) {
-      if (l.repo) repoSet.add(l.repo);
+    // One node per repo, however it is spelled ("trail-hub" from GitHub,
+    // "github.com/aldervall/trail-hub" from the CLI), named by its fullest spelling.
+    const repoNames = new Map(); // identity -> spellings
+    for (const name of [...(ws.repos || []), ...learnings.map((l) => l.repo)]) {
+      const key = repoIdentity(name);
+      if (key) repoNames.set(key, [...(repoNames.get(key) || []), String(name)]);
     }
-
-    for (const repoName of repoSet) {
-      const repoNodeId = `repo:${ws.id}:${repoName}`;
+    const onGithub = new Map(
+      db
+        .prepare('SELECT full_name FROM github_repos WHERE workspace_id = ? AND enabled = 1')
+        .all(ws.id)
+        .map((r) => [repoIdentity(r.full_name), r.full_name]),
+    );
+    for (const [key, names] of repoNames) {
+      const repoNodeId = repoNodeIdFor(ws.id, key);
+      const github = onGithub.get(key) || '';
+      const label = github || names.map((n) => n.replace(/^github\.com\//i, '')).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b))[0];
       addNode({
         id: repoNodeId,
         type: 'repo',
-        label: repoName,
-        subtitle: `Repository in ${ws.name}`,
+        label,
+        subtitle: github ? `GitHub repository in ${ws.name}` : `Repository in ${ws.name} (memories only, not connected to GitHub)`,
         workspaceId: ws.id,
         workspaceSlug: ws.slug,
         weight: 2,
-        meta: { repo: repoName },
+        meta: { repo: label, github: Boolean(github), names: [...new Set(names)] },
       });
       addEdge({
         source: wsNodeId,
@@ -740,9 +765,9 @@ export function buildMemoryGraph(
         },
       });
 
-      if (l.repo) {
+      if (repoIdentity(l.repo)) {
         addEdge({
-          source: `repo:${ws.id}:${l.repo}`,
+          source: repoNodeIdFor(ws.id, l.repo),
           target: lNodeId,
           type: 'in_repo',
           label: 'repo',

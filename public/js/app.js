@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261215u';
+import { MemoryGraphView } from './graph.js?v=20261215w';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -1065,57 +1065,88 @@ async function openReposModal(ws) {
     .filter((n) => n.type === 'repo')
     .map((n) => n.meta?.repo || n.label)
     .filter(Boolean);
-  const repos = [...new Set([...(ws.repos || []), ...fromGraph])]
-    .filter(Boolean)
-    .sort((a, b) => a.localeCompare(b));
-  if (!repos.length) {
+  // One row per repo: "trail-hub" (GitHub) and "github.com/aldervall/trail-hub" (CLI) are the same repo.
+  const identity = (r) => String(r || '').trim().toLowerCase().replace(/^github\.com\//, '').split('/').pop();
+  const fullest = (names) => names.map((n) => String(n).replace(/^github\.com\//i, '')).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b))[0];
+  const groups = new Map();
+  for (const name of [...(ws.repos || []), ...fromGraph].filter(Boolean)) {
+    const key = identity(name);
+    if (key) groups.set(key, [...(groups.get(key) || []), name]);
+  }
+  const removedNames = [...new Set((ws.removed_repos || []).map(identity).filter((k) => k && !groups.has(k)))];
+  const repos = [...groups.values()].map((names) => ({ label: fullest(names), key: names[0] })).sort((a, b) => a.label.localeCompare(b.label));
+  if (!repos.length && !removedNames.length) {
     toast('This project has no repos yet');
     return;
   }
   const optionsFor = (current) =>
     [
       '<option value="">No repo — keep memories here</option>',
-      ...repos
-        .filter((r) => r !== current)
-        .map((r) => `<option value="${esc(r)}">${esc(r)}</option>`),
+      ...repos.filter((r) => r.key !== current).map((r) => `<option value="${esc(r.key)}">${esc(r.label)}</option>`),
     ].join('');
+  const done = async (message) => {
+    closeModal();
+    await loadWorkspaces();
+    connectLiveStream();
+    await refreshActiveTab();
+    toast(message);
+  };
   openModal(
-    'Project repos in memories',
+    'Project repos',
     `<div class="stack sm">
-      <p class="muted sm">Remove repo nodes from this project's memory module. Memories are kept: move their repo tag to another repo, or leave them untagged. This also disconnects GitHub review for that repo if it is connected.</p>
+      <p class="muted sm"><b>Remove</b> takes a repo out of this project completely: its graph node, its GitHub connection (PR reviews, sweeps, issue fixes, the TV folder map) and the CLI link. Memories are kept: move their repo tag to another repo, or leave them untagged. <b>Restore</b> undoes it.</p>
       ${repos
         .map(
           (repo) => `<div class="int-row">
-            <div class="int-row-head"><b>${esc(repo)}</b></div>
+            <div class="int-row-head"><b>${esc(repo.label)}</b></div>
             <div class="row gap-xs">
-              <select data-target="${esc(encodeURIComponent(repo))}" title="Move memories to">${optionsFor(repo)}</select>
-              <button class="btn danger xs" type="button" data-remove="${esc(encodeURIComponent(repo))}">Remove</button>
+              <select data-target="${esc(encodeURIComponent(repo.key))}" title="Move memories to">${optionsFor(repo.key)}</select>
+              <button class="btn danger xs" type="button" data-remove="${esc(encodeURIComponent(repo.key))}" data-label="${esc(repo.label)}">Remove</button>
             </div>
           </div>`,
         )
         .join('')}
+      ${
+        removedNames.length
+          ? `<h4>Removed</h4>${removedNames
+              .map(
+                (name) => `<div class="int-row">
+                  <div class="int-row-head"><b>${esc(name)}</b><small class="muted"> · left out of GitHub and the CLI</small></div>
+                  <button class="btn xs" type="button" data-restore="${esc(encodeURIComponent(name))}">Restore</button>
+                </div>`,
+              )
+              .join('')}`
+          : ''
+      }
     </div>`,
     (body) => {
       const selects = new Map([...body.querySelectorAll('[data-target]')].map((el) => [el.dataset.target, el]));
       body.querySelectorAll('[data-remove]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const key = decodeURIComponent(btn.dataset.remove);
+          const label = btn.dataset.label || key;
           const target = selects.get(btn.dataset.remove)?.value || '';
-          const message = target
-            ? `Remove "${key}" from memories? Memories tagged with it will be moved to "${target}".`
-            : `Remove "${key}" from memories? Its memories will stay but lose the repo tag.`;
+          const message = `Remove "${label}" from this project? This also disconnects GitHub for it: no more PR reviews, sweeps or issue fixes, and no folder map on the TV. ${
+            target ? `Its memories move to "${target}".` : 'Its memories stay but lose the repo tag.'
+          } You can restore it later.`;
           if (!confirm(message)) return;
           btn.disabled = true;
           try {
-            await api(`${base}/repos/${encodeURIComponent(key)}`, {
-              method: 'DELETE',
-              body: { reassignTo: target },
-            });
-            closeModal();
-            await loadWorkspaces();
-            connectLiveStream();
-            await refreshActiveTab();
-            toast(target ? `Removed ${key}; memories moved to ${target}` : `Removed ${key}`);
+            await api(`${base}/repos/${encodeURIComponent(key)}`, { method: 'DELETE', body: { reassignTo: target } });
+            await done(target ? `Removed ${label}; memories moved to ${target}` : `Removed ${label}`);
+          } catch (err) {
+            btn.disabled = false;
+            toast(err.message);
+          }
+        });
+      });
+      body.querySelectorAll('[data-restore]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const name = decodeURIComponent(btn.dataset.restore);
+          btn.disabled = true;
+          try {
+            const r = await api(`${base}/repos/${encodeURIComponent(name)}/restore`, { method: 'POST' });
+            await done(r.github?.length ? `Restored ${r.github[0]} with its GitHub connection` : `Restored ${name}`);
           } catch (err) {
             btn.disabled = false;
             toast(err.message);

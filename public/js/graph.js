@@ -92,6 +92,13 @@ function polygonPath(ctx, cx, cy, r, sides, rotation = -Math.PI / 2) {
 
 // TV "All Projects" cell layout
 const TV_TOP = 54; // default px reserved for the top bar (the TV measures the real height)
+// Lucide "brain" (ISC licence), 24 x 24, stroked: a repo that only exists in memories, not on GitHub.
+const BRAIN_MARK = new Path2D(
+  'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z' +
+    'M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z' +
+    'M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.599 6.5a3 3 0 0 0 .399-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5' +
+    'M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
+);
 const GITHUB_MARK = new Path2D('M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z');
 const HOT_MS = 90_000; // a project stays "working" (big cell) this long after an event
 const ACTIVE_MS = 10 * 60_000; // projects idle longer than this are dimmed
@@ -1724,14 +1731,22 @@ export class MemoryGraphView {
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.8;
       ctx.stroke();
-      // The GitHub mark (Octicons mark-github, 16 x 16), centred in the badge.
+      // The GitHub mark (Octicons mark-github, 16 x 16) for a connected repo; a brain for one that lives only in memories.
       const size = r * 1.25;
-      const k = size / 16;
       ctx.save();
       ctx.translate(n.x - size / 2, n.y - size / 2);
-      ctx.scale(k, k);
-      ctx.fillStyle = color;
-      ctx.fill(GITHUB_MARK);
+      if (n.meta?.github) {
+        ctx.scale(size / 16, size / 16);
+        ctx.fillStyle = color;
+        ctx.fill(GITHUB_MARK);
+      } else {
+        ctx.scale(size / 24, size / 24);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke(BRAIN_MARK);
+      }
       ctx.restore();
     } else {
       // Luminous learning / tag orb with subtle highlight

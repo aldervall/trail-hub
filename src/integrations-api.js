@@ -29,6 +29,20 @@ export function canManage(db, user, ws) {
   return row?.role === 'owner';
 }
 
+/** Reads every GitHub App installation of a project again and adds the repos it grants. */
+export async function resyncGitHub(db, config, workspaceId, { fetchImpl = fetch, client = null } = {}) {
+  if (!config.github?.enabled) return 0;
+  const gh = client || createGitHubClient(config.github, { fetchImpl });
+  let synced = 0;
+  for (const { installation_id: installationId } of db.prepare('SELECT installation_id FROM github_installations WHERE workspace_id = ?').all(workspaceId)) {
+    const repos = await gh.listInstallationRepos(installationId).catch(() => null);
+    if (!repos) continue;
+    syncRepos(db, workspaceId, installationId, repos);
+    synced += repos.length;
+  }
+  return synced;
+}
+
 function syncRepos(db, workspaceId, installationId, repos) {
   const ts = nowIso();
   const upsert = db.prepare(

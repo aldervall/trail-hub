@@ -14,7 +14,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
-import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
+import { createLearning, ensureRepoOnWorkspace, listLearnings, repoNodeIdFor } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
 import { TASK, taskLabel } from './ai-intent.js';
 import { fixLimit } from './ai-priority.js';
@@ -310,7 +310,7 @@ export function createGitHubReviewer(
       policy,
       autoMerge: gh.autoMerge !== false && Boolean(repoRow.auto_merge),
     });
-  const memNodes = (ws, repo, ids = []) => [`ws:${ws.id}`, `repo:${ws.id}:${repoShortName(repo)}`, ...ids.map((id) => `mem:${id}`)];
+  const memNodes = (ws, repo, ids = []) => [`ws:${ws.id}`, repoNodeIdFor(ws.id, repo), ...ids.map((id) => `mem:${id}`)];
 
   function saveFinding(ws, repo, kind, ref, f, hash, status = 'pending', url = '') {
     const ts = new Date().toISOString();

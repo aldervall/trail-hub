@@ -1,4 +1,4 @@
-import { MemoryGraphView, modelName } from './graph.js?v=20261215u';
+import { MemoryGraphView, modelName } from './graph.js?v=20261215w';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
@@ -986,7 +986,7 @@ function placeRepoMaps() {
     const rep = state.repos.get(full);
     if (!rep) continue;
     const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`);
-    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short}`) || hub;
+    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short.toLowerCase()}`) || hub;
     if (!hub) {
       el.style.visibility = 'hidden';
       continue;
