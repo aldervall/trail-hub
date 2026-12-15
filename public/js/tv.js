@@ -1,4 +1,4 @@
-import { MemoryGraphView, modelName } from './graph.js?v=20261215h';
+import { MemoryGraphView, modelName } from './graph.js?v=20261215i';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
@@ -113,7 +113,13 @@ function renderAiPanel(data) {
   const working = Boolean(w.running || w.current);
   const failing = !working && Number(w.consecutiveFailures || 0) > 0;
   const model = modelName(w.lastProvider?.model || data.models?.chat);
-  const phase = { embedding: 'embedding', linking: 'linking', curating: 'curating', reviewing: 'reviewing GitHub for', sweeping: 'sweeping files in' }[w.current?.phase] || 'working on';
+  const phase = {
+    embedding: 'indexing memory in',
+    linking: 'improving memory in',
+    curating: 'improving memory in',
+    reviewing: 'reviewing PRs in',
+    sweeping: 'improving GitHub code in',
+  }[w.current?.phase] || 'working on';
   const now = working
     ? `${phase} ${w.current?.workspace || 'projects'}`
     : failing
@@ -332,12 +338,30 @@ function clockTime(iso) {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
+/** Intents group by colour: memory work, code work, GitHub changes, failures. */
+function intentFamily(intent) {
+  if (/fail/i.test(intent)) return 'fail';
+  if (/issue|PR$|^Creating PR|^Merging PR|person/i.test(intent) && !/^Reviewing|^Learning/.test(intent)) return 'change';
+  if (/memor/i.test(intent)) return 'memory';
+  return 'code';
+}
+
+const intentHtml = (intent) => `<b class="intent ${intentFamily(intent)}">${esc(intent)}</b>`;
+
+/** A model call's task, "Solving GitHub issue #3 · step 2/6": the intent in bold, then the rest. */
+function taskHtml(task) {
+  const text = String(task || 'model call');
+  const at = text.indexOf(' · ');
+  if (at < 0) return intentHtml(text);
+  return `${intentHtml(text.slice(0, at))} · ${esc(text.slice(at + 3))}`;
+}
+
 /** One log line: who did what to which file, in which project. */
 function describeEvent(ev) {
   const meta = ev.meta || {};
   const isAi = AI_ACTOR.test(ev.actor_name || '') || String(ev.tool || '').startsWith('ai_');
   let action = String(ev.summary || ev.query || toolLabel(ev).toLowerCase()).replace(/^Local AI\s+/i, '');
-  if (ev.workspace_slug) action = action.replace(new RegExp(`\\s+(—|in|for)\\s+${ev.workspace_name || ev.workspace_slug}$`, 'i'), '');
+  if (ev.workspace_slug) action = action.replace(new RegExp(`\\s+(—|in|for|on)\\s+${ev.workspace_name || ev.workspace_slug}$`, 'i'), '');
   const files = [meta.path, ...(Array.isArray(meta.files) ? meta.files : []), meta.file].filter(Boolean);
   const file = files.find((f) => !action.includes(String(f))) || '';
   return {
@@ -348,6 +372,7 @@ function describeEvent(ev) {
     file: file ? String(file) : '',
     title: meta.title && !action.includes(meta.title) ? meta.title : '',
     project: ev.workspace_slug || ev.workspace_name || '',
+    intent: meta.intent || '',
   };
 }
 
@@ -396,7 +421,7 @@ function liveHead(entry, call) {
   const head = entry.el.querySelector('.head');
   head.querySelector('.who').textContent = modelName(call.model, call.host, call.kind);
   head.querySelector('.where').textContent = call.workspace_slug || '';
-  entry.el.querySelector('.what').textContent = `${call.task || 'model call'} · ${phase}…`;
+  entry.el.querySelector('.what').innerHTML = `${taskHtml(call.task)} · ${phase}…`;
   entry.el.classList.toggle('writing', call.phase === 'writing');
 }
 
@@ -472,7 +497,7 @@ function llmLine(call, opacity) {
     : '';
   return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}" style="opacity:${opacity.toFixed(2)}">
         <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(modelName(call.model, call.host, call.kind))}${esc(effort)}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
-        <div class="what">${esc(call.task)} → ${esc(outcome)}</div>${thinking}${extra}
+        <div class="what">${taskHtml(call.task)} → ${esc(outcome)}</div>${thinking}${extra}
       </li>`;
 }
 
@@ -492,7 +517,7 @@ function renderLog() {
         const d = describeEvent(item.ev);
         return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
         <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
-        <div class="what">${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
+        <div class="what">${d.intent ? `${intentHtml(d.intent)} · ` : ''}${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
       </li>`;
       })
       .join('');

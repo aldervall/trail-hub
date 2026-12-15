@@ -639,6 +639,13 @@ a:focus-visible {
 .tv-log-line .ex.think span { color: rgba(251, 191, 36, 0.9); font-style: normal; }
 .tv-log.verbose .tv-log-line .ex.think { -webkit-line-clamp: 5; }
 
+/* What the AI is trying to do: leads each line, upright, coloured by kind of work. */
+.tv-log-line .intent { font-style: normal; font-weight: 600; letter-spacing: 0.01em; }
+.tv-log-line .intent.memory { color: rgba(253, 224, 71, 0.95); }
+.tv-log-line .intent.code { color: rgba(125, 211, 252, 0.95); }
+.tv-log-line .intent.change { color: rgba(134, 239, 172, 0.95); }
+.tv-log-line .intent.fail { color: rgba(252, 165, 165, 0.95); }
+
 /* Calls still running: the newest lines of the log, full strength. Their thinking types
    out at the bottom; earlier rows move up and fade out at the top of the block. */
 .tv-log-line.live { opacity: 1; transition: opacity 700ms ease; }

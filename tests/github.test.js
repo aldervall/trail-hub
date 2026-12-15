@@ -10,6 +10,7 @@ import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
 import { clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles } from '../src/github-review.js';
 import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
+import { onLlmEvent } from '../src/llm-trace.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -615,6 +616,40 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     } finally {
       app.db.prepare("DELETE FROM local_ai_options WHERE id = 'issues'").run();
     }
+  });
+
+  it('runs an issue fix as "Solving GitHub issue #n" on the TV, tool steps included', async () => {
+    const issue = { number: 7, title: 'Crash on start', body: 'b', state: 'open', assignees: [], author_association: 'OWNER' };
+    const published = [];
+    const tasks = [];
+    const off = onLlmEvent((ev) => ev.type === 'llm_start' && ev.kind !== 'embed' && tasks.push(ev.task));
+    let turn = 0;
+    const reviewer = createGitHubReviewer(app.db, app.config, {
+      client: {
+        listIssues: async (i, r, { labels }) => (labels ? [] : [issue]),
+        getIssue: async () => issue,
+        createIssueComment: async () => ({ html_url: 'u' }),
+        addAssignee: async () => {},
+      },
+      publish: (ws, tool, summary, opts) => published.push({ tool, meta: opts?.meta || {} }),
+      fetchImpl: async (url) => {
+        if (String(url).includes('/embeddings')) throw new Error('no embeddings');
+        turn += 1;
+        if (turn === 1) return json({ choices: [{ message: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'search_memories', arguments: '{"query":"crash"}' } }] } }] });
+        return json({ choices: [{ message: { content: JSON.stringify({ summary: 's', can_fix: false, confidence: 0.1, handoff_reason: 'too hard' }) } }] });
+      },
+    });
+    const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces LIMIT 1').get();
+    app.db.prepare("INSERT INTO local_ai_options (id, value, updated_at) VALUES ('issues', 'team', '') ON CONFLICT(id) DO UPDATE SET value = excluded.value").run();
+    try {
+      await reviewer.fixIssues(wsRow, { full_name: 'acme/intent', installation_id: '123', default_branch: 'main', auto_fix: 1 });
+    } finally {
+      off();
+      app.db.prepare("DELETE FROM local_ai_options WHERE id = 'issues'").run();
+    }
+    assert.ok(tasks.length >= 2, `model calls: ${tasks.join(' | ')}`);
+    assert.ok(tasks.every((t) => t.startsWith('Solving GitHub issue #7')), tasks.join(' | '));
+    assert.equal(published.find((e) => e.tool === 'ai_tool')?.meta.intent, 'Solving GitHub issue #7');
   });
 
   it('pages a large file by line so the fix model can read all of it', () => {
