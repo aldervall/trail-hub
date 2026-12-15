@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261215n';
+import { MemoryGraphView } from './graph.js?v=20261215t';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';

@@ -1,4 +1,4 @@
-import { MemoryGraphView, modelName } from './graph.js?v=20261215o';
+import { MemoryGraphView, modelName } from './graph.js?v=20261215t';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
