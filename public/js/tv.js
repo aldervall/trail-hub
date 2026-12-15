@@ -1,4 +1,4 @@
-import { MemoryGraphView, modelName } from './graph.js?v=20261215n';
+import { MemoryGraphView, modelName } from './graph.js?v=20261215o';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
@@ -482,12 +482,7 @@ function takeNextToken(pending, budget) {
   return budget >= n ? pending.slice(0, n) : '';
 }
 
-function coalesceTokens(stream, now) {
-  while (stream.tokens.length > 18 && now - stream.tokens[0].at > 280) {
-    const old = stream.tokens.shift();
-    stream.settled.appendData(old.el.textContent);
-    old.el.remove();
-  }
+function coalesceTokens(stream) {
   if (stream.settled.length > 3500) {
     const beforeH = stream.flow.scrollHeight;
     const cut = stream.settled.data.indexOf(' ', stream.settled.length - 2200);
@@ -501,17 +496,9 @@ function coalesceTokens(stream, now) {
   }
 }
 
-function appendToken(stream, chunk, now) {
-  if (reducedMotion) {
-    stream.settled.appendData(chunk);
-  } else {
-    const span = document.createElement('span');
-    span.className = 'tok';
-    span.textContent = chunk;
-    stream.txt.append(span);
-    stream.tokens.push({ el: span, at: now });
-  }
-  coalesceTokens(stream, now);
+function appendToken(stream, chunk) {
+  stream.settled.appendData(chunk);
+  coalesceTokens(stream);
 }
 
 /**
@@ -551,11 +538,13 @@ function liveTypeFrame(now) {
     if (transitioning) more = true;
     for (const stream of [entry.think, entry.reply]) {
       if (stream.box.hidden) continue;
+      let textChanged = false;
       if (stream.pending) {
         if (reducedMotion) {
           stream.settled.appendData(stream.pending);
           stream.pending = '';
-          coalesceTokens(stream, now);
+          coalesceTokens(stream);
+          textChanged = true;
           changed = true;
         } else {
           const targetRate = Math.max(stream.rate, stream.pending.length / 0.28);
@@ -565,7 +554,8 @@ function liveTypeFrame(now) {
             if (!chunk) break;
             stream.budget -= chunk.length;
             stream.pending = stream.pending.slice(chunk.length);
-            appendToken(stream, chunk, now);
+            appendToken(stream, chunk);
+            textChanged = true;
             changed = true;
           }
           stream.flow.classList.toggle('is-typing', Boolean(stream.pending));
@@ -575,7 +565,11 @@ function liveTypeFrame(now) {
         stream.budget = 0;
         stream.flow.classList.remove('is-typing');
       }
+      if (!textChanged && !transitioning && Math.abs((stream.maxInner || 0) - stream.scrollY) < 1) {
+        continue;
+      }
       const maxInner = Math.max(0, stream.flow.scrollHeight - stream.flow.clientHeight);
+      stream.maxInner = maxInner;
       stream.flow.classList.toggle('has-overflow', maxInner > 2);
       if (reducedMotion || Math.abs(maxInner - stream.scrollY) < 1) {
         stream.scrollY = maxInner;
@@ -661,12 +655,11 @@ function llmLine(call, opacity) {
 }
 
 function renderLog() {
-  const column = $('tvLog').classList.contains('column');
   $('tvLog').classList.toggle('verbose', state.verbose);
-  const max = (column ? 8 : 6) + (state.verbose ? 2 : 0);
+  const max = 8 + (state.verbose ? 2 : 0);
   const lines = logItems().slice(0, max).reverse(); // newest at the bottom
   const total = lines.length;
-  const fade = column ? 0.085 : 0.11;
+  const fade = 0.085;
   $('tvLogLines').innerHTML =
     lines
       .map((item, i) => {
@@ -704,45 +697,22 @@ function renderLlmPill() {
   syncTopInset();
 }
 
-/** Cells start right under the top bar, whose height changes when it wraps on narrow screens. */
+/** Stage and cells start right under the top bar and between the side panels. */
 function syncTopInset() {
   const bar = document.querySelector('.tv-topbar');
-  if (bar && state.graphView?.setTopInset) state.graphView.setTopInset(bar.getBoundingClientRect().bottom + 4);
+  if (!bar) return;
+  const bottom = Math.round(bar.getBoundingClientRect().bottom + 6);
+  document.documentElement.style.setProperty('--tv-top', `${bottom}px`);
+  const reposRect = document.querySelector('.tv-repos-pane')?.getBoundingClientRect();
+  const logRect = $('tvLog')?.getBoundingClientRect();
+  const stacked = window.innerWidth <= 760;
+  const left = !stacked && reposRect?.width ? Math.round(reposRect.right + 12) : 0;
+  const right = !stacked && logRect?.width ? Math.round(window.innerWidth - logRect.left + 12) : 0;
+  if (state.graphView?.setTopInset) state.graphView.setTopInset(bottom, left, right);
 }
 
-/** With the project grid, the log text flows freely over the projects along the right edge. */
 function placeLog() {
-  const el = $('tvLog');
-  const slot = state.graphView?.getLogSlotRect?.();
-  const column = Boolean(slot);
-  const changed = el.classList.contains('column') !== column;
-  el.classList.toggle('column', column);
-  el.style.width = column ? `${slot.w}px` : '';
-  if (changed) renderLog();
-  else pinLogBottom({ snapFlows: true });
-}
-
-/** Faint background ticker with the raw detail behind every event. */
-function renderBgLog() {
-  const rows = state.events.slice(0, 48).map((ev) => {
-    const m = ev.meta || {};
-    const detail = [
-      m.repo && `repo=${m.repo}`,
-      m.path && `path=${m.path}`,
-      Array.isArray(m.files) && m.files.length && `files=${m.files.slice(0, 3).join(',')}`,
-      m.tool && `tool=${m.tool}`,
-      m.ms && `${m.ms}ms`,
-      m.indexed && `indexed=${m.indexed}`,
-      m.model && `model=${m.model}`,
-      m.findings !== undefined && `findings=${m.findings}`,
-      ev.query && `q="${String(ev.query).slice(0, 60)}"`,
-      Array.isArray(ev.node_ids) && ev.node_ids.length && `nodes=${ev.node_ids.length}`,
-    ]
-      .filter(Boolean)
-      .join('  ');
-    return `${clockTime(ev.created_at)}  ${ev.workspace_slug || ''}  ${ev.tool}  ${ev.actor_name || ''}  ${detail}`;
-  });
-  $('tvBgLog').textContent = rows.join('\n');
+  pinLogBottom({ snapFlows: true });
 }
 
 let calloutTimer = null;
@@ -777,8 +747,8 @@ function showCallout(ev) {
 // ── GitHub folder map (always on, one per repo) ─────────────
 const ACTIVE_MS = 20_000; // a repo counts as "being worked on" this long after its last event
 const FOLDERS_REFRESH_MS = 60_000;
-const MAP_W = 236;
-const MAP_H = 150;
+const MAP_W = 280;
+const MAP_H = 140;
 let focusing = false;
 
 /** Events that belong to a GitHub repo: they also feed that repo's log rows. */
@@ -922,7 +892,7 @@ function repoMapHtml(rep, active) {
     .map((b) => {
       const isHere = here && b.path === here;
       const label = b.path === '(root)' ? b.path : `${b.path}/`;
-      const style = `left:${b.x.toFixed(0)}px;top:${b.y.toFixed(0)}px;width:${b.w.toFixed(0)}px;height:${b.h.toFixed(0)}px`;
+      const style = `left:${((b.x / MAP_W) * 100).toFixed(2)}%;top:${((b.y / MAP_H) * 100).toFixed(2)}%;width:${((b.w / MAP_W) * 100).toFixed(2)}%;height:${((b.h / MAP_H) * 100).toFixed(2)}%`;
       const inner = `<span class="fill" style="height:${b.pct}%"></span>${isHere && file ? `<span class="chip">${esc(file)}</span>` : ''}<span class="t"><span>${esc(label)}</span><span>${b.pct}%</span></span>`;
       return b.merged
         ? `<span class="rs-blk" style="${style}" title="${b.pct}% swept">${inner}</span>`
@@ -941,16 +911,21 @@ function repoMapHtml(rep, active) {
   }
   const sweep = f ? `sweep ${f.files ? Math.round((f.audited / f.files) * 100) : 0}% · ${f.audited}/${f.files}` : '';
   return `<div class="rs-head">${icon('github')}${ghLink(urls.repo, esc(rep.short))}<span class="rs-sweep">${sweep}</span></div>
-    ${f ? `<div class="rs-map" style="width:${MAP_W}px;height:${MAP_H}px">${map}</div>` : ''}
+    ${f ? `<div class="rs-map">${map}</div>` : ''}
     <ul class="rs-log">${rows.join('')}</ul>`;
 }
 
-/** Create/update the maps. Re-draws a strip only when what it shows changed, so keyboard focus on a link survives. */
+/** Create/update the maps. Active repos sort first; re-draws a strip only when what it shows changed. */
 function renderRepoMaps() {
   const host = $('tvRepoCards');
   if (!host) return;
   const live = new Set();
-  for (const rep of state.repos.values()) {
+  const ordered = [...state.repos.values()].sort((a, b) => {
+    const ar = Number(Boolean(runningFor(a.full))) * 2 + Number(repoActive(a));
+    const br = Number(Boolean(runningFor(b.full))) * 2 + Number(repoActive(b));
+    return br - ar || (b.lastAt || 0) - (a.lastAt || 0) || a.short.localeCompare(b.short);
+  });
+  for (const rep of ordered) {
     if (!rep.folders && !rep.items.length) {
       refreshFolders(rep);
       continue; // nothing to show yet
@@ -965,6 +940,8 @@ function renderRepoMaps() {
       el.className = 'rs-strip';
       host.appendChild(el);
       repoEls.set(rep.full, el);
+    } else {
+      host.appendChild(el);
     }
     if (el.dataset.sig !== sig) {
       el.dataset.sig = sig;
@@ -979,130 +956,6 @@ function renderRepoMaps() {
     if (live.has(full)) continue;
     el.remove();
     repoEls.delete(full);
-  }
-  placeRepoMaps();
-}
-
-const linkEls = new Map(); // owner/name -> { flow, glow, flow2, glow2, dotA, dotB }
-const SVGNS = 'http://www.w3.org/2000/svg';
-function linkSet(full) {
-  let set = linkEls.get(full);
-  if (set) return set;
-  const svg = $('tvRepoLinks');
-  const g = document.createElementNS(SVGNS, 'g');
-  const mk = (tag, attrs) => {
-    const e = document.createElementNS(SVGNS, tag);
-    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
-    g.appendChild(e);
-    return e;
-  };
-  const line = { fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
-  set = {
-    g,
-    glow: mk('path', { ...line, stroke: 'rgba(56,189,248,.25)', 'stroke-width': 3 }),
-    flow: mk('path', { ...line, stroke: '#38bdf8', 'stroke-width': 1.4, class: 'rs-flow' }),
-    glow2: mk('path', { ...line, stroke: 'rgba(56,189,248,.25)', 'stroke-width': 3 }),
-    flow2: mk('path', { ...line, stroke: '#38bdf8', 'stroke-width': 1.4, class: 'rs-flow' }),
-    dot: mk('circle', { r: 3.2, fill: '#38bdf8' }),
-  };
-  svg.appendChild(g);
-  linkEls.set(full, set);
-  return set;
-}
-
-/** Beside the memory ring, outside its disc, inside the project's cell and clear of the log; then the two connector lines. */
-function placeRepoMaps() {
-  const g = state.graphView;
-  if (!g) return;
-  const logEl = $('tvLog');
-  const logBox = logEl.classList.contains('column') ? logEl.getBoundingClientRect() : null;
-  const topInset = $('tvMapScreen').querySelector('.tv-topbar')?.getBoundingClientRect().bottom || 0;
-  for (const [full, el] of repoEls) {
-    const rep = state.repos.get(full);
-    if (!rep) continue;
-    const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`);
-    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short}`) || hub;
-    if (!hub) {
-      el.style.visibility = 'hidden';
-      continue;
-    }
-    el.style.visibility = '';
-    const cell = g.getCellScreenRect(rep.workspaceId) || { x: 0, y: topInset, w: window.innerWidth, h: window.innerHeight - topInset };
-    const w = el.offsetWidth || MAP_W;
-    const h = el.offsetHeight || 260;
-    const margin = 12;
-    const reach = Math.max(g.getClusterScreenRadius(rep.workspaceId), 120) + 16;
-    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-    const y = clamp(hub.y - 160, cell.y + 70, cell.y + cell.h - h - margin);
-    const spots = [clamp(hub.x + reach, cell.x + margin, cell.x + cell.w - w - margin), clamp(hub.x - reach - w, cell.x + margin, cell.x + cell.w - w - margin)];
-    const hits = (x) => logBox && x < logBox.right && x + w > logBox.left && y < logBox.bottom && y + h > logBox.top;
-    const x = hits(spots[0]) && !hits(spots[1]) ? spots[1] : spots[0];
-    const tx = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-    if (el.dataset.tx !== tx) {
-      el.dataset.tx = tx;
-      el.style.transform = tx;
-    }
-
-    // Connectors: repo node -> the live log row -> the folder it is working in (around the map, never across other blocks).
-    const set = linkSet(full);
-    const marker = el.classList.contains('active') ? el.querySelector('.rs-mark') : null;
-    if (!marker || !node) {
-      if (set.vis1 !== false) {
-        set.vis1 = false;
-        set.g.style.display = 'none';
-      }
-      continue;
-    }
-    if (set.vis1 !== true) {
-      set.vis1 = true;
-      set.g.style.display = '';
-    }
-    const m = marker.getBoundingClientRect();
-    const mx = m.left + m.width / 2;
-    const my = m.top + m.height / 2;
-    const d1 = `M ${node.x + node.radius + 2} ${node.y - 5} L ${mx} ${my}`;
-    if (set.d1 !== d1) {
-      set.d1 = d1;
-      set.glow.setAttribute('d', d1);
-      set.flow.setAttribute('d', d1);
-    }
-    const blk = el.querySelector('.rs-blk.here');
-    const map = el.querySelector('.rs-map');
-    if (blk && map) {
-      const mr = map.getBoundingClientRect();
-      const b = blk.getBoundingClientRect();
-      const left = b.left + b.width / 2 < mr.left + mr.width / 2;
-      const gx = left ? mr.left - 8 : mr.right + 8;
-      const chan = mr.bottom + 10;
-      const ty = b.top + b.height / 2;
-      const ex = left ? b.left : b.right;
-      const d2 = `M ${mx} ${my} L ${mx} ${chan} L ${gx} ${chan} L ${gx} ${ty} L ${ex} ${ty}`;
-      if (set.d2 !== d2) {
-        set.d2 = d2;
-        set.glow2.setAttribute('d', d2);
-        set.flow2.setAttribute('d', d2);
-      }
-      if (set.cx !== ex) {
-        set.cx = ex;
-        set.dot.setAttribute('cx', ex);
-      }
-      if (set.cy !== ty) {
-        set.cy = ty;
-        set.dot.setAttribute('cy', ty);
-      }
-      if (set.vis2 !== true) {
-        set.vis2 = true;
-        set.glow2.style.display = set.flow2.style.display = set.dot.style.display = '';
-      }
-    } else if (set.vis2 !== false) {
-      set.vis2 = false;
-      set.glow2.style.display = set.flow2.style.display = set.dot.style.display = 'none';
-    }
-  }
-  for (const [full, set] of linkEls) {
-    if (repoEls.has(full)) continue;
-    set.g.remove();
-    linkEls.delete(full);
   }
 }
 
@@ -1130,7 +983,6 @@ setInterval(() => {
 function renderFeed() {
   placeLog();
   renderLog();
-  renderBgLog();
 }
 
 window.addEventListener('resize', () =>
@@ -1166,8 +1018,6 @@ function connectStream() {
   state.repos = new Map();
   for (const el of repoEls.values()) el.remove();
   repoEls.clear();
-  for (const set of linkEls.values()) set.g.remove();
-  linkEls.clear();
   loadRepos();
   const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}${state.verbose ? '&verbose=1' : ''}`);
   state.liveSource = es;
@@ -1302,9 +1152,8 @@ async function startLiveMap() {
       },
     });
     state.graphView.setTvDisplayMode(true);
-    state.graphView.onFrame = (geometryChanged = true) => {
+    state.graphView.onFrame = () => {
       followCallout();
-      if (geometryChanged) placeRepoMaps();
     };
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
@@ -1385,6 +1234,29 @@ $('tvVerboseBtn').addEventListener('click', () => {
   renderFeed();
 });
 syncVerboseButton();
+
+const controlsBtn = $('tvControlsBtn');
+const controlsPopover = $('tvControlsPopover');
+function setControlsOpen(open) {
+  if (!controlsBtn || !controlsPopover) return;
+  controlsPopover.hidden = !open;
+  controlsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+controlsBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setControlsOpen(controlsPopover.hidden);
+});
+document.addEventListener('click', (e) => {
+  if (controlsPopover && !controlsPopover.hidden && !controlsPopover.contains(e.target) && e.target !== controlsBtn) {
+    setControlsOpen(false);
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && controlsPopover && !controlsPopover.hidden) {
+    setControlsOpen(false);
+    controlsBtn?.focus();
+  }
+});
 
 $('tvFitBtn').addEventListener('click', () => state.graphView?.fitToScreen());
 

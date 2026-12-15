@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1600" />
   <title>Trail Live — TV Memory Map</title>
-  <link rel="stylesheet" href="/css/tv.css?v=20261215o" />
+  <link rel="stylesheet" href="/css/tv.css?v=20261215p" />
 </head>
 <body>
   <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
@@ -69,33 +69,37 @@
 
       <div class="tv-topbar-right">
         <span id="tvLlm" class="tv-llm" hidden title="The local model: calls in flight (running or queued) and the last answer's speed"></span>
-        <span id="tvStats" class="tv-stats">0 nodes</span>
         <span id="tvClock" class="tv-clock">--:--</span>
-        <button id="tvAutoFollowBtn" class="tv-btn active" type="button">Auto-Follow: ON</button>
-        <button id="tvVerboseBtn" class="tv-btn" type="button" title="Show what the model is given and answers">Verbose: OFF</button>
-        <button id="tvLayoutBtn" class="tv-btn" type="button">Layout: Constellation</button>
-        <button id="tvFitBtn" class="tv-btn" type="button">Fit</button>
-        <button id="tvPulseBtn" class="tv-btn" type="button" title="Trigger a lightweight test pulse">Test Pulse</button>
+        <div class="tv-controls-wrap">
+          <button id="tvControlsBtn" class="tv-btn" type="button" aria-expanded="false" aria-controls="tvControlsPopover">Controls</button>
+          <div id="tvControlsPopover" class="tv-controls-popover" hidden>
+            <button id="tvAutoFollowBtn" class="tv-btn active" type="button">Auto-Follow: ON</button>
+            <button id="tvVerboseBtn" class="tv-btn" type="button" title="Show what the model is given and answers">Verbose: OFF</button>
+            <button id="tvLayoutBtn" class="tv-btn" type="button">Layout: Constellation</button>
+            <button id="tvFitBtn" class="tv-btn" type="button">Fit Graph</button>
+            <button id="tvPulseBtn" class="tv-btn" type="button" title="Trigger a lightweight test pulse">Test Pulse</button>
+            <span id="tvStats" class="tv-stats">0 nodes</span>
+          </div>
+        </div>
       </div>
     </header>
-
-    <!-- Ambient detail: a very faint ticker of everything happening, behind the HUD -->
-    <div id="tvBgLog" class="tv-bg-log" aria-hidden="true"></div>
 
     <!-- Points at the node the current event touches while the camera is zoomed in -->
     <div id="tvCallout" class="tv-callout" hidden></div>
 
-    <!-- GitHub activity + folders, one folder map + GitHub log per repo, always on -->
-    <svg id="tvRepoLinks" class="tv-repo-links" aria-hidden="true"></svg>
-    <div id="tvRepoCards" class="tv-repo-cards"></div>
+    <!-- Clean two-zone TV dashboard: GitHub repo blocks on the left, live streamed AI log on the right -->
+    <main class="tv-stage">
+      <section class="tv-repos-pane" aria-label="GitHub repositories">
+        <div id="tvRepoCards" class="tv-repo-cards"></div>
+      </section>
 
-    <!-- Frameless floating log, bottom-right -->
-    <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
-      <ol id="tvLogLines" class="tv-log-lines"></ol>
-      <div id="tvLogStatus" class="tv-log-status"></div>
-    </section>
+      <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
+        <ol id="tvLogLines" class="tv-log-lines"></ol>
+        <div id="tvLogStatus" class="tv-log-status"></div>
+      </section>
+    </main>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261215n"></script>
+  <script type="module" src="/js/tv.js?v=20261215o"></script>
 </body>
 </html>

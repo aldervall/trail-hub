@@ -222,11 +222,19 @@ export class MemoryGraphView {
     return Math.min(device, cap) * this.renderScale;
   }
 
-  /** The TV tells the graph how tall its top bar really is (it wraps on narrow screens). */
-  setTopInset(px) {
-    const next = Math.max(30, Math.round(px));
-    if (Math.abs(next - this.topInset) < 2) return;
-    this.topInset = next;
+  /** The TV tells the graph how much space its top bar and side panels take. */
+  setTopInset(px, left = this.leftInset || 0, right = this.rightInset || 0) {
+    const nextTop = Math.max(30, Math.round(px));
+    const nextLeft = Math.max(0, Math.round(left));
+    const nextRight = Math.max(0, Math.round(right));
+    if (
+      Math.abs(nextTop - this.topInset) < 2 &&
+      Math.abs(nextLeft - (this.leftInset || 0)) < 2 &&
+      Math.abs(nextRight - (this.rightInset || 0)) < 2
+    ) return;
+    this.topInset = nextTop;
+    this.leftInset = nextLeft;
+    this.rightInset = nextRight;
     if (this.cellMode) {
       this.computeCells();
       if (!this.focusedWs) this.fitToScreen();
@@ -277,7 +285,9 @@ export class MemoryGraphView {
     const list = [...this.clusters.values()];
     const n = list.length;
     if (!n) return;
-    const W = this.width; // the log floats over the grid; it reserves no space
+    const leftIn = this.leftInset || 0;
+    const rightIn = this.rightInset || 0;
+    const W = Math.max(240, this.width - leftIn - rightIn);
     const H = Math.max(200, this.height - this.topInset);
     const now = Date.now();
     const order = [...list].sort(
@@ -317,9 +327,10 @@ export class MemoryGraphView {
 
     this.hotWs = hot;
     this.cellSlots = [];
+    const startX = -this.width / 2 + leftIn;
     for (const cl of list) {
       const g = cells.get(cl.id) || { c: 0, r: 0, cs: 1, rs: 1 };
-      const x = -W / 2 + g.c * cw;
+      const x = startX + g.c * cw;
       const y = -H / 2 + g.r * ch;
       const w = cw * g.cs;
       const h = ch * g.rs;
@@ -852,18 +863,22 @@ export class MemoryGraphView {
     }
     const bw = Math.max(160, maxX - minX);
     const bh = Math.max(160, maxY - minY);
-    const padX = this.tvDisplay ? 110 : 48;
-    const padTop = this.tvDisplay ? 96 : 48;
-    const padBottom = this.tvDisplay ? 175 : 48;
+    const leftIn = this.tvDisplay ? (this.leftInset || 0) : 0;
+    const rightIn = this.tvDisplay ? (this.rightInset || 0) : 0;
+    const padX = this.tvDisplay ? 48 : 48;
+    const padTop = this.tvDisplay ? (this.topInset + 24) : 48;
+    const padBottom = this.tvDisplay ? 72 : 48;
     const maxZoom = this.tvDisplay ? 0.92 : 1.45;
+    const availW = Math.max(200, this.width - leftIn - rightIn - padX * 2);
     const zoom = Math.max(
       0.32,
-      Math.min(maxZoom, Math.min((this.width - padX * 2) / bw, (this.height - padTop - padBottom) / bh)),
+      Math.min(maxZoom, Math.min(availW / bw, (this.height - padTop - padBottom) / bh)),
     );
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
+    const xOffset = this.tvDisplay ? (leftIn - rightIn) / 2 : 0;
     const yOffset = this.tvDisplay ? (padTop - padBottom) / 2 : 0;
-    this.targetCamera = { x: -cx * zoom, y: -cy * zoom + yOffset, zoom };
+    this.targetCamera = { x: -cx * zoom + xOffset, y: -cy * zoom + yOffset, zoom };
     this.markDirty();
   }
 

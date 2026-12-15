@@ -421,55 +421,100 @@ a:focus-visible {
   background: transparent;
 }
 
-/* ---------------- FLOATING LOG (bottom-right, no frame) ---------------- */
-.tv-log {
+.tv-controls-wrap {
+  position: relative;
+}
+
+.tv-controls-popover {
   position: absolute;
-  /* Own compositor layer: the canvas below repaints without re-rasterizing this text. */
-  will-change: transform;
+  top: calc(100% + 8px);
   right: 0;
-  /* Clear of the screen edge: TVs crop a few percent (overscan), which would cut the newest row. */
+  z-index: 30;
+  min-width: 220px;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(8, 17, 32, 0.96);
+  border: 1px solid rgba(148, 179, 214, 0.28);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tv-controls-popover .tv-btn {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.tv-controls-popover .tv-stats {
+  padding: 4px 4px 0;
+  border-top: 1px solid rgba(148, 179, 214, 0.16);
+  font-size: 11.5px;
+  text-align: right;
+}
+
+/* ---------------- THREE-ZONE TV STAGE (Repos left, Constellation center, Streamed Log right) ---------------- */
+.tv-stage {
+  position: absolute;
+  top: var(--tv-top, 54px);
+  left: 1.6vw;
+  right: 1.6vw;
   bottom: max(22px, 4vh);
-  /* Never taller than the space under the top bar; the oldest lines leave at the top. */
-  max-height: calc(100% - 110px);
-  z-index: 9;
-  width: min(700px, 42vw);
-  padding: 20px 26px 6px 34px;
+  z-index: 8;
+  display: grid;
+  grid-template-columns: clamp(260px, 23vw, 340px) minmax(0, 1fr) clamp(340px, 30vw, 480px);
+  gap: 16px;
+  min-height: 0;
   pointer-events: none;
+}
+
+.tv-repos-pane {
+  grid-column: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  pointer-events: auto;
+}
+.tv-repos-pane::-webkit-scrollbar { display: none; }
+
+.tv-log {
+  grid-column: 3;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px 20px 12px;
+  border-radius: 14px;
+  background: rgba(6, 12, 24, 0.78);
+  border: 1px solid rgba(148, 179, 214, 0.18);
+  box-shadow: 0 16px 42px rgba(2, 5, 11, 0.55);
+  contain: layout style paint;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   overflow: hidden;
   font-size: 14px;
   line-height: 1.5;
-  color: rgba(241, 245, 249, 0.82);
+  color: rgba(241, 245, 249, 0.85);
   font-style: italic;
-  text-shadow: 0 1px 6px rgba(2, 5, 11, 0.95);
-}
-
-.tv-log::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background: linear-gradient(to left, rgba(4, 8, 18, 0.88) 0%, rgba(4, 8, 18, 0.66) 76%, rgba(4, 8, 18, 0) 100%);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 32px);
-  mask-image: linear-gradient(to bottom, transparent 0%, #000 32px);
+  text-shadow: 0 1px 4px rgba(2, 5, 11, 0.9);
 }
 
 .tv-log-status {
   /* It clips its own text, so a full log would squeeze it to nothing; the oldest lines go instead. */
   flex: 0 0 auto;
-  margin-top: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 179, 214, 0.14);
   font-style: normal;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: rgba(196, 181, 253, 0.68);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: rgba(196, 181, 253, 0.78);
+  white-space: normal;
+  line-height: 1.45;
 }
 
 .tv-log-status.working { color: rgba(221, 214, 254, 0.92); }
@@ -601,9 +646,19 @@ a:focus-visible {
 .tv-callout.ai b { color: #c4b5fd; }
 .tv-callout.conflict b { color: #fca5a5; }
 
-@media (max-width: 900px) {
-  .tv-log { width: calc(100vw - 32px); right: 16px; }
-  .tv-bg-log { display: none; }
+@media (max-width: 1050px) {
+  .tv-stage {
+    grid-template-columns: clamp(230px, 27vw, 280px) minmax(0, 1fr) clamp(280px, 34vw, 360px);
+    gap: 12px;
+  }
+}
+
+@media (max-width: 760px) {
+  .tv-stage {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .tv-log { grid-column: 1; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -881,28 +936,36 @@ a:focus-visible {
   .tv-repo-links .rs-flow { animation: none; }
 }
 
-/* ---------------- GITHUB FOLDER MAP (beside the memory ring, always on) ---------------- */
-.tv-repo-cards { position: absolute; inset: 0; z-index: 8; pointer-events: none; }
-
-/* Lines from the repo node to the live log row, and from there to the folder being worked in. */
-.tv-repo-links { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 7; pointer-events: none; overflow: visible; }
-.tv-repo-links .rs-flow { stroke-dasharray: 4 6; animation: rsopacity 2.6s ease-in-out infinite; }
-@keyframes rsopacity { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
+/* ---------------- GITHUB REPO BLOCKS COLUMN (left zone) ---------------- */
+.tv-repo-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
 
 .rs-strip {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 236px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(10, 19, 36, 0.78);
+  border: 1px solid rgba(148, 179, 214, 0.2);
+  contain: layout style paint;
   pointer-events: auto;
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 11.5px;
+  line-height: 1.35;
   color: #cbd5e1;
-  opacity: 0.82;
-  transition: opacity 500ms ease;
-  will-change: transform;
+  opacity: 0.9;
+  transition: opacity 300ms ease, border-color 300ms ease, box-shadow 300ms ease;
 }
-.rs-strip.active { opacity: 1; }
+.rs-strip.active {
+  opacity: 1;
+  background: rgba(12, 24, 46, 0.9);
+  border-color: rgba(56, 189, 248, 0.68);
+  box-shadow: 0 0 24px rgba(56, 189, 248, 0.16);
+}
 
 .rs-strip .gh-link { color: inherit; text-decoration: none; border-radius: 3px; }
 .rs-strip .gh-link:hover { text-decoration: underline; color: #e6edf3; }
@@ -911,26 +974,29 @@ a:focus-visible {
 .rs-strip .gh-link:hover .ext,
 .rs-strip .gh-link:focus-visible .ext { opacity: 1; }
 
-.rs-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
-.rs-head .ico-github { color: #cbd5e1; width: 13px; height: 13px; }
+.rs-head { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.rs-head .ico-github { color: #cbd5e1; width: 14px; height: 14px; flex-shrink: 0; }
 .rs-head .rs-sweep { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 500; color: #94a3b8; font-variant-numeric: tabular-nums; }
 
-.rs-map { position: relative; }
+.rs-map { position: relative; width: 100%; height: clamp(96px, 13vh, 136px); }
 .rs-blk {
   position: absolute;
   display: block;
   overflow: hidden;
+  background: rgba(5, 11, 22, 0.7);
   border: 1px solid rgba(148, 163, 184, 0.22);
   border-radius: 6px;
 }
 .rs-blk .fill { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(52, 211, 153, 0.26); transition: height 600ms ease; }
-.rs-blk .t { position: absolute; left: 6px; right: 6px; bottom: 4px; display: flex; justify-content: space-between; gap: 4px; overflow: hidden; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: #e2e8f0; }
+.rs-blk .t { position: absolute; left: 5px; right: 5px; bottom: 4px; display: flex; justify-content: space-between; align-items: baseline; gap: 3px; overflow: hidden; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; color: #e2e8f0; }
+.rs-blk .t > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rs-blk .t > span:last-child { flex-shrink: 0; font-size: 10px; opacity: 0.9; }
 .rs-blk .chip { position: absolute; left: 6px; top: 5px; max-width: calc(100% - 12px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 999px; background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.55); color: #bae6fd; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; line-height: 15px; }
 .rs-blk.here { border-color: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.45); }
 .rs-blk.here .fill { background: rgba(56, 189, 248, 0.28); }
 .rs-blk.here .t { color: #bae6fd; }
 
-.rs-log { list-style: none; margin: 20px 0 0; padding: 0; }
+.rs-log { list-style: none; margin: 4px 0 0; padding: 0; }
 .rs-log li { position: relative; display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; }
 .rs-log li.quiet { opacity: 0.7; }
 .rs-log .rs-ico { flex: none; margin-top: 2px; color: #8b949e; }
