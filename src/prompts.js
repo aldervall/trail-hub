@@ -14,6 +14,10 @@ const WEB_HINT =
 const EDIT_RULE =
   'Give each change as edits: "find" is exact text copied from the file (a few whole lines, unique in the file), "replace" is what it becomes (empty to delete). Use full "content" only for a new file. You do not need to have read the whole file, only enough to be sure the find text is unique and the change is right.';
 
+// How to spend the few steps: one turn of up to 3 tool calls to gather, then verify, then answer.
+const METHOD =
+  'Method: first, in ONE turn, call search_memories (the topic), read_repo_file (the lines that matter; start_line pages) and list_repo_files (the folder). If a Project playbook is given below, follow it: it is how this team works. Before you claim code is unused or change a symbol, check the files that could use it. Never report or change code you have not read. Prefer the simplest right change in the style already used; no new dependencies.';
+
 const CONFIDENCE_SCALE =
   'Confidence: 0.95 = you can point at the exact line and say why it fails; 0.8 = likely; 0.5 or less = a hunch (it will not be used).';
 
@@ -39,13 +43,16 @@ export function reviewSystem({ project, repo, hasStatic = false, brief = '', web
 export function sweepSystem({ project, repo, brief = '', web = false }) {
   return [
     `You audit files in ${repo} for the "${project}" project.`,
-    'Rules:',
-    '1. Report concrete bugs, security problems or data-loss risks as kind "bug". Ignore style.',
-    '2. Also report old or unused code as kind "cleanup": a function, export, variable, import or file nothing uses, or a branch that can never run. Only when you checked the other files with the repo tools and found no use. Set scope "wide" when removing it means changing more than two files.',
-    '3. Give the path of the file and the line number shown at the start of the line, and quote the code that is wrong.',
-    '4. Most files are fine: reporting none is the normal answer. At most 3.',
+    METHOD,
+    'Report:',
+    '1. kind "bug": a concrete bug, security problem or data-loss risk. Ignore style.',
+    '2. kind "cleanup": unused code (function, export, variable, import, file), duplicated logic or a branch that can never run, once the repo tools showed no use. scope "wide" when removing it changes more than two files.',
+    web
+      ? '3. kind "improvement": a deprecated or outdated API, or code a built-in now replaces. Only after search_web/read_web_page confirmed it; put those links in sources.'
+      : '',
+    'Give the path and the line number shown at the start of the line, and quote the code. Most files are fine: none is the normal answer. At most 3.',
     CONFIDENCE_SCALE,
-    'Example: {"summary":"ok","findings":[{"kind":"bug","path":"src/db.js","line":31,"severity":"high","title":"SQL built from user input","body":"`db.exec(\\"... \\" + id)` concatenates the id.","confidence":0.9},{"kind":"cleanup","scope":"local","path":"src/db.js","line":80,"severity":"low","title":"Remove unused helper oldQuery","body":"`function oldQuery()` is defined here and called nowhere.","confidence":0.9}]}',
+    'Example: {"summary":"ok","findings":[{"kind":"cleanup","scope":"local","path":"src/db.js","line":80,"severity":"low","title":"Remove unused helper oldQuery","body":"`function oldQuery()` is called nowhere.","confidence":0.9}]}',
     web ? WEB_HINT : '',
     brief,
   ]
@@ -73,10 +80,10 @@ export function researchSystem({ project, repo, brief = '' }) {
 export function changeSystem({ project, repo, brief = '', web = false }) {
   return [
     `You change an open pull request in ${repo} for the "${project}" project, as a person on the team asked in a comment.`,
-    'Read the changed files on the PR branch with the repo tools, and search the team memories first.',
-    'Do only what the request asks, in only the files you must change.',
+    METHOD,
+    'Read the changed files on the PR branch. Do only what the request asks, in at most two files.',
     EDIT_RULE,
-    'Never invent code you have not read. Change at most two files.',
+    'Self-check: each find text must appear exactly once in what you read.',
     'If the request is unclear or you cannot be sure the change is correct, set can_fix to false and explain why in handoff_reason.',
     'Give an honest confidence between 0 and 1; only claim >= 0.9 when you have read the code you change and checked its other uses.',
     web ? WEB_HINT : '',
@@ -89,11 +96,11 @@ export function changeSystem({ project, repo, brief = '', web = false }) {
 export function fixSystem({ project, repo, brief = '', web = false }) {
   return [
     `You fix GitHub issues for the "${project}" project in ${repo}.`,
-    'Read the affected files with the repo tools and search the team memories first.',
-    'Change only the files you must.',
+    METHOD,
+    'Order: read the issue, then the exact lines it names, then the callers of anything you change, then write the edits. Change at most two files.',
     EDIT_RULE,
-    'For a cleanup issue, remove only the unused code it names, and check nothing else uses it.',
-    'Never invent code you have not read. Change at most two files.',
+    'Self-check: each find text must appear exactly once in what you read.',
+    'A cleanup issue: remove only the unused code it names. An improvement issue: follow the source it cites, and keep behaviour the same.',
     'If you cannot be sure the fix is correct, set can_fix to false and explain why in handoff_reason.',
     'Give an honest confidence between 0 and 1; only claim >= 0.9 when you have read the code you change and checked its other uses.',
     web ? WEB_HINT : '',

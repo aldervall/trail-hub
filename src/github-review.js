@@ -85,7 +85,7 @@ const FINDINGS_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          kind: { type: 'string', enum: ['bug', 'cleanup'] },
+          kind: { type: 'string', enum: ['bug', 'cleanup', 'improvement'] },
           scope: { type: 'string', enum: ['local', 'wide'] },
           path: { type: 'string' },
           line: { type: 'integer' },
@@ -93,6 +93,7 @@ const FINDINGS_SCHEMA = {
           title: { type: 'string' },
           body: { type: 'string' },
           confidence: { type: 'number', minimum: 0, maximum: 1 },
+          sources: { type: 'array', items: { type: 'string' } },
         },
         required: ['path', 'severity', 'title', 'body', 'confidence'],
       },
@@ -225,9 +226,10 @@ function cleanFinding(raw, allowedPaths) {
   const confidence = Math.min(1, Math.max(0, Number(raw?.confidence) || 0));
   const line = Number.isInteger(Number(raw?.line)) && Number(raw.line) > 0 ? Number(raw.line) : null;
   if (!title || !body || (allowedPaths && !allowedPaths.has(path))) return null;
-  const kind = raw?.kind === 'cleanup' ? 'cleanup' : 'bug';
+  const kind = ['cleanup', 'improvement'].includes(raw?.kind) ? raw.kind : 'bug';
   const scope = raw?.scope === 'wide' ? 'wide' : 'local';
-  return { path, line, severity, title, body, confidence, kind, scope };
+  const sources = [...new Set((Array.isArray(raw?.sources) ? raw.sources : []).map((u) => String(u).trim()).filter(Boolean))].slice(0, 5);
+  return { path, line, severity, title, body, confidence, kind, scope, sources };
 }
 
 /** Semgrep hits as prompt lines for the model. */
@@ -593,7 +595,7 @@ export function createGitHubReviewer(
       f.sources?.length ? `**Sources**\n${f.sources.map((u) => `- ${u}`).join('\n')}` : '',
       labels.includes(HUMAN_LABEL) ? '_This touches more than two files, so the AI leaves it to a person._' : '',
       improvement
-        ? '_Found by the Trail Hub research pass, which looks up current docs and better ways on the web. Close this issue if it is wrong; the AI will not reopen it._'
+        ? '_Found by Trail Hub after checking current docs and better ways on the web. Close this issue if it is wrong; the AI will not reopen it._'
         : '_Found by the Trail Hub repository sweep. Close this issue if it is wrong; the AI will not reopen it._',
     ]
       .filter(Boolean)
@@ -726,6 +728,7 @@ export function createGitHubReviewer(
         .map((line, i) => `${i + 1}: ${line}`)
         .join('\n');
       const excerpt = numbered.length > FILE_BUDGET ? `${numbered.slice(0, FILE_BUDGET)}\n…(truncated)` : numbered;
+      const tools = agentTools(ws, repoRow, ref);
       const { output } = await runToolAgent({
         db,
         config,
@@ -734,7 +737,7 @@ export function createGitHubReviewer(
         schema: FINDINGS_SCHEMA,
         task: taskLabel(TASK.sweep, path),
         llmContext: { repo: repoRow.full_name, path },
-        tools: agentTools(ws, repoRow, ref),
+        tools,
         onToolCall: onTool(ws, repoRow.full_name, TASK.sweep),
         maxSteps: 4,
         system: sweepSystem({ web: webOn, project: ws.name, repo: repoRow.full_name, brief: briefFor(ws, repoRow, true) }),
@@ -743,6 +746,25 @@ export function createGitHubReviewer(
       for (const raw of (output?.findings || []).slice(0, 3)) {
         const f = cleanFinding({ ...raw, path }, null);
         if (!f) continue;
+        if (f.kind === 'improvement') {
+          // A better current way, as in the research pass: only with a page the web tools really returned.
+          f.sources = f.sources.filter((u) => tools.seenUrls?.has(u));
+          if (!webOn || !f.sources.length) continue;
+          f.severity = 'low';
+          const id = saveFinding(ws, repoRow.full_name, 'research', ref, f, sha('research', repoRow.full_name, f.title.toLowerCase()));
+          if (!id) continue;
+          found += 1;
+          if (
+            !openTitles.has(`[local ai] ${f.title}`.toLowerCase()) &&
+            gh.autoIssue !== false &&
+            f.confidence >= (gh.issueConfidence ?? 0.9) &&
+            researchIssuesToday(repoRow.full_name) < (config.web?.maxResearchIssuesPerDay ?? 1)
+          ) {
+            await openIssue(ws, repoRow, id, f, [ISSUE_LABEL, IMPROVEMENT_LABEL]);
+            opened += 1;
+          }
+          continue;
+        }
         const cleanup = f.kind === 'cleanup';
         const id = saveFinding(ws, repoRow.full_name, cleanup ? 'cleanup' : 'sweep', ref, f, sha('sweep', repoRow.full_name, path, f.title.toLowerCase()));
         if (!id) continue;
@@ -790,14 +812,29 @@ export function createGitHubReviewer(
       .get(repo, since).c;
   }
 
+  /**
+   * The prompt AI-vall posts for a bigger coding AI (Claude Code, Antigravity CLI)
+   * when it hands an issue off: a short playbook that uses the project's memory,
+   * skills and guardrails through the hub's MCP tools and the trail CLI.
+   */
   function handoffPrompt(ws, repoRow, issue, reason, files) {
+    const branch = repoRow.default_branch || 'main';
+    const mcp = `${config.publicUrl}/mcp?workspace=${ws.slug}`;
     return [
       `Fix GitHub issue ${repoRow.full_name}#${issue.number}: ${issue.title}`,
       String(issue.body || '').slice(0, 1500),
       reason ? `The small local model could not solve it: ${reason}` : '',
       files.length ? `Files involved: ${files.join(', ')}` : '',
-      `Before editing, call get_context on ${config.publicUrl}/mcp?workspace=${ws.slug} (repo: ${repoShortName(repoRow.full_name)}) and follow the project's always-follow rules.`,
-      `Implement a minimal fix on a new branch, run the relevant tests, and open a pull request. Never push directly to ${repoRow.default_branch || 'main'}.`,
+      'Work like this:',
+      [
+        `1. Project memory: before editing, call get_context on ${mcp} (repo: ${repoShortName(repoRow.full_name)}) with this task and the files, and follow the project's always-follow rules. If the repo has the trail CLI, run \`trail ask "${String(issue.title || '').replace(/"/g, "'").slice(0, 120)}" --source\` first.`,
+        '2. Find the code: `trail ask` / `trail grep "<symbol>"` (or grep). Before you change a symbol, run `trail callers <symbol> --depth 2` to see everything it touches.',
+        '3. Skills: if get_context returns a skill for this kind of task, run it with use_skill and follow it.',
+        '4. Current practice: for any API or dependency involved, check its official docs for the current way. Prefer built-ins over new dependencies, and the simplest change that is right.',
+        `5. Fix: a minimal change on a new branch (fix/issue-${issue.number}). Add or adjust a test that fails before the fix, then run the relevant tests.`,
+        '6. Guardrails: before committing, call check_diff (or run `trail check`). Fix a conflict, or say in the PR why the change is right anyway.',
+        `7. Open a pull request that says "Fixes #${issue.number}". If you learned something a teammate would otherwise get wrong, save it with save_learning. Never push directly to ${branch}.`,
+      ].join('\n'),
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -1465,5 +1502,5 @@ export function createGitHubReviewer(
     return rows.length;
   }
 
-  return { client, researchRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
+  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
 }

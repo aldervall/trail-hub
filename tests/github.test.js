@@ -453,6 +453,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.match(handoff.body, /@niklas/);
     assert.match(handoff.body, /get_context/);
     assert.match(handoff.body, /Never push directly to main/);
+    for (const step of [/trail callers <symbol> --depth 2/, /use_skill/, /check_diff/, /test that fails before the fix/, /Fixes #13/, /save_learning/]) {
+      assert.match(handoff.body, step);
+    }
 
     const fixFindings = app.db
       .prepare("SELECT ref, status FROM github_findings WHERE kind = 'issue_fix' ORDER BY ref")
@@ -864,6 +867,59 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     for (const note of [cliNote, strayNote]) {
       assert.ok(graph.edges.some((e) => e.type === 'in_repo' && e.source === `repo:${ws.id}:widget` && e.target.endsWith(note.id)), note.title);
     }
+  });
+
+  it('lets a sweep suggest a current, better way only with a web source it really saw', async () => {
+    const sweepOnce = async (web) => {
+      const created = [];
+      let turn = 0;
+      const cfg = { ...app.config, web: web ? { enabled: true, searchUrl: 'https://search.test', engines: 'duckduckgo', maxResearchIssuesPerDay: 1 } : { enabled: false } };
+      const reviewer = createGitHubReviewer(app.db, cfg, {
+        client: {
+          getTree: async () => [{ type: 'blob', path: 'src/http.js', size: 200 }],
+          getFile: async (i, r, path) => ({ path, size: 60, sha: 's', text: "import fetch from 'node-fetch';\nexport const get = (u) => fetch(u);" }),
+          listIssues: async () => [],
+          createIssue: async (i, r, issue) => {
+            created.push(issue);
+            return { html_url: `https://github.test/acme/sweep-web/issues/${created.length}` };
+          },
+        },
+        publish: () => {},
+        fetchImpl: async (url, init = {}) => {
+          const u = String(url);
+          if (u.startsWith('https://search.test/')) return json({ results: [{ title: 'Node fetch', url: 'https://nodejs.org/api/globals.html#fetch', content: 'built in' }] });
+          if (u.includes('/embeddings')) throw new Error('no embeddings');
+          turn += 1;
+          if (web && turn === 1) return json({ choices: [{ message: { content: '', tool_calls: [{ id: 'w', type: 'function', function: { name: 'search_web', arguments: '{"query":"node built-in fetch"}' } }] } }] });
+          return json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'one',
+                    findings: [
+                      { kind: 'improvement', path: 'src/http.js', line: 1, severity: 'low', title: 'Use the built-in fetch instead of node-fetch', body: 'Node 18+ has fetch.', confidence: 0.95, sources: ['https://nodejs.org/api/globals.html#fetch'] },
+                      { kind: 'improvement', path: 'src/http.js', line: 2, severity: 'low', title: 'Switch to a made-up client', body: 'Trust me.', confidence: 0.99, sources: ['https://invented.example/post'] },
+                    ],
+                  }),
+                },
+              },
+            ],
+          });
+        },
+      });
+      const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(ws.id);
+      const out = await reviewer.sweepRepo(wsRow, { full_name: `acme/sweep-web-${web}`, installation_id: '123', default_branch: 'main', sweep: 1, last_sweep_path: '' });
+      return { out, created };
+    };
+    const on = await sweepOnce(true);
+    assert.equal(on.out.found, 1, 'the finding with an invented source is dropped');
+    assert.equal(on.created.length, 1);
+    assert.deepEqual(on.created[0].labels, ['trail-local-ai', 'improvement']);
+    assert.match(on.created[0].body, /\*\*IMPROVEMENT\*\*[\s\S]*\*\*Sources\*\*\n- https:\/\/nodejs\.org/);
+    const off = await sweepOnce(false);
+    assert.equal(off.out.found, 0, 'without web search there are no improvement findings');
+    assert.equal(off.created.length, 0);
   });
 
   it('researches better ways on the web and opens an improvement issue only with a source it really saw', async () => {
