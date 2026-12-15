@@ -33,6 +33,16 @@ describe('local AI task ranking', () => {
     assert.equal(issuesWaiting(rankProjects([{ signals: { ...signals, repos: [repo({ fix: { open: 2, today: 1 } })] } }])), false);
   });
 
+  it('does not pick issues once the day\'s handoffs are used up, so the project sweeps instead of idling', () => {
+    const signals = { now, repos: [repo({ fix: { open: 3, base: 10, handoffs: 5, handoffLimit: 5 }, sweep: { lastSweepAt: null } })] };
+    const ranked = rankProject(signals);
+    assert.equal(ranked[0].task, 'sweep');
+    const fix = ranked.find((c) => c.task === 'fix');
+    assert.deepEqual([fix.score, fix.why], [0, '3 open issues · daily handoff limit reached']);
+    assert.equal(issuesWaiting(rankProjects([{ signals }])), false);
+    assert.equal(rankProject({ now, repos: [repo({ fix: { open: 3, base: 10, handoffs: 4, handoffLimit: 5 } })] })[0].task, 'fix');
+  });
+
   it('moves on from the task it did last on a project', () => {
     const signals = { now, memory: memory({ changed: 5 }), repos: [repo()] };
     assert.equal(rankProject(signals)[0].task, 'memory');

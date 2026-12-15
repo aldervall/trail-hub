@@ -24,7 +24,7 @@ const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
  * signals: {
  *   now, lastTask,
  *   memory: { enabled, total, changed, lastRunAt, intervalMs },
- *   repos: [{ repo, fix: { enabled, open, today, base }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
+ *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
  * }
  * Returns every candidate, best first: { task, repo, intent, score, why }. Score 0: nothing to do.
  */
@@ -59,8 +59,16 @@ export function rankProject(signals = {}) {
       const open = Number(r.fix.open) || 0;
       const limit = fixLimit(open, r.fix.base ?? 1);
       const left = (Number(r.fix.today) || 0) < limit;
-      const score = open && left ? FIX_FIRST + 8 * Math.min(open, 10) : 0;
-      const why = !open ? 'no open issues' : left ? plural(open, 'open issue') : `${plural(open, 'open issue')} · daily limit reached`;
+      // The fixer hands off no more than this a day either: ranking it then would only idle.
+      const handoffRoom = !r.fix.handoffLimit || (Number(r.fix.handoffs) || 0) < r.fix.handoffLimit;
+      const score = open && left && handoffRoom ? FIX_FIRST + 8 * Math.min(open, 10) : 0;
+      const why = !open
+        ? 'no open issues'
+        : !left
+          ? `${plural(open, 'open issue')} · daily limit reached`
+          : !handoffRoom
+            ? `${plural(open, 'open issue')} · daily handoff limit reached`
+            : plural(open, 'open issue');
       out.push({ task: 'fix', repo: r.repo, intent: TASK.fix, score, why });
     }
     if (r.sweep?.enabled) {
