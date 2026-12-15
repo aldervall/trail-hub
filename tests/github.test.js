@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
-import { clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles } from '../src/github-review.js';
+import { applyEdits, clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles } from '../src/github-review.js';
 import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
 import { onLlmEvent } from '../src/llm-trace.js';
@@ -668,6 +668,70 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.ok(tasks.length >= 2, `model calls: ${tasks.join(' | ')}`);
     assert.ok(tasks.every((t) => t.startsWith('Solving GitHub issue #7')), tasks.join(' | '));
     assert.equal(published.find((e) => e.tool === 'ai_tool')?.meta.intent, 'Solving GitHub issue #7');
+  });
+
+  it('applies find/replace edits exactly once, and refuses anything ambiguous', () => {
+    const text = 'a\nconst x = 1;\nb\nconst y = 2;\n';
+    assert.deepEqual(applyEdits(text, [{ find: 'const x = 1;\n', replace: '' }]), { text: 'a\nb\nconst y = 2;\n' });
+    assert.deepEqual(applyEdits(text, [{ find: 'b', replace: 'B' }, { find: 'y = 2', replace: 'y = 3' }]), { text: 'a\nconst x = 1;\nB\nconst y = 3;\n' });
+    assert.match(applyEdits(text, [{ find: 'const', replace: 'let' }]).error, /more than once/);
+    assert.match(applyEdits(text, [{ find: 'const z', replace: '' }]).error, /not in the file/);
+    assert.match(applyEdits(text, [{ find: '  ', replace: 'x' }]).error, /empty find/);
+  });
+
+  it('fixes a one-line cleanup in a long file with an edit, without rewriting the file', async () => {
+    const lines = Array.from({ length: 400 }, (_, i) => `const keep${i} = ${i};`);
+    lines.splice(19, 0, "  const timerBar = document.getElementById('quizTimerBar');");
+    const original = lines.join('\n') + '\n';
+    const issue = { number: 61, title: '[local AI] Remove unused timerBar variable', body: 'CLEANUP in phone.js:20', state: 'open', assignees: [], labels: [{ name: 'trail-local-ai' }], author_association: 'NONE' };
+    const writes = [];
+    const pulls = [];
+    let turn = 0;
+    const reviewer = createGitHubReviewer(app.db, app.config, {
+      client: {
+        getIssue: async () => issue,
+        getFile: async (i, r, path) => ({ path, sha: 'filesha', size: original.length, text: original }),
+        getRef: async (i, r, ref) => (ref === 'main' ? { object: { sha: 'basesha' } } : null),
+        createRef: async () => ({}),
+        putFile: async (i, r, f) => writes.push(f),
+        createPull: async (i, r, p) => {
+          pulls.push(p);
+          return { number: 62, html_url: 'https://github.test/acme/edits/pull/62' };
+        },
+        getPull: async () => ({ number: 62, state: 'open' }),
+        createIssueComment: async () => ({ html_url: 'c' }),
+        addAssignee: async () => {},
+      },
+      publish: () => {},
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/embeddings')) throw new Error('no embeddings');
+        turn += 1;
+        const system = JSON.parse(init.body).messages[0].content;
+        assert.match(system, /"find" is exact text copied from the file/);
+        return json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Removed the unused timerBar.',
+                  can_fix: true,
+                  confidence: 0.95,
+                  patches: [{ path: 'games/quiz/client/phone.js', edits: [{ find: "  const timerBar = document.getElementById('quizTimerBar');\n", replace: '' }] }],
+                }),
+              },
+            },
+          ],
+        });
+      },
+    });
+    const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(ws.id);
+    const out = await reviewer.solveIssue(wsRow, { full_name: 'acme/edits', installation_id: '123', default_branch: 'main', auto_fix: 1 }, issue);
+    assert.ok(out.pr, JSON.stringify(out));
+    assert.equal(pulls.length, 1);
+    assert.equal(writes.length, 1);
+    const written = writes[0].content;
+    assert.equal(written, original.replace("  const timerBar = document.getElementById('quizTimerBar');\n", ''));
+    assert.equal(written.split('\n').length, original.split('\n').length - 1, 'only that one line is gone');
   });
 
   it('pages a large file by line so the fix model can read all of it', () => {

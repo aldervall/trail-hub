@@ -112,6 +112,23 @@ const LEARNING_SCHEMA = {
   required: ['learning'],
 };
 
+/**
+ * Applies exact find/replace edits in order. Each `find` must occur exactly once
+ * in the text as it stands, so an edit can never land in the wrong place.
+ */
+export function applyEdits(text, edits) {
+  let out = String(text);
+  for (const [i, e] of edits.entries()) {
+    const find = String(e.find);
+    if (!find.trim()) return { error: `#${i + 1} has an empty find` };
+    const at = out.indexOf(find);
+    if (at < 0) return { error: `#${i + 1}: the find text is not in the file` };
+    if (out.indexOf(find, at + 1) >= 0) return { error: `#${i + 1}: the find text occurs more than once` };
+    out = out.slice(0, at) + String(e.replace) + out.slice(at + find.length);
+  }
+  return { text: out };
+}
+
 const FIX_SCHEMA = {
   type: 'object',
   properties: {
@@ -125,10 +142,16 @@ const FIX_SCHEMA = {
         type: 'object',
         properties: {
           path: { type: 'string' },
+          // Preferred: exact find/replace pairs, applied by the hub to the real file.
+          edits: {
+            type: 'array',
+            items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] },
+          },
+          // Only for a new or small file: the whole new contents.
           content: { type: 'string' },
           explanation: { type: 'string' },
         },
-        required: ['path', 'content'],
+        required: ['path'],
       },
     },
   },
@@ -815,8 +838,9 @@ export function createGitHubReviewer(
     for (const raw of Array.isArray(output?.patches) ? output.patches : []) {
       const path = String(raw?.path || '').replace(/^\/+/, '').trim();
       const content = String(raw?.content || '');
-      if (!path || !CODE_RE.test(path) || SKIP_RE.test(path) || !content || patches.has(path)) continue;
-      patches.set(path, { path, content, explanation: String(raw?.explanation || '').slice(0, 400) });
+      const edits = (Array.isArray(raw?.edits) ? raw.edits : []).map((e) => ({ find: String(e?.find ?? ''), replace: String(e?.replace ?? '') }));
+      if (!path || !CODE_RE.test(path) || SKIP_RE.test(path) || (!content && !edits.length) || patches.has(path)) continue;
+      patches.set(path, { path, content, edits, explanation: String(raw?.explanation || '').slice(0, 400) });
     }
     const candidates = [...patches.values()].slice(0, MAX_PATCH_FILES);
     if (!candidates.length) return { prepared: [], reason: 'the model returned no usable file replacements' };
@@ -825,6 +849,12 @@ export function createGitHubReviewer(
     for (const patch of candidates) {
       const original = await client.getFile(repoRow.installation_id, repo, patch.path, ref);
       if (!original?.sha || !original.text) return { prepared, reason: `could not read ${patch.path} on ${ref}` };
+      if (patch.edits.length) {
+        const applied = applyEdits(original.text, patch.edits);
+        if (applied.error) return { prepared, reason: `edit to ${patch.path} ${applied.error}` };
+        patch.content = applied.text;
+      }
+      delete patch.edits;
       if (patch.content === original.text) continue; // Already fixed or a no-op.
       if (patch.content.length < original.text.length * 0.5 || patch.content.length > MAX_FILE_BYTES) {
         return { prepared, reason: `replacement for ${patch.path} looks truncated or too large` };
