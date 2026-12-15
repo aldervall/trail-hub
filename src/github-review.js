@@ -16,6 +16,7 @@ import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
+import { TASK, taskLabel } from './ai-intent.js';
 import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
 import { fixSystem, learnSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
@@ -358,7 +359,8 @@ export function createGitHubReviewer(
     return tools;
   }
 
-  const onTool = (ws, repo) => (call) => {
+  // Tool steps carry the intent of the task they serve ("Solving GitHub issue #3").
+  const onTool = (ws, repo, intent = '') => (call) => {
     count('toolCalls', 1);
     const a = call.args || {};
     const action =
@@ -373,7 +375,7 @@ export function createGitHubReviewer(
               : `used ${call.name}`;
     publish(ws, 'ai_tool', `Local AI ${action}${call.ok ? '' : ' (failed)'} — ${repo}`, {
       nodeIds: memNodes(ws, repo),
-      meta: { tool: call.name, ok: call.ok, ms: call.ms, mcp: call.mcp, repo, path: a.path || a.prefix || '' },
+      meta: { tool: call.name, ok: call.ok, ms: call.ms, mcp: call.mcp, repo, path: a.path || a.prefix || '', ...(intent ? { intent } : {}) },
     });
   };
 
@@ -403,10 +405,10 @@ export function createGitHubReviewer(
       workspace: ws,
       fetchImpl,
       schema: FINDINGS_SCHEMA,
-      task: `review PR #${number}`,
+      task: `${TASK.review} #${number}`,
       llmContext: { repo },
       tools: agentTools(ws, repoRow, headSha),
-      onToolCall: onTool(ws, repo),
+      onToolCall: onTool(ws, repo, `${TASK.review} #${number}`),
       system: reviewSystem({ project: ws.name, repo, hasStatic: Boolean(staticHits), brief: briefFor(ws, repoRow) }),
       prompt: [
         `PR #${number}: ${pr.title}`,
@@ -582,10 +584,10 @@ export function createGitHubReviewer(
         workspace: ws,
         fetchImpl,
         schema: FINDINGS_SCHEMA,
-        task: `audit ${path}`,
+        task: taskLabel(TASK.sweep, path),
         llmContext: { repo: repoRow.full_name, path },
         tools: agentTools(ws, repoRow, ref),
-        onToolCall: onTool(ws, repoRow.full_name),
+        onToolCall: onTool(ws, repoRow.full_name, TASK.sweep),
         maxSteps: 4,
         system: sweepSystem({ project: ws.name, repo: repoRow.full_name, brief: briefFor(ws, repoRow, true) }),
         prompt: `File ${path}:\n${excerpt}`,
@@ -716,10 +718,10 @@ export function createGitHubReviewer(
           workspace: ws,
           fetchImpl,
           schema: FIX_SCHEMA,
-          task: `fix issue #${number}`,
+          task: `${TASK.fix} #${number}`,
           llmContext: { repo },
           tools: fixTools(ws, repoRow, base),
-          onToolCall: onTool(ws, repo),
+          onToolCall: onTool(ws, repo, `${TASK.fix} #${number}`),
           maxSteps: 5,
           system: fixSystem({ project: ws.name, repo, brief: briefFor(ws, repoRow, true) }),
           prompt: [`Issue #${number}: ${issue.title}`, String(issue.body || '').slice(0, 3000), `Default branch: ${base}`].join('\n\n'),
@@ -999,7 +1001,7 @@ export function createGitHubReviewer(
         workspace: ws,
         fetchImpl,
         schema: LEARNING_SCHEMA,
-        task: `learn from PR #${number}`,
+        task: `${TASK.learn} #${number}`,
         llmContext: { repo: repoRow.full_name },
         tools: [],
         maxSteps: 1,

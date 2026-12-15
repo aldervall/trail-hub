@@ -550,6 +550,10 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.ok(events.every((e) => e.workspaceId === tvWs.id));
       const tools = events.map((e) => e.tool);
       for (const tool of ['ai_embedding', 'ai_working', 'ai_link', 'ai_improvement_done']) assert.ok(tools.includes(tool), tool);
+      // Every event says what the AI is trying to do, in plain words, for the TV log.
+      assert.ok(events.every((e) => e.meta?.intent), 'every AI event has an intent');
+      assert.equal(events.find((e) => e.tool === 'ai_working').meta.intent, 'Improving memory');
+      assert.equal(events.find((e) => e.tool === 'ai_link').meta.intent, 'Linking memories');
       const linkEvent = events.find((e) => e.tool === 'ai_link');
       assert.ok(linkEvent.nodeIds.includes(`mem:${a.id}`) && linkEvent.nodeIds.includes(`mem:${b.id}`));
       const status = worker.status();

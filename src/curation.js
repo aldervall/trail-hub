@@ -13,6 +13,7 @@ import { aiSchedules } from './ai-schedules.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
+import { TASK, intentFor } from './ai-intent.js';
 import { LocalAiOffError, allTargetsOff, callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
@@ -695,7 +696,8 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
         query: 'local AI',
         nodeIds,
         summary,
-        meta,
+        // What it is trying to do, in plain words, for the TV log.
+        meta: intentFor(tool, meta) ? { ...meta, intent: intentFor(tool, meta) } : meta,
       });
     } catch (err) {
       // Live telemetry must not break curation, but it must not vanish silently either.
@@ -717,7 +719,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   async function curateWorkspace(ws) {
     stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'linking', since: new Date().toISOString() };
-    publish(ws, 'ai_working', `Local AI is reviewing ${ws.name}`, {
+    publish(ws, 'ai_working', `Local AI started a memory check on ${ws.name}`, {
       nodeIds: memNodes(ws),
       meta: { phase: 'start' },
     });
@@ -785,7 +787,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     for (const ws of rows) {
       stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'embedding', since: new Date().toISOString() };
       try {
-        const result = await inProject(ws, 'embedding memories', () => embedWorkspace(ws));
+        const result = await inProject(ws, TASK.embed, () => embedWorkspace(ws));
         indexed += result.indexed || 0;
         if (result.error) errors.push(`${ws.slug}: ${result.error}`);
       } catch (err) {
@@ -804,7 +806,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     const rows = workspaces().filter((ws) => projectAiOptions(db, ws.id).memory);
     for (const ws of rows) {
       try {
-        const result = await inProject(ws, 'curating memories', () => curateWorkspace(ws));
+        const result = await inProject(ws, TASK.memory, () => curateWorkspace(ws));
         suggested += result.curation.suggested || 0;
         autoApplied += result.curation.autoApplied?.length || 0;
         links += result.semantic.links || 0;
@@ -968,13 +970,13 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
   /** "Run now" for one project: embed, link and curate, with live TV events. */
   async function runWorkspace(workspace) {
     const embeddings = config?.ai?.embeddings?.enabled
-      ? await inProject(workspace, 'embedding memories', () => embedWorkspace(workspace))
+      ? await inProject(workspace, TASK.embed, () => embedWorkspace(workspace))
       : { enabled: false, indexed: 0 };
     if (!config?.ai?.curation?.enabled) {
       return { embeddings, semantic: { links: 0 }, curation: { enabled: false, suggested: 0 } };
     }
     try {
-      const { semantic, curation } = await inProject(workspace, 'curating memories', () => curateWorkspace(workspace));
+      const { semantic, curation } = await inProject(workspace, TASK.memory, () => curateWorkspace(workspace));
       return { embeddings, semantic, curation };
     } finally {
       if (!running) stats.current = null;
