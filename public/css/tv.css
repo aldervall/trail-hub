@@ -639,50 +639,41 @@ a:focus-visible {
 .tv-log-line .ex.think span { color: rgba(251, 191, 36, 0.9); font-style: normal; }
 .tv-log.verbose .tv-log-line .ex.think { -webkit-line-clamp: 5; }
 
-/* Calls still running: their thinking types out at the bottom, older rows rise and fade. */
-.tv-live { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
-.tv-live:empty { display: none; }
-.tv-live-call {
-  padding: 10px 14px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(251, 191, 36, 0.22);
-  background: rgba(2, 5, 11, 0.66);
-  backdrop-filter: blur(4px);
-  transition: opacity 700ms ease;
-}
-.tv-live-call.done { opacity: 0; }
-.tv-live-call:nth-last-child(n + 3) { display: none; } /* at most two at once */
-.tv-live-call .head { display: flex; gap: 10px; font-size: 12px; white-space: nowrap; color: rgba(148, 163, 184, 0.85); }
-.tv-live-call .head .who { color: rgba(125, 211, 252, 0.95); }
-.tv-live-call .head .what { color: rgba(253, 230, 138, 0.95); overflow: hidden; text-overflow: ellipsis; }
-.tv-live-call .head .where { margin-left: auto; }
-/* Bottom-anchored: the newest row stays at the bottom, earlier rows move up and fade out. */
-.tv-live-call .flow {
+/* Calls still running: the newest lines of the log, full strength. Their thinking types
+   out at the bottom; earlier rows move up and fade out at the top of the block. */
+.tv-log-line.live { opacity: 1; transition: opacity 700ms ease; }
+.tv-log-line.live.done { opacity: 0; }
+.tv-log-line.live .what { color: rgba(253, 230, 138, 0.95); }
+.tv-log-line.live .flow {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   overflow: hidden;
-  margin-top: 6px;
-  max-height: 4.5em;
+  margin-top: 4px;
+  padding-left: 12px;
+  border-left: 2px solid rgba(251, 191, 36, 0.5);
+  max-height: 13.5em; /* about 9 rows */
   font-size: 16px;
+  font-style: normal;
   line-height: 1.5;
   color: #fef3c7;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, 0.3) 1.5em, #000 3em);
-  mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, 0.3) 1.5em, #000 3em);
+  text-shadow: 0 1px 4px rgba(2, 5, 11, 0.95);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, 0.4) 1.5em, #000 3.5em);
+  mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, 0.4) 1.5em, #000 3.5em);
 }
-.tv-live-call .flow p { margin: 0; overflow-wrap: anywhere; }
-.tv-live-call .reply {
-  max-height: 3em;
+.tv-log.column .tv-log-line.live .flow { max-height: 18em; } /* about 12 rows */
+.tv-log-line.live .flow p { margin: 0; overflow-wrap: anywhere; }
+.tv-log-line.live .reply {
+  max-height: 4.5em;
+  border-left-color: rgba(196, 181, 253, 0.5);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
+  font-size: 12.5px;
   color: rgba(221, 214, 254, 0.92);
 }
-.tv-live-call .reply .label { color: rgba(196, 181, 253, 0.9); text-transform: uppercase; letter-spacing: 0.06em; font-size: 10px; }
-.tv-live-call.writing .think { opacity: 0.5; }
-.tv-live-call.writing .think .cursor { display: none; }
-.tv-log-line .cursor,
-.tv-live-call .cursor {
+.tv-log-line.live .reply .label { color: rgba(196, 181, 253, 0.9); text-transform: uppercase; letter-spacing: 0.06em; font-size: 10px; }
+.tv-log-line.live.writing .think { opacity: 0.55; max-height: 4.5em; }
+.tv-log-line.live.writing .think .cursor { display: none; }
+.tv-log-line .cursor {
   display: inline-block;
   width: 0.5em;
   height: 1em;
@@ -692,7 +683,7 @@ a:focus-visible {
   animation: tv-cursor 1s steps(1) infinite;
 }
 @keyframes tv-cursor { 50% { opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .tv-live-call .cursor { animation: none; } .tv-live-call { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .tv-log-line .cursor { animation: none; } .tv-log-line.live { transition: none; } }
 
 /* Verbose lines take more room: let the log use the free height. */
 .tv-log.column.verbose { height: calc((100% - 90px) * 0.78); }
