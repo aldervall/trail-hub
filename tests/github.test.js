@@ -803,6 +803,66 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(repoNodes.find((n) => n.label === 'scratch-tools').meta.github, false, 'a memory-only repo gets no GitHub mark');
   });
 
+  it('researches better ways on the web and opens an improvement issue only with a source it really saw', async () => {
+    const created = [];
+    const searched = [];
+    let turn = 0;
+    const webConfig = { ...app.config, web: { enabled: true, searchUrl: 'https://search.test', engines: 'duckduckgo', researchIntervalMs: 86_400_000, maxResearchIssuesPerDay: 1 } };
+    const reviewer = createGitHubReviewer(app.db, webConfig, {
+      client: {
+        getTree: async () => [
+          { type: 'blob', path: 'package.json', size: 200 },
+          { type: 'blob', path: 'src/http.js', size: 300 },
+        ],
+        getFile: async (i, r, path) => ({ path, size: 50, sha: 's', text: path === 'package.json' ? '{"dependencies":{"node-fetch":"^2.6.0"}}' : 'import fetch from "node-fetch";' }),
+        listIssues: async () => [],
+        createIssue: async (i, r, issue) => {
+          created.push(issue);
+          return { html_url: `https://github.test/acme/widget/issues/${90 + created.length}` };
+        },
+      },
+      publish: () => {},
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith('https://search.test/')) {
+          searched.push(new URL(u).searchParams.get('q'));
+          return json({ results: [{ title: 'Node fetch', url: 'https://nodejs.org/api/globals.html#fetch', content: 'fetch is built in' }] });
+        }
+        if (u.includes('/embeddings')) throw new Error('no embeddings');
+        turn += 1;
+        const body = JSON.parse(init.body);
+        assert.ok(body.tools.some((t) => t.function.name === 'search_web'), 'the model gets the web tools');
+        if (turn === 1) return json({ choices: [{ message: { content: '', tool_calls: [{ id: 'w1', type: 'function', function: { name: 'search_web', arguments: '{"query":"node-fetch built-in fetch node 18"}' } }] } }] });
+        return json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'checked package.json',
+                  findings: [
+                    { title: 'Replace node-fetch with the built-in fetch', body: 'Node 18+ has fetch built in.', path: 'package.json', confidence: 0.95, sources: ['https://nodejs.org/api/globals.html#fetch'] },
+                    { title: 'Switch to a made-up library', body: 'Trust me.', path: 'package.json', confidence: 0.99, sources: ['https://invented.example/blog'] },
+                  ],
+                }),
+              },
+            },
+          ],
+        });
+      },
+    });
+    const repoRow = { full_name: 'acme/research', installation_id: '123', default_branch: 'main', sweep: 1, last_research_path: '' };
+    const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(ws.id);
+    const result = await reviewer.researchRepo(wsRow, repoRow);
+    assert.equal(result.topic, 'package.json', 'dependency files come first');
+    assert.deepEqual(searched, ['node-fetch built-in fetch node 18']);
+    assert.equal(result.found, 1, 'a finding citing a page the tools never returned is dropped');
+    assert.equal(created.length, 1);
+    assert.equal(created[0].title, '[local AI] Replace node-fetch with the built-in fetch');
+    assert.deepEqual(created[0].labels, ['trail-local-ai', 'improvement']);
+    assert.match(created[0].body, /\*\*IMPROVEMENT\*\*/);
+    assert.match(created[0].body, /\*\*Sources\*\*\n- https:\/\/nodejs\.org\/api\/globals\.html#fetch/);
+  });
+
   it('counts the issues the AI may solve for the ranking, and allows more fixes for a busy repo', async () => {
     const mine = (n, extra = []) => ({ number: 100 + n, title: `[local AI] Ranked issue ${n}`, body: `body ${n}`, state: 'open', labels: [{ name: 'trail-local-ai' }, ...extra] });
     const listed = [1, 2, 3, 4, 5].map((n) => mine(n)).concat(mine(6, [{ name: 'needs-human' }]));

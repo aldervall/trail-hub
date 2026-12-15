@@ -800,11 +800,24 @@ function repoItem(ev) {
       return { at, icon: 'merge', text: `Opened fix PR on #${m.number}`, url };
     case 'ai_github_handoff':
       return { at, icon: 'comment', text: `Handed off issue #${m.number}`, url };
+    case 'ai_github_research':
+      return { at, icon: 'eye', text: `Researched ${m.path || 'the repo'}`, sub: `${m.found || 0} idea${m.found === 1 ? '' : 's'} · ${m.opened || 0} issue${m.opened === 1 ? '' : 's'}`, kind: String(m.path || '').endsWith('/') ? 'dir' : 'file', path: m.path };
     case 'ai_tool':
       return {
         at,
         icon: 'eye',
-        text: m.tool === 'read_repo_file' ? `Read ${stripLine(m.path)}` : m.tool === 'list_repo_files' ? `Listed ${m.path || '/'}` : m.tool === 'search_memories' ? 'Searched memories' : `Used ${m.tool || 'a tool'}`,
+        text:
+          m.tool === 'read_repo_file'
+            ? `Read ${stripLine(m.path)}`
+            : m.tool === 'list_repo_files'
+              ? `Listed ${m.path || '/'}`
+              : m.tool === 'search_memories'
+                ? 'Searched memories'
+                : m.tool === 'search_web'
+                  ? 'Searched the web'
+                  : m.tool === 'read_web_page'
+                    ? 'Read a web page'
+                    : `Used ${m.tool || 'a tool'}`,
         kind: m.tool === 'read_repo_file' ? 'file' : m.tool === 'list_repo_files' ? 'dir' : '',
         path: m.path,
         quiet: true,

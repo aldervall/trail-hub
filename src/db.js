@@ -548,6 +548,12 @@ export function openDatabase(dbPath) {
   if (!repoCols.has('auto_fix')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_fix INTEGER NOT NULL DEFAULT 1;');
   }
+  if (!repoCols.has('last_research_path')) {
+    db.exec("ALTER TABLE github_repos ADD COLUMN last_research_path TEXT NOT NULL DEFAULT '';");
+  }
+  if (!repoCols.has('last_research_at')) {
+    db.exec('ALTER TABLE github_repos ADD COLUMN last_research_at TEXT;');
+  }
   if (!repoCols.has('auto_merge')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 1;');
   }
