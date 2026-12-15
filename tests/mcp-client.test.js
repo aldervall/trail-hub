@@ -189,6 +189,35 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(JSON.parse(toolResultText(await pool.call(ws.id, id, 'echo', { text: 'over http' }))).echo, 'over http');
   });
 
+  it('tells the model when tools are gone, and still asks once for JSON on the last step', async () => {
+    const bodies = [];
+    const model = async (url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      const reply = (message) => new Response(JSON.stringify({ choices: [{ message }] }), { headers: { 'content-type': 'application/json' } });
+      if (bodies.length === 1) return reply({ content: '', tool_calls: [{ id: 't1', function: { name: 'search_memories', arguments: '{"query":"x"}' } }] });
+      // The forced final step: a model mid-investigation answers in prose.
+      if (bodies.length === 2) return reply({ content: 'Let me read games/quiz-trivia/client/tv.js to check the timer.' });
+      return reply({ content: '{"findings":[]}' });
+    };
+    const result = await runToolAgent({
+      db,
+      config: { ...config, ai: { localChat: { primary: { baseUrl: 'http://m.test/v1', model: 'm' } }, embeddings: { enabled: false } } },
+      workspace: ws,
+      system: 's',
+      prompt: 'p',
+      schema: { type: 'object' },
+      tools: projectTools({ db, config: { ...config, ai: { embeddings: { enabled: false } } }, workspace: ws }),
+      maxSteps: 2,
+      fetchImpl: model,
+    });
+    assert.deepEqual(result.output, { findings: [] });
+    assert.equal(bodies.length, 3);
+    assert.equal(bodies[1].tools, undefined, 'the final step has no tools');
+    assert.match(bodies[1].messages.at(-1).content, /No more tool calls are possible/);
+    assert.match(bodies[2].messages.at(-1).content, /JSON object only/);
+  });
+
   it('hands allowed MCP tools to the agent and stops after the step limit', async () => {
     const tools = projectTools({ db, config: { ...config, ai: { embeddings: { enabled: false } } }, workspace: ws, mcpPool: pool });
     const names = tools.map((t) => t.name);
@@ -218,9 +247,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         fetchImpl: loopingModel,
         onToolCall: (c) => seen.push(c),
       }),
-      /did not return JSON/,
+      /did not return JSON.*asked for a tool instead/,
     );
-    assert.equal(calls, 3, 'never more model calls than maxSteps');
+    assert.equal(calls, 4, 'maxSteps, plus one "JSON only" retry at most');
     assert.equal(seen.length, 2);
     assert.ok(seen.every((c) => c.ok && c.mcp?.server === 'remote'));
   });
