@@ -453,57 +453,39 @@ a:focus-visible {
   text-align: right;
 }
 
-/* ---------------- TWO-ZONE TV STAGE (Repos left, Constellation center+right, frameless corner log) ---------------- */
-.tv-stage {
-  position: absolute;
-  top: var(--tv-top, 54px);
-  left: 1.6vw;
-  right: 1.6vw;
-  bottom: max(22px, 4vh);
-  z-index: 8;
-  display: grid;
-  grid-template-columns: clamp(260px, 23vw, 340px) minmax(0, 1fr);
-  gap: 16px;
-  min-height: 0;
-  pointer-events: none;
-}
-
-.tv-repos-pane {
-  grid-column: 1;
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-width: none;
-  pointer-events: auto;
-}
-.tv-repos-pane::-webkit-scrollbar { display: none; }
-
+/* ---------------- FRAMELESS CORNER LOG (low opacity when idle, bright when streaming) ---------------- */
 .tv-log {
   position: absolute;
-  right: 0;
-  bottom: 0;
-  width: clamp(300px, 32vw, 480px);
-  max-height: 62%;
+  right: 1.6vw;
+  bottom: max(22px, 4vh);
+  width: clamp(300px, 34vw, 500px);
+  max-height: calc((100% - 110px) * 0.56);
+  z-index: 9;
   min-width: 0;
   min-height: 0;
-  padding: 12px 6px 4px 20px;
+  padding: 12px 10px 4px 18px;
   contain: layout style paint;
   pointer-events: none;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   overflow: hidden;
-  font-size: 13.5px;
-  line-height: 1.48;
-  color: rgba(241, 245, 249, 0.85);
+  font-size: 13px;
+  line-height: 1.45;
+  color: rgba(241, 245, 249, 0.78);
   font-style: italic;
   text-shadow: 0 1px 6px rgba(2, 5, 11, 0.96);
-  opacity: 0.5;
+  opacity: 0.34;
   transition: opacity 350ms ease;
 }
 
 .tv-log.has-live {
-  opacity: 1;
+  max-height: calc((100% - 110px) * 0.7);
+  opacity: 0.96;
+}
+
+.tv-log.verbose {
+  max-height: calc((100% - 110px) * 0.82);
 }
 
 .tv-log-status.working { color: rgba(221, 214, 254, 0.92); }
@@ -635,22 +617,10 @@ a:focus-visible {
 .tv-callout.ai b { color: #c4b5fd; }
 .tv-callout.conflict b { color: #fca5a5; }
 
-@media (max-width: 1050px) {
-  .tv-stage {
-    grid-template-columns: clamp(230px, 27vw, 280px) minmax(0, 1fr);
-    gap: 12px;
-  }
-}
-
 @media (max-width: 760px) {
-  .tv-stage {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
   .tv-log {
-    position: relative;
-    width: 100%;
-    max-height: none;
+    width: calc(100vw - 32px);
+    right: 16px;
   }
 }
 
@@ -929,15 +899,19 @@ a:focus-visible {
   .tv-repo-links .rs-flow { animation: none; }
 }
 
-/* ---------------- GITHUB REPO BLOCKS COLUMN (left zone) ---------------- */
-.tv-repo-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
+/* ---------------- GITHUB FOLDER MAP (beside the memory ring, always on) ---------------- */
+.tv-repo-cards { position: absolute; inset: 0; z-index: 8; pointer-events: none; }
+
+/* Dotted lines from the repo node to the live log row, and from there to the folder being worked in. */
+.tv-repo-links { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 7; pointer-events: none; overflow: visible; }
+.tv-repo-links .rs-flow { stroke-dasharray: 4 6; animation: rsopacity 2.6s ease-in-out infinite; }
+@keyframes rsopacity { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
 
 .rs-strip {
-  position: relative;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 256px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -947,11 +921,12 @@ a:focus-visible {
   border: 1px solid rgba(148, 179, 214, 0.2);
   contain: layout style paint;
   pointer-events: auto;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.35;
   color: #cbd5e1;
-  opacity: 0.9;
+  opacity: 0.86;
   transition: opacity 300ms ease, border-color 300ms ease, box-shadow 300ms ease;
+  will-change: transform;
 }
 .rs-strip.active {
   opacity: 1;

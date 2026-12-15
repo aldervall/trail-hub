@@ -631,10 +631,10 @@ function llmLine(call, opacity) {
 
 function renderLog() {
   $('tvLog').classList.toggle('verbose', state.verbose);
-  const max = 8 + (state.verbose ? 2 : 0);
+  const max = 5 + (state.verbose ? 2 : 0);
   const lines = logItems().slice(0, max).reverse(); // newest at the bottom
   const total = lines.length;
-  const fade = 0.085;
+  const fade = 0.14;
   $('tvLogLines').innerHTML =
     lines
       .map((item, i) => {
@@ -672,16 +672,12 @@ function renderLlmPill() {
   syncTopInset();
 }
 
-/** Stage and cells start right under the top bar and clear of the left repo column. */
+/** Cells start right under the top bar, whose height changes when it wraps on narrow screens. */
 function syncTopInset() {
   const bar = document.querySelector('.tv-topbar');
   if (!bar) return;
   const bottom = Math.round(bar.getBoundingClientRect().bottom + 6);
-  document.documentElement.style.setProperty('--tv-top', `${bottom}px`);
-  const reposRect = document.querySelector('.tv-repos-pane')?.getBoundingClientRect();
-  const stacked = window.innerWidth <= 760;
-  const left = !stacked && reposRect?.width ? Math.round(reposRect.right + 12) : 0;
-  if (state.graphView?.setTopInset) state.graphView.setTopInset(bottom, left, 0);
+  if (state.graphView?.setTopInset) state.graphView.setTopInset(bottom, 0, 0);
 }
 
 function placeLog() {
@@ -720,8 +716,8 @@ function showCallout(ev) {
 // ── GitHub folder map (always on, one per repo) ─────────────
 const ACTIVE_MS = 20_000; // a repo counts as "being worked on" this long after its last event
 const FOLDERS_REFRESH_MS = 60_000;
-const MAP_W = 280;
-const MAP_H = 140;
+const MAP_W = 230;
+const MAP_H = 136;
 let focusing = false;
 
 /** Events that belong to a GitHub repo: they also feed that repo's log rows. */
@@ -930,6 +926,129 @@ function renderRepoMaps() {
     el.remove();
     repoEls.delete(full);
   }
+  placeRepoMaps();
+}
+
+const linkEls = new Map(); // owner/name -> { flow, glow, flow2, glow2, dot }
+const SVGNS = 'http://www.w3.org/2000/svg';
+function linkSet(full) {
+  let set = linkEls.get(full);
+  if (set) return set;
+  const svg = $('tvRepoLinks');
+  const g = document.createElementNS(SVGNS, 'g');
+  const mk = (tag, attrs) => {
+    const e = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    g.appendChild(e);
+    return e;
+  };
+  const line = { fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+  set = {
+    g,
+    glow: mk('path', { ...line, stroke: 'rgba(56,189,248,.25)', 'stroke-width': 3 }),
+    flow: mk('path', { ...line, stroke: '#38bdf8', 'stroke-width': 1.4, class: 'rs-flow' }),
+    glow2: mk('path', { ...line, stroke: 'rgba(56,189,248,.25)', 'stroke-width': 3 }),
+    flow2: mk('path', { ...line, stroke: '#38bdf8', 'stroke-width': 1.4, class: 'rs-flow' }),
+    dot: mk('circle', { r: 3.2, fill: '#38bdf8' }),
+  };
+  svg.appendChild(g);
+  linkEls.set(full, set);
+  return set;
+}
+
+/** Beside the memory ring, outside its disc, inside the project's cell and clear of the log; then the two dotted connector lines. */
+function placeRepoMaps() {
+  const g = state.graphView;
+  if (!g) return;
+  const logEl = $('tvLog');
+  const logBox = logEl ? logEl.getBoundingClientRect() : null;
+  const topInset = $('tvMapScreen').querySelector('.tv-topbar')?.getBoundingClientRect().bottom || 0;
+  for (const [full, el] of repoEls) {
+    const rep = state.repos.get(full);
+    if (!rep) continue;
+    const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`);
+    const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short}`) || hub;
+    if (!hub) {
+      el.style.visibility = 'hidden';
+      continue;
+    }
+    el.style.visibility = '';
+    const cell = g.getCellScreenRect(rep.workspaceId) || { x: 0, y: topInset, w: window.innerWidth, h: window.innerHeight - topInset };
+    const w = el.offsetWidth || MAP_W;
+    const h = el.offsetHeight || 240;
+    const margin = 12;
+    const reach = Math.max(g.getClusterScreenRadius(rep.workspaceId), 120) + 16;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const y = clamp(hub.y - 160, cell.y + 70, cell.y + cell.h - h - margin);
+    const spots = [clamp(hub.x + reach, cell.x + margin, cell.x + cell.w - w - margin), clamp(hub.x - reach - w, cell.x + margin, cell.x + cell.w - w - margin)];
+    const hits = (x) => logBox && x < logBox.right && x + w > logBox.left && y < logBox.bottom && y + h > logBox.top;
+    const x = hits(spots[0]) && !hits(spots[1]) ? spots[1] : spots[0];
+    const tx = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    if (el.dataset.tx !== tx) {
+      el.dataset.tx = tx;
+      el.style.transform = tx;
+    }
+
+    const set = linkSet(full);
+    const marker = el.classList.contains('active') ? el.querySelector('.rs-mark') : null;
+    if (!marker || !node) {
+      if (set.vis1 !== false) {
+        set.vis1 = false;
+        set.g.style.display = 'none';
+      }
+      continue;
+    }
+    if (set.vis1 !== true) {
+      set.vis1 = true;
+      set.g.style.display = '';
+    }
+    const m = marker.getBoundingClientRect();
+    const mx = m.left + m.width / 2;
+    const my = m.top + m.height / 2;
+    const d1 = `M ${node.x + node.radius + 2} ${node.y - 5} L ${mx} ${my}`;
+    if (set.d1 !== d1) {
+      set.d1 = d1;
+      set.glow.setAttribute('d', d1);
+      set.flow.setAttribute('d', d1);
+    }
+    const blk = el.querySelector('.rs-blk.here');
+    const map = el.querySelector('.rs-map');
+    if (blk && map) {
+      const mr = map.getBoundingClientRect();
+      const b = blk.getBoundingClientRect();
+      const left = b.left + b.width / 2 < mr.left + mr.width / 2;
+      const gx = left ? mr.left - 8 : mr.right + 8;
+      const chan = mr.bottom + 10;
+      const ty = b.top + b.height / 2;
+      const ex = left ? b.left : b.right;
+      const d2 = `M ${mx} ${my} L ${mx} ${chan} L ${gx} ${chan} L ${gx} ${ty} L ${ex} ${ty}`;
+      if (set.d2 !== d2) {
+        set.d2 = d2;
+        set.glow2.setAttribute('d', d2);
+        set.flow2.setAttribute('d', d2);
+      }
+      if (set.cx !== ex) {
+        set.cx = ex;
+        set.dot.setAttribute('cx', ex);
+      }
+      if (set.cy !== ty) {
+        set.cy = ty;
+        set.dot.setAttribute('cy', ty);
+      }
+      if (set.vis2 !== true) {
+        set.vis2 = true;
+        set.glow2.style.display = set.flow2.style.display = set.dot.style.display = '';
+      }
+    } else if (set.vis2 !== false) {
+      set.vis2 = false;
+      set.glow2.style.display = set.flow2.style.display = set.dot.style.display = 'none';
+    }
+  }
+  for (const [full, set] of linkEls) {
+    if (repoEls.has(full)) continue;
+    set.g.remove();
+    linkEls.delete(full);
+  }
 }
 
 setInterval(() => {
@@ -991,6 +1110,8 @@ function connectStream() {
   state.repos = new Map();
   for (const el of repoEls.values()) el.remove();
   repoEls.clear();
+  for (const set of linkEls.values()) set.g.remove();
+  linkEls.clear();
   loadRepos();
   const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}${state.verbose ? '&verbose=1' : ''}`);
   state.liveSource = es;
@@ -1125,8 +1246,9 @@ async function startLiveMap() {
       },
     });
     state.graphView.setTvDisplayMode(true);
-    state.graphView.onFrame = () => {
+    state.graphView.onFrame = (geometryChanged = true) => {
       followCallout();
+      if (geometryChanged) placeRepoMaps();
     };
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
