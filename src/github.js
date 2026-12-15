@@ -69,7 +69,7 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       if (limited || r.status === 429) {
         const reset = Number(r.headers?.get?.('x-ratelimit-reset') || 0) * 1000;
         const wait = Math.min(60_000, Math.max(1000, reset - Date.now()));
-        if (attempt < 2 && wait <= 60_000) {
+        if (attempt < 2) {
           await new Promise((resolve) => setTimeout(resolve, wait).unref?.());
           continue;
         }
