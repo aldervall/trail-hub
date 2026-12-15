@@ -1060,6 +1060,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     }
     assert.ok(result, 'worker stayed busy');
     assert.deepEqual(result.ranked.ran, [{ workspace: ws.slug, task: 'sweep', repo: 'acme/widget' }]);
+    assert.equal(result.ranked.issuesLeft, false, 'no issues: the normal interval holds');
     assert.ok(app.db.prepare("SELECT 1 FROM project_ai_tasks WHERE workspace_id = ? AND task = 'sweep'").get(ws.id));
     const plan = app.db.prepare("SELECT summary FROM memory_events WHERE workspace_id = ? AND tool = 'ai_plan' ORDER BY rowid DESC").get(ws.id);
     assert.equal(plan.summary, 'Improving GitHub code in acme/widget — never swept');
