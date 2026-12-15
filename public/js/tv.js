@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261203b';
+import { MemoryGraphView, modelName } from './graph.js?v=20261215h';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
@@ -112,7 +112,7 @@ function renderAiPanel(data) {
   const w = data.worker || {};
   const working = Boolean(w.running || w.current);
   const failing = !working && Number(w.consecutiveFailures || 0) > 0;
-  const model = w.lastProvider?.model || data.models?.chat || 'local model';
+  const model = modelName(w.lastProvider?.model || data.models?.chat);
   const phase = { embedding: 'embedding', linking: 'linking', curating: 'curating', reviewing: 'reviewing GitHub for', sweeping: 'sweeping files in' }[w.current?.phase] || 'working on';
   const now = working
     ? `${phase} ${w.current?.workspace || 'projects'}`
@@ -377,12 +377,15 @@ function liveStream(root) {
 function liveEntry(call) {
   let entry = live.get(call.id);
   if (entry) return entry;
-  const el = document.createElement('div');
-  el.className = 'tv-live-call';
-  el.innerHTML = `<div class="head"><span class="who"></span><span class="what"></span><span class="where"></span></div>
+  // A line of the log itself, kept across redraws (renderLog puts it back at the bottom).
+  const el = document.createElement('li');
+  el.className = 'tv-log-line llm live';
+  el.innerHTML = `<div class="head"><span class="t"></span><span class="who"></span><span class="where"></span></div>
+    <div class="what"></div>
     <div class="flow think"><p><span class="txt"></span><i class="cursor" aria-hidden="true"></i></p></div>
     <div class="flow reply" hidden><p><span class="label">writes</span> <span class="txt"></span></p></div>`;
-  $('tvLive').append(el);
+  el.querySelector('.t').textContent = clockTime(call.started_at || new Date().toISOString());
+  $('tvLogLines').append(el);
   entry = { el, think: liveStream(el.querySelector('.think .txt')), reply: liveStream(el.querySelector('.reply .txt')) };
   live.set(call.id, entry);
   return entry;
@@ -391,9 +394,9 @@ function liveEntry(call) {
 function liveHead(entry, call) {
   const phase = call.phase === 'writing' ? 'writing' : call.thinking_len ? 'thinking' : 'waiting for the model';
   const head = entry.el.querySelector('.head');
-  head.querySelector('.who').textContent = call.model || '';
-  head.querySelector('.what').textContent = `${call.task || 'model call'} · ${phase}…`;
+  head.querySelector('.who').textContent = modelName(call.model, call.host, call.kind);
   head.querySelector('.where').textContent = call.workspace_slug || '';
+  entry.el.querySelector('.what').textContent = `${call.task || 'model call'} · ${phase}…`;
   entry.el.classList.toggle('writing', call.phase === 'writing');
 }
 
@@ -453,6 +456,26 @@ function liveReset(calls) {
   for (const call of calls) liveUpdate(call);
 }
 
+/** One model run: what ran, for which task, how long, what it was thinking, and (verbose) what went in and out. */
+function llmLine(call, opacity) {
+  const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
+  const outcome = call.ok
+    ? `${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}${call.fallback ? ' · fallback' : ''}`
+    : `failed after ${secs}: ${call.error || 'error'}`;
+  const effort = call.effort ? ` · ${call.effort}` : '';
+  // What the model reasoned before answering: always shown, it is the most telling part.
+  const thinking = call.thinking_excerpt ? `<div class="ex think"><span>thinks</span> ${esc(call.thinking_excerpt)}</div>` : '';
+  const extra = state.verbose
+    ? `${call.prompt_excerpt ? `<div class="ex"><span>prompt</span> ${esc(call.prompt_excerpt)}</div>` : ''}${
+        call.response_excerpt ? `<div class="ex reply"><span>model</span> ${esc(call.response_excerpt)}</div>` : ''
+      }`
+    : '';
+  return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}" style="opacity:${opacity.toFixed(2)}">
+        <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(modelName(call.model, call.host, call.kind))}${esc(effort)}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
+        <div class="what">${esc(call.task)} → ${esc(outcome)}</div>${thinking}${extra}
+      </li>`;
+}
+
 function renderLog() {
   const column = $('tvLog').classList.contains('column');
   $('tvLog').classList.toggle('verbose', state.verbose);
@@ -473,6 +496,10 @@ function renderLog() {
       </li>`;
       })
       .join('');
+  // Running calls stay the newest lines, below the rest; moving the nodes keeps their text.
+  const running = [...live.values()].slice(-2);
+  for (const entry of running) $('tvLogLines').append(entry.el);
+  for (const entry of live.values()) if (!running.includes(entry)) entry.el.remove();
 }
 
 /** Top bar: is the model busy right now, and how fast was the last answer. */
@@ -485,7 +512,7 @@ function renderLlmPill() {
   }
   el.classList.toggle('working', running.length > 0);
   el.textContent = running.length
-    ? `LOCAL AI · ${running.length} in flight · ${running[0].model}`
+    ? `LOCAL AI · ${running.length} in flight · ${modelName(running[0].model, running[0].host, running[0].kind)}`
     : `LOCAL AI · idle · last ${state.llmTps} tok/s`;
   el.hidden = false;
   syncTopInset();
@@ -718,7 +745,7 @@ function repoMapHtml(rep, active) {
   const rows = [];
   if (run) {
     const target = run.path ? ghLink(urls.blob(run.path), `<code>${esc(run.path)}</code>`) : '';
-    rows.push(`<li class="live">${icon('eye')}<i class="rs-mark"></i><span class="rs-tx">${esc(run.task)} ${target}<small>${esc(run.model)}${run.effort ? ` · ${esc(run.effort)}` : ''} · <span class="rs-secs" data-start="${Date.parse(run.started_at) || Date.now()}">0</span> s</small></span><time>now</time></li>`);
+    rows.push(`<li class="live">${icon('eye')}<i class="rs-mark"></i><span class="rs-tx">${esc(run.task)} ${target}<small>${esc(modelName(run.model, run.host, run.kind))}${run.effort ? ` · ${esc(run.effort)}` : ''} · <span class="rs-secs" data-start="${Date.parse(run.started_at) || Date.now()}">0</span> s</small></span><time>now</time></li>`);
   }
   for (const [i, it] of rep.items.slice(0, run ? 2 : 3).entries()) {
     const href = it.url || (it.kind === 'file' && it.path ? urls.blob(it.path) : it.kind === 'dir' ? urls.tree(it.path) : it.kind === 'pull' && it.number ? urls.pull(it.number) : '');

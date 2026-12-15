@@ -119,6 +119,15 @@ function hashUnit(str) {
   return ((h >>> 0) % 1000) / 1000;
 }
 
+/**
+ * What the screens call a model: every chat model is "AI Aldervall" (the gateway at
+ * ai.aldervall.se is the only chat server), whatever model it serves. The embedder
+ * keeps its own name.
+ */
+export function modelName(model, _host = '', kind = 'chat') {
+  return kind === 'embed' ? model || 'embedder' : 'AI Aldervall';
+}
+
 export class MemoryGraphView {
   constructor(canvas, { onSelect, onHover } = {}) {
     this.canvas = canvas;
@@ -1177,8 +1186,8 @@ export class MemoryGraphView {
     st.calls.delete(call.id);
     const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
     const text = call.ok
-      ? `${call.model} · ${call.task} · ${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}`
-      : `${call.model} · ${call.task} · failed: ${String(call.error || 'error').slice(0, 60)}`;
+      ? `${modelName(call.model, call.host, call.kind)} · ${call.task} · ${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}`
+      : `${modelName(call.model, call.host, call.kind)} · ${call.task} · failed: ${String(call.error || 'error').slice(0, 60)}`;
     st.flash = { until: Date.now() + 4500, text, color: !call.ok ? '#f87171' : call.fallback ? '#fbbf24' : '#34d399' };
     this.markDirty();
   }
@@ -1205,7 +1214,7 @@ export class MemoryGraphView {
       if (st.calls.size) {
         const c = running[0] || [...st.calls.values()][0];
         const secs = Math.max(0, Math.floor((now - c.t0) / 1000));
-        text = `${c.model}${c.effort ? ` · ${c.effort}` : ''} · ${c.task} · ${secs} s${st.calls.size > 1 ? `  +${st.calls.size - 1}` : ''}`;
+        text = `${modelName(c.model, c.host, c.kind)}${c.effort ? ` · ${c.effort}` : ''} · ${c.task} · ${secs} s${st.calls.size > 1 ? `  +${st.calls.size - 1}` : ''}`;
         const a = timeSec * 3.2;
         ctx.save();
         ctx.lineWidth = 3;
