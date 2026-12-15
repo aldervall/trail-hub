@@ -45,7 +45,7 @@ export function normalizePairCode(input) {
 }
 
 /** Metadata-only copy of a model-call event: no prompt or response text. */
-const withoutText = ({ prompt_excerpt, response_excerpt, response_tail, ...rest }) => rest;
+const withoutText = ({ prompt_excerpt, response_excerpt, response_tail, response_len, ...rest }) => rest;
 
 export function createLiveHub(db) {
   const subscribers = new Set();
@@ -229,7 +229,10 @@ export function createLiveHub(db) {
     if (ev.type === 'llm_start') activeLlm.set(ev.id, ev);
     else if (ev.type === 'llm_delta') {
       const running = activeLlm.get(ev.id);
-      if (running) activeLlm.set(ev.id, { ...running, thinking_tail: ev.thinking_tail, response_tail: ev.response_tail, phase: ev.phase });
+      if (running) {
+        const { thinking_tail, thinking_len, thinking_hidden, response_tail, response_len, phase } = ev;
+        activeLlm.set(ev.id, { ...running, thinking_tail, thinking_len, thinking_hidden, response_tail, response_len, phase });
+      }
     } else activeLlm.delete(ev.id);
     for (const sub of [...subscribers]) {
       if (!sub.workspaceIds.has(ev.workspace_id)) continue;
