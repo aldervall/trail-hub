@@ -116,6 +116,53 @@ export async function handleGitHubSetup(db, config, res, url, user, { fetchImpl 
 }
 
 /** POST /api/github/webhook: no session, verified with the webhook secret. */
+const SUMMON_ROLES = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * An "@AI-vall" mention (GITHUB_SUMMON, or the app's own @<slug>[bot]) from the
+ * repo team in a new or edited issue, or a new comment on an issue or PR.
+ * Bots and people outside the team never summon it. Returns what to queue, or null.
+ */
+export function summonFrom(config, event, body) {
+  const names = [config.github?.summon || '@AI-vall', config.github?.appSlug ? `@${config.github.appSlug}[bot]` : ''].filter(Boolean);
+  const re = new RegExp(`(^|[^\\w-])(${names.map(escapeRe).join('|')})(?![\\w-])`, 'i');
+  let text = '';
+  let author = null;
+  let association = '';
+  let commentId = '';
+  const issue = body?.issue;
+  if (event === 'issue_comment' && body.action === 'created') {
+    text = body.comment?.body || '';
+    author = body.comment?.user;
+    association = body.comment?.author_association;
+    commentId = String(body.comment?.id || '');
+  } else if (event === 'issues' && ['opened', 'edited'].includes(body?.action)) {
+    text = `${issue?.title || ''}\n${issue?.body || ''}`;
+    author = issue?.user;
+    association = issue?.author_association;
+    if (body.action === 'edited') {
+      // Only the issue's author, and only when the edit added the mention (not every later typo fix).
+      if (body.sender?.login !== issue?.user?.login) return null;
+      const before = `${body.changes?.title?.from ?? issue?.title ?? ''}\n${body.changes?.body?.from ?? issue?.body ?? ''}`;
+      if (re.test(before)) return null;
+    }
+  } else {
+    return null;
+  }
+  if (!issue?.number || !body.repository?.full_name || !re.test(text)) return null;
+  if (author?.type === 'Bot' || /\[bot\]$/.test(author?.login || '')) return null;
+  if (!SUMMON_ROLES.has(String(association || ''))) return null;
+  return {
+    repo: body.repository.full_name,
+    number: Number(issue.number),
+    pull: Boolean(issue.pull_request),
+    request: String(text).slice(0, 4000),
+    by: author?.login || '',
+    commentId,
+  };
+}
+
 export async function handleGitHubWebhook(db, config, req, res, improvements, { fetchImpl = fetch, client = null } = {}) {
   if (!config.github?.enabled) return sendJson(res, 404, { error: 'GitHub App is not configured' });
   const chunks = [];
@@ -140,6 +187,12 @@ export async function handleGitHubWebhook(db, config, req, res, improvements, { 
 
   if (event === 'pull_request' && ['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(body.action)) {
     const queued = improvements?.enqueuePull?.(body.repository?.full_name, body.pull_request?.number) || 0;
+    return sendJson(res, 202, { queued });
+  }
+  // "@AI-vall …" from the repo team on an issue or a PR comment: do it first.
+  const summoned = summonFrom(config, event, body);
+  if (summoned) {
+    const queued = (await improvements?.summon?.(summoned)) || 0;
     return sendJson(res, 202, { queued });
   }
   if (event === 'installation' && body.action === 'deleted' && installationId) {

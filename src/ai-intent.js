@@ -24,6 +24,8 @@ export const INTENT = Object.freeze({
   ai_github_merge: 'Merging PR',
   ai_tool: 'Reading code',
   ai_plan: 'Planning',
+  ai_request: 'Answering a request',
+  ai_github_change: 'Changing PR',
 });
 
 /** Model-call tasks: the intent first, then what it is about. */
@@ -34,6 +36,7 @@ export const TASK = Object.freeze({
   review: 'Reviewing PR',
   fix: 'Solving GitHub issue',
   learn: 'Learning from PR',
+  change: 'Changing PR',
 });
 
 /** "Improving GitHub code · src/x.js" */
