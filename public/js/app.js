@@ -1068,12 +1068,13 @@ async function openReposModal(ws) {
   // One row per repo: "trail-hub" (GitHub) and "github.com/aldervall/trail-hub" (CLI) are the same repo.
   const identity = (r) => String(r || '').trim().toLowerCase().replace(/^github\.com\//, '').split('/').pop();
   const fullest = (names) => names.map((n) => String(n).replace(/^github\.com\//i, '')).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b))[0];
+  // A removed repo stays under Removed (with Restore) even if the CLI re-added its name.
+  const removedNames = [...new Set((ws.removed_repos || []).map(identity).filter(Boolean))];
   const groups = new Map();
   for (const name of [...(ws.repos || []), ...fromGraph].filter(Boolean)) {
     const key = identity(name);
-    if (key) groups.set(key, [...(groups.get(key) || []), name]);
+    if (key && !removedNames.includes(key)) groups.set(key, [...(groups.get(key) || []), name]);
   }
-  const removedNames = [...new Set((ws.removed_repos || []).map(identity).filter((k) => k && !groups.has(k)))];
   const repos = [...groups.values()].map((names) => ({ label: fullest(names), key: names[0] })).sort((a, b) => a.label.localeCompare(b.label));
   if (!repos.length && !removedNames.length) {
     toast('This project has no repos yet');
