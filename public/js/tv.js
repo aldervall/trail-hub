@@ -358,50 +358,99 @@ function logItems() {
   return items.sort((a, b) => b.at - a.at);
 }
 
-/** A model call still running: its thinking (and, verbose, its answer) as it is written. */
-function liveLine(call) {
-  const secs = Math.max(0, Math.round((Date.now() - (Date.parse(call.started_at || '') || Date.now())) / 1000));
-  const phase = call.phase === 'writing' ? 'writing' : call.thinking_tail ? 'thinking' : 'waiting for the model';
-  const cursor = '<i class="cursor" aria-hidden="true"></i>';
-  const think = call.thinking_tail
-    ? `<div class="ex think"><p><span>thinks</span> ${esc(call.thinking_tail)}${call.phase === 'writing' ? '' : cursor}</p></div>`
-    : '';
-  const reply =
-    state.verbose && call.response_tail ? `<div class="ex reply"><p><span>writes</span> ${esc(call.response_tail)}${cursor}</p></div>` : '';
-  return `<li class="tv-log-line llm live">
-        <div class="head"><span class="t">${secs} s</span><span class="who">${esc(call.model || '')}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
-        <div class="what">${esc(call.task || 'model call')} · ${phase}…</div>${think}${reply}
-      </li>`;
+/**
+ * Model calls still running. Each keeps its own element, and new words are typed
+ * onto the end instead of the block being redrawn, so lines stay where they are,
+ * move up as rows are added and fade out above. Only what is new is appended:
+ * each update carries the newest text and the length of all of it.
+ */
+const live = new Map(); // llm id -> { el, think, reply }
+const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+let typing = 0;
+
+function liveStream(root) {
+  const node = document.createTextNode('');
+  root.append(node);
+  return { node, length: 0, pending: '' };
 }
 
-// Live text arrives a few times a second: draw at most once per frame.
-let liveFrame = 0;
-function scheduleLog() {
-  if (liveFrame) return;
-  liveFrame = requestAnimationFrame(() => {
-    liveFrame = 0;
-    renderLog();
-  });
+function liveEntry(call) {
+  let entry = live.get(call.id);
+  if (entry) return entry;
+  const el = document.createElement('div');
+  el.className = 'tv-live-call';
+  el.innerHTML = `<div class="head"><span class="who"></span><span class="what"></span><span class="where"></span></div>
+    <div class="flow think"><p><span class="txt"></span><i class="cursor" aria-hidden="true"></i></p></div>
+    <div class="flow reply" hidden><p><span class="label">writes</span> <span class="txt"></span></p></div>`;
+  $('tvLive').append(el);
+  entry = { el, think: liveStream(el.querySelector('.think .txt')), reply: liveStream(el.querySelector('.reply .txt')) };
+  live.set(call.id, entry);
+  return entry;
 }
 
-/** One model run: what ran, for which task, how long, what it was thinking, and (verbose) what went in and out. */
-function llmLine(call, opacity) {
-  const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
-  const outcome = call.ok
-    ? `${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}${call.fallback ? ' · fallback' : ''}`
-    : `failed after ${secs}: ${call.error || 'error'}`;
-  const effort = call.effort ? ` · ${call.effort}` : '';
-  // What the model reasoned before answering: always shown, it is the most telling part.
-  const thinking = call.thinking_excerpt ? `<div class="ex think"><span>thinks</span> ${esc(call.thinking_excerpt)}</div>` : '';
-  const extra = state.verbose
-    ? `${call.prompt_excerpt ? `<div class="ex"><span>prompt</span> ${esc(call.prompt_excerpt)}</div>` : ''}${
-        call.response_excerpt ? `<div class="ex reply"><span>model</span> ${esc(call.response_excerpt)}</div>` : ''
-      }`
-    : '';
-  return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}" style="opacity:${opacity.toFixed(2)}">
-        <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(call.model)}${esc(effort)}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
-        <div class="what">${esc(call.task)} → ${esc(outcome)}</div>${thinking}${extra}
-      </li>`;
+function liveHead(entry, call) {
+  const phase = call.phase === 'writing' ? 'writing' : call.thinking_len ? 'thinking' : 'waiting for the model';
+  const head = entry.el.querySelector('.head');
+  head.querySelector('.who').textContent = call.model || '';
+  head.querySelector('.what').textContent = `${call.task || 'model call'} · ${phase}…`;
+  head.querySelector('.where').textContent = call.workspace_slug || '';
+  entry.el.classList.toggle('writing', call.phase === 'writing');
+}
+
+/** Queue only the part of `text` this viewer has not seen yet. */
+function liveFeed(stream, text, length) {
+  if (!(length > stream.length)) return;
+  const fresh = length - stream.length;
+  const gap = fresh > text.length; // joined late or missed updates: start from what we have
+  stream.pending += gap ? `${stream.node.length || stream.pending ? ' … ' : '…'}${text}` : text.slice(text.length - fresh);
+  stream.length = length;
+}
+
+function liveTypeFrame() {
+  typing = 0;
+  let more = false;
+  for (const entry of live.values()) {
+    for (const stream of [entry.think, entry.reply]) {
+      if (!stream.pending) continue;
+      // Spread each update over a few frames, so text flows instead of jumping.
+      const n = reducedMotion ? stream.pending.length : Math.max(1, Math.ceil(stream.pending.length / 12));
+      stream.node.appendData(stream.pending.slice(0, n));
+      stream.pending = stream.pending.slice(n);
+      if (stream.pending) more = true;
+      // Keep the node small; only rows far above the faded edge are dropped.
+      if (stream.node.length > 4000) {
+        const cut = stream.node.data.indexOf(' ', stream.node.length - 2500);
+        stream.node.deleteData(0, cut > 0 ? cut + 1 : stream.node.length - 2500);
+      }
+    }
+  }
+  if (more) typing = requestAnimationFrame(liveTypeFrame);
+}
+
+function liveUpdate(call) {
+  if (call.kind === 'embed') return;
+  const entry = liveEntry(call);
+  liveHead(entry, call);
+  if (call.thinking_hidden && !entry.think.node.length) entry.think.node.data = '[hidden: looks like a secret]';
+  else liveFeed(entry.think, call.thinking_tail || '', Number(call.thinking_len || 0));
+  const reply = entry.el.querySelector('.reply');
+  reply.hidden = !(state.verbose && call.response_len);
+  if (state.verbose) liveFeed(entry.reply, call.response_tail || '', Number(call.response_len || 0));
+  if (!typing) typing = requestAnimationFrame(liveTypeFrame);
+}
+
+function liveDone(id) {
+  const entry = live.get(id);
+  if (!entry) return;
+  live.delete(id);
+  entry.el.classList.add('done');
+  setTimeout(() => entry.el.remove(), 700);
+}
+
+function liveReset(calls) {
+  for (const entry of live.values()) entry.el.remove();
+  live.clear();
+  for (const call of calls) liveUpdate(call);
 }
 
 function renderLog() {
@@ -411,11 +460,10 @@ function renderLog() {
   const lines = logItems().slice(0, max).reverse(); // newest at the bottom
   const total = lines.length;
   const fade = column ? 0.11 : 0.14;
-  const running = [...state.llm.values()].filter((c) => c.kind !== 'embed').slice(-2);
   $('tvLogLines').innerHTML =
     lines
       .map((item, i) => {
-        const age = total - 1 - i + running.length; // 0 = newest; running calls sit below
+        const age = total - 1 - i; // 0 = newest
         const opacity = Math.max(0.1, 1 - age * fade);
         if (item.call) return llmLine(item.call, opacity);
         const d = describeEvent(item.ev);
@@ -424,7 +472,7 @@ function renderLog() {
         <div class="what">${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
       </li>`;
       })
-      .join('') + running.map(liveLine).join('');
+      .join('');
 }
 
 /** Top bar: is the model busy right now, and how fast was the last answer. */
@@ -889,6 +937,7 @@ function connectStream() {
       for (const ev of [...state.events].reverse()) noteRepoEvent(ev);
       state.llm = new Map((data.llm_active || []).map((c) => [c.id, c]));
       state.graphView?.llmReset(data.llm_active || []);
+      liveReset(data.llm_active || []);
       renderLlmPill();
       renderFeed();
       seedActivity(state.events);
@@ -903,7 +952,7 @@ function connectStream() {
       state.llm.set(call.id, call);
       state.graphView?.llmStart(call);
       renderLlmPill();
-      scheduleLog();
+      liveUpdate(call);
       if (call.repo) renderRepoMaps();
     } catch {
       /* ignore */
@@ -915,8 +964,8 @@ function connectStream() {
       const delta = JSON.parse(msg.data);
       const call = state.llm.get(delta.id);
       if (!call) return;
-      Object.assign(call, { phase: delta.phase, thinking_tail: delta.thinking_tail || '', response_tail: delta.response_tail || '' });
-      scheduleLog();
+      Object.assign(call, delta);
+      liveUpdate(call);
     } catch {
       /* ignore */
     }
@@ -927,6 +976,7 @@ function connectStream() {
       const call = JSON.parse(msg.data);
       const started = state.llm.get(call.id);
       state.llm.delete(call.id);
+      liveDone(call.id);
       state.graphView?.llmEnd(call);
       if (call.kind === 'chat') {
         // The end event carries the answer; the question came with the start.

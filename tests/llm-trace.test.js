@@ -170,7 +170,12 @@ describe('streamed replies', () => {
     assert.ok(deltas.length >= 2 && deltas.length <= 6, `throttled, got ${deltas.length}`);
     assert.equal(deltas[0].workspace_slug, 'widget');
     assert.equal(deltas[0].phase, 'thinking');
-    assert.match(deltas.at(-1).thinking_tail, /step \d+\.$/);
+    assert.match(deltas.at(-1).thinking_tail, /step \d+\. $/);
+    // The TV appends only what is new: the length grows and the tail is its end.
+    const lens = deltas.map((d) => d.thinking_len);
+    assert.ok(lens.every((n, i) => i === 0 || n > lens[i - 1]), 'length only grows');
+    const all = words.map((w) => w.delta.reasoning_content).join('');
+    for (const d of deltas) assert.ok(all.slice(0, d.thinking_len).endsWith(d.thinking_tail), 'tail is the end of the text so far');
     assert.match(events.find((e) => e.type === 'llm_end').thinking_excerpt, /^step 0\. step 1\./);
 
     const failed = collect();

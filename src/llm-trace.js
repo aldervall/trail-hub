@@ -24,12 +24,16 @@ export const THINKING_EXCERPT = 420;
 export const LIVE_TAIL = 360;
 export const LIVE_EVERY_MS = 250;
 
-/** The last `max` characters of text, with secrets hidden. */
+/**
+ * The newest `max` characters of text (whitespace collapsed) and the length of
+ * all of it, so a viewer can append only what is new instead of redrawing.
+ * Text that looks like a secret is withheld.
+ */
 export function tail(text, max) {
-  const flat = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!flat) return '';
-  const clipped = flat.length > max ? `…${flat.slice(-max)}` : flat;
-  return secretReason(clipped) ? '[hidden: looks like a secret]' : clipped;
+  const flat = String(text || '').replace(/\s+/g, ' ').replace(/^ /, '');
+  const clipped = flat.slice(-max);
+  if (clipped && secretReason(clipped)) return { text: '', length: flat.length, hidden: true };
+  return { text: clipped, length: flat.length, hidden: false };
 }
 
 /** Subscribe to llm_start / llm_delta / llm_end events. Returns an unsubscribe function. */
@@ -104,6 +108,8 @@ export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '
       const now = Date.now();
       if (now - lastProgress < LIVE_EVERY_MS) return;
       lastProgress = now;
+      const think = tail(thinking, LIVE_TAIL);
+      const reply = tail(text, LIVE_TAIL);
       emit({
         type: 'llm_delta',
         id: base.id,
@@ -112,8 +118,11 @@ export function traceCall({ kind = 'chat', model = '', endpoint = '', effort = '
         model: base.model,
         task: base.task,
         phase: text ? 'writing' : 'thinking',
-        thinking_tail: tail(thinking, LIVE_TAIL),
-        response_tail: tail(text, LIVE_TAIL),
+        thinking_tail: think.text,
+        thinking_len: think.length,
+        thinking_hidden: think.hidden,
+        response_tail: reply.text,
+        response_len: reply.length,
       });
     },
     end({ ok = true, error = '', promptTokens = 0, outputTokens = 0, finish = '', response = '', thinking = '' } = {}) {
