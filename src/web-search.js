@@ -21,9 +21,12 @@ const MAX_REDIRECTS = 3;
 /** True for loopback, private, link-local, CGNAT, multicast and other non-public addresses. */
 export function isPrivateAddress(address) {
   const ip = String(address || '').toLowerCase().replace(/^\[|\]$/g, '');
-  const v4 = ip.startsWith('::ffff:') && isIP(ip.slice(7)) === 4 ? ip.slice(7) : ip;
-  if (isIP(v4) === 4) {
-    const [a, b] = v4.split('.').map(Number);
+  if (ip.startsWith('::ffff:')) {
+    const suffix = ip.slice(7);
+    return isIP(suffix) === 4 ? isPrivateAddress(suffix) : true; // mapped: check the v4, else refuse
+  }
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split('.').map(Number);
     return (
       a === 0 || a === 10 || a === 127 || a >= 224 ||
       (a === 100 && b >= 64 && b <= 127) ||
@@ -35,6 +38,7 @@ export function isPrivateAddress(address) {
     );
   }
   if (isIP(ip) === 6) {
+    if (ip.includes('.')) return true; // embedded IPv4 (e.g. ::127.0.0.1): refuse
     return ip === '::' || ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip) || ip.startsWith('ff') || ip.startsWith('64:ff9b') || ip.startsWith('2001:db8');
   }
   return true; // not an IP at all: refuse
