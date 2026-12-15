@@ -10,7 +10,8 @@
  * Security:
  * - Bind to the Docker bridge IP (e.g. BIND_HOST=172.17.0.1) or 127.0.0.1 so it is
  *   never exposed on public networks.
- * - Requires `Authorization: Bearer <CLI_BRIDGE_TOKEN>` on every completion call.
+ * - Requires `Authorization: Bearer <CLI_BRIDGE_TOKEN>` on every API call: it refuses
+ *   to start without the token, and answers 401 if it is ever created without one.
  * - Invokes binaries via execFile (no shell interpolation) in an isolated temp dir.
  */
 import { createServer } from 'node:http';
@@ -82,7 +83,7 @@ function readJson(req, maxBytes = 2 * 1024 * 1024) {
 }
 
 function tokenMatches(expected, actual) {
-  if (!expected) return true;
+  if (!expected) return false; // no token configured: nobody is let in
   const a = Buffer.from(String(expected));
   const b = Buffer.from(String(actual || ''));
   return a.length === b.length && timingSafeEqual(a, b);
@@ -218,13 +219,11 @@ export function createBridgeServer(overrides = {}) {
       });
     }
 
-    // Auth check for all API routes
-    if (config.token) {
-      const auth = String(req.headers.authorization || '');
-      const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
-      if (!tokenMatches(config.token, bearer)) {
-        return sendJson(res, 401, { error: { message: 'Unauthorized bridge token' } });
-      }
+    // Auth check for all API routes: fails closed when no token is configured.
+    const auth = String(req.headers.authorization || '');
+    const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+    if (!tokenMatches(config.token, bearer)) {
+      return sendJson(res, 401, { error: { message: 'Unauthorized bridge token' } });
     }
 
     if (req.method === 'GET' && path === '/claude/v1/models') {
@@ -353,15 +352,10 @@ export function createBridgeServer(overrides = {}) {
 
 export function checkBridgeExposure(config) {
   if (config.token) return { ok: true };
-  if (['0.0.0.0', '::', ''].includes(config.host)) {
-    return {
-      ok: false,
-      message: `Refusing to listen on ${config.host || 'all interfaces'} without CLI_BRIDGE_TOKEN: the bridge would run local CLIs for anyone who can reach it.`,
-    };
-  }
+  // Even on the Docker bridge, every container on the host could run the logged-in CLIs and spend the quota.
   return {
-    ok: true,
-    message: `CLI_BRIDGE_TOKEN is not set; the bridge accepts unauthenticated requests on ${config.host}. Set a token unless this interface is fully trusted.`,
+    ok: false,
+    message: `Refusing to listen on ${config.host || 'all interfaces'} without CLI_BRIDGE_TOKEN: the bridge would run local CLIs for anyone who can reach it.`,
   };
 }
 
@@ -373,7 +367,6 @@ if (isMain) {
     console.error(`[trail-cli-bridge] ${exposure.message}`);
     process.exit(1);
   }
-  if (exposure.message) console.warn(`[trail-cli-bridge] WARNING: ${exposure.message}`);
   const server = createBridgeServer(config);
   server.listen(config.port, config.host, () => {
     console.log(

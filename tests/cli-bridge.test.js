@@ -161,16 +161,34 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
 });
 
 describe('checkBridgeExposure', () => {
-  it('refuses all-interface binds without a token', () => {
-    assert.equal(checkBridgeExposure({ host: '0.0.0.0', token: '' }).ok, false);
-    assert.equal(checkBridgeExposure({ host: '::', token: '' }).ok, false);
-  });
-  it('warns but allows a specific interface without a token', () => {
-    const r = checkBridgeExposure({ host: '172.17.0.1', token: '' });
-    assert.equal(r.ok, true);
-    assert.ok(r.message);
+  it('refuses to start without a token on any interface', () => {
+    for (const host of ['0.0.0.0', '::', '', '172.17.0.1', '127.0.0.1']) {
+      const r = checkBridgeExposure({ host, token: '' });
+      assert.equal(r.ok, false, host);
+      assert.match(r.message, /without CLI_BRIDGE_TOKEN/);
+    }
   });
   it('is silent when a token is set', () => {
     assert.deepEqual(checkBridgeExposure({ host: '0.0.0.0', token: 'x' }), { ok: true });
+  });
+});
+
+describe('a bridge created without a token', () => {
+  it('fails closed: every API call is unauthorized, health still answers', async () => {
+    const server = createBridgeServer({ token: '', agyBin: '/mock/agy', claudeBin: '/mock/claude', runner: async () => 'should not run' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal((await fetch(`${base}/health`)).status, 200);
+      for (const [path, init] of [
+        ['/claude/v1/models', {}],
+        ['/agy/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"messages":[{"role":"user","content":"hi"}]}' }],
+      ]) {
+        assert.equal((await fetch(`${base}${path}`, init)).status, 401, path);
+        assert.equal((await fetch(`${base}${path}`, { ...init, headers: { ...(init.headers || {}), authorization: 'Bearer ' } })).status, 401, path);
+      }
+    } finally {
+      server.close();
+    }
   });
 });
