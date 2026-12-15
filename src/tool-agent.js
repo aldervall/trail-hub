@@ -169,8 +169,16 @@ export async function runToolAgent({
   let provider = null;
   let nudged = false;
 
-  for (let step = 1; step <= maxSteps; step += 1) {
-    const last = step === maxSteps || Date.now() > deadline - 30_000;
+  let toldFinal = false;
+  // One extra call is allowed past maxSteps, only for the "JSON only" retry below.
+  for (let step = 1; step <= maxSteps + (nudged ? 1 : 0); step += 1) {
+    const last = step >= maxSteps || Date.now() > deadline - 30_000;
+    // The final call has no tools. Say so, or a model mid-investigation answers
+    // with prose ("Let me read …") instead of its JSON verdict.
+    if (last && !toldFinal && toolCalls.length) {
+      toldFinal = true;
+      messages.push({ role: 'user', content: 'No more tool calls are possible. Give your final answer now from what you have read: the JSON object only.' });
+    }
     const stepLabel = task ? (maxSteps > 1 ? `${task} · step ${step}/${maxSteps}` : task) : '';
     const reply = await runWithLlmContext(
       { workspaceId: workspace?.id, workspaceSlug: workspace?.slug, ...llmContext, ...(stepLabel ? { task: stepLabel } : {}) },
@@ -221,7 +229,11 @@ export async function runToolAgent({
     try {
       return { output: parseJsonObject(reply.result), steps: step, toolCalls, provider };
     } catch (err) {
-      if (nudged || last) throw new Error(`Local model did not return JSON: ${err.message}`);
+      if (nudged) {
+        const said = String(reply.result || '').replace(/\s+/g, ' ').trim();
+        const tail = said ? `, ends "${said.slice(-80)}"` : reply.tool_calls?.length ? ', asked for a tool instead' : ', empty reply';
+        throw new Error(`Local model did not return JSON: ${err.message} (${said.length} chars${tail})`);
+      }
       nudged = true;
       messages.push({ role: 'assistant', content: reply.result || '' });
       messages.push({ role: 'user', content: 'Reply with the JSON object only, no prose.' });
