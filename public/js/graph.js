@@ -192,6 +192,11 @@ export class MemoryGraphView {
     this._idleSince = 0;
     this._drawMsAvg = 0;
     this._scaleCheckAt = 0;
+    this._staticCanvas = null;
+    this._staticCtx = null;
+    this._staticDirty = true;
+    this._staticBuiltAt = 0;
+    this._lastCamSig = '';
     this._cellsSettled = true;
     this._textWidthCache = new Map();
     this._dirty = true;
@@ -204,15 +209,17 @@ export class MemoryGraphView {
     this.startLoop();
   }
 
-  markDirty() {
+  markDirty(staticChanged = true) {
     this._dirty = true;
+    if (staticChanged) this._staticDirty = true;
   }
 
-  /** Pixel ratio for the canvas. TV: up to 2x when still (sharp), capped at 1x x adaptive scale in motion. */
+  /** Pixel ratio for the canvas. TV: capped at 1x on >=1200px (1.2x below) to stay under Mali GPU surface caps. */
   pixelRatio() {
     const device = window.devicePixelRatio || 1;
     if (!this.tvDisplay) return Math.min(device, 2);
-    return this.sharp ? Math.min(device, 2) : Math.min(device, 1) * this.renderScale;
+    const cap = this.width >= 1200 ? 1 : 1.2;
+    return Math.min(device, cap) * this.renderScale;
   }
 
   /** The TV tells the graph how tall its top bar really is (it wraps on narrow screens). */
@@ -263,7 +270,7 @@ export class MemoryGraphView {
   /** Width of the free-floating activity-log text along the right edge (0 on narrow screens). */
   get logColumnWidth() {
     if (!this.cellMode || this.width < 900) return 0;
-    return Math.round(Math.max(340, Math.min(460, this.width * 0.22)));
+    return Math.round(Math.max(420, Math.min(540, this.width * 0.29)));
   }
 
   computeCells() {
@@ -635,6 +642,7 @@ export class MemoryGraphView {
       const hit = this.nodes.find((n) => this.isVisible(n) && this.matchesSearch(n));
       if (hit) this.focusNode(hit.id);
     }
+    this.markDirty();
   }
 
   isVisible(n) {
@@ -1189,7 +1197,7 @@ export class MemoryGraphView {
       ? `${modelName(call.model, call.host, call.kind)} · ${call.task} · ${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}`
       : `${modelName(call.model, call.host, call.kind)} · ${call.task} · failed: ${String(call.error || 'error').slice(0, 60)}`;
     st.flash = { until: Date.now() + 4500, text, color: !call.ok ? '#f87171' : call.fallback ? '#fbbf24' : '#34d399' };
-    this.markDirty();
+    this.markDirty(false);
   }
 
   /** Replace everything with the calls the server says are running (on connect). */
@@ -1236,39 +1244,40 @@ export class MemoryGraphView {
       const inCell = this.cellMode && cl.cell;
       const maxW = inCell ? cl.cell.w - 40 : 460;
       ctx.save();
-      ctx.font = '600 12px system-ui, sans-serif';
+      ctx.font = `600 ${this.tvDisplay ? 13.5 : 12}px system-ui, sans-serif`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      const textW = Math.min(maxW - 26, ctx.measureText(text).width);
-      const w = textW + 26;
-      const h = 22;
+      const padLeft = this.tvDisplay ? 28 : 26;
+      const textW = Math.min(maxW - padLeft, ctx.measureText(text).width);
+      const w = textW + padLeft;
+      const h = this.tvDisplay ? 26 : 22;
       const x = inCell ? cl.cell.x + 20 : cl.cx - w / 2;
       // Outside the grid the chip sits under the project's lowest node, clear of the node labels.
-      let y = inCell ? cl.cell.y + 62 : cl.cy + 52;
+      let y = inCell ? cl.cell.y + (this.tvDisplay ? 64 : 62) : cl.cy + 52;
       if (!inCell) {
         let low = cl.cy;
         for (const n of this.nodes) if (n.workspaceId === wsId && Number.isFinite(n.y)) low = Math.max(low, n.y);
         y = low + 46;
       }
       ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(x, y, w, h, 11);
+      if (ctx.roundRect) ctx.roundRect(x, y, w, h, h / 2);
       else ctx.rect(x, y, w, h);
-      ctx.fillStyle = 'rgba(8, 17, 32, 0.88)';
+      ctx.fillStyle = this.tvDisplay ? 'rgba(8, 17, 32, 0.92)' : 'rgba(8, 17, 32, 0.88)';
       ctx.fill();
       ctx.strokeStyle = color;
-      ctx.globalAlpha = 0.7;
+      ctx.globalAlpha = 0.78;
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.globalAlpha = 1;
       const pulse = st.calls.size ? 0.55 + 0.45 * Math.sin(timeSec * 5) : 1;
       ctx.beginPath();
-      ctx.arc(x + 11, y + h / 2, 3.4, 0, Math.PI * 2);
+      ctx.arc(x + 12, y + h / 2, 3.6, 0, Math.PI * 2);
       ctx.fillStyle = color;
       ctx.globalAlpha = pulse;
       ctx.fill();
       ctx.globalAlpha = 1;
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillText(text, x + 21, y + h / 2 + 0.5, textW);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillText(text, x + 22, y + h / 2 + 0.5, textW);
       ctx.restore();
     }
   }
@@ -1307,28 +1316,29 @@ export class MemoryGraphView {
       const working = now - last < HOT_MS;
       const idle = now - last > ACTIVE_MS;
       if (idle) {
-        ctx.fillStyle = 'rgba(4, 8, 16, 0.45)';
+        ctx.fillStyle = this.tvDisplay ? 'rgba(4, 8, 16, 0.34)' : 'rgba(4, 8, 16, 0.45)';
         ctx.fillRect(x, y, w, h);
       }
       const c = counts.get(cl.id) || { mem: 0, repos: 0 };
       const pad = 20;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillStyle = idle ? 'rgba(241, 245, 249, 0.55)' : 'rgba(241, 245, 249, 0.95)';
-      ctx.font = `600 ${cl.id === this.hotWs ? 17 : 15}px system-ui, sans-serif`;
+      ctx.fillStyle = idle ? 'rgba(241, 245, 249, 0.68)' : 'rgba(241, 245, 249, 0.98)';
+      const titleSize = this.tvDisplay ? (cl.id === this.hotWs ? 18.5 : 16.5) : cl.id === this.hotWs ? 17 : 15;
+      ctx.font = `600 ${titleSize}px system-ui, sans-serif`;
       const name = String(cl.label || '');
       ctx.fillText(name, x + pad, y + 30);
       if (working) {
         const nameW = ctx.measureText(name).width;
         const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4);
         ctx.beginPath();
-        ctx.arc(x + pad + nameW + 10, y + 25, 3.2, 0, Math.PI * 2);
+        ctx.arc(x + pad + nameW + 10, y + 25, 3.4, 0, Math.PI * 2);
         ctx.fillStyle = `rgba(56, 189, 248, ${0.55 + pulse * 0.45})`;
         ctx.fill();
       }
-      ctx.font = '500 11px system-ui, sans-serif';
+      ctx.font = `500 ${this.tvDisplay ? 12 : 11}px system-ui, sans-serif`;
       if ('letterSpacing' in ctx) ctx.letterSpacing = '0.06em';
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
+      ctx.fillStyle = this.tvDisplay ? 'rgba(186, 204, 224, 0.86)' : 'rgba(148, 163, 184, 0.75)';
       const meta = `${c.mem} memories · ${c.repos} repo${c.repos === 1 ? '' : 's'} · ${relativeTime(last)}`.toUpperCase();
       ctx.fillText(meta, x + pad, y + 50, w - pad * 2);
       if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
@@ -1407,6 +1417,9 @@ export class MemoryGraphView {
 
   drawEdges(ctx, activeId, timeSec) {
     const nowEdgeMs = performance.now();
+    const staticGroups = new Map();
+    const dynamicEdges = [];
+
     for (const e of this.edges) {
       const a = e.sourceNode;
       const b = e.targetNode;
@@ -1418,6 +1431,45 @@ export class MemoryGraphView {
       const highlighted = Boolean(activeId && (e.source === activeId || e.target === activeId));
       const dimmed = Boolean(activeId && !highlighted && !liveEdge);
 
+      if (!liveEdge && !highlighted && !DIRECTIONAL_EDGES.has(e.type)) {
+        const key = `${dimmed ? 1 : 0}|${e.type}|${e.explicit ? 1 : 0}`;
+        let grp = staticGroups.get(key);
+        if (!grp) {
+          grp = {
+            alpha: dimmed ? 0.14 : 1,
+            strokeStyle: EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)',
+            lineWidth: e.explicit ? 1.5 : 1,
+            dashed: e.type === 'shared_file' || e.type === 'tagged',
+            items: [],
+          };
+          staticGroups.set(key, grp);
+        }
+        grp.items.push(e);
+      } else {
+        dynamicEdges.push({ e, a, b, pA, pB, liveEdge, highlighted, dimmed });
+      }
+    }
+
+    for (const grp of staticGroups.values()) {
+      ctx.globalAlpha = grp.alpha;
+      ctx.strokeStyle = grp.strokeStyle;
+      ctx.lineWidth = grp.lineWidth;
+      ctx.setLineDash(grp.dashed ? [4, 4] : []);
+      ctx.beginPath();
+      for (const e of grp.items) {
+        const a = e.sourceNode;
+        const b = e.targetNode;
+        const mx = (a.x + b.x) / 2 - (b.y - a.y) * e.curve;
+        const my = (a.y + b.y) / 2 + (b.x - a.x) * e.curve;
+        ctx.moveTo(a.x, a.y);
+        ctx.quadraticCurveTo(mx, my, b.x, b.y);
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
+
+    for (const { e, a, b, pA, pB, liveEdge, highlighted, dimmed } of dynamicEdges) {
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy) || 1;
@@ -1616,11 +1668,22 @@ export class MemoryGraphView {
 
       ctx.beginPath();
       ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-      const grad = ctx.createRadialGradient(n.x - r * 0.3, n.y - r * 0.3, 2, n.x, n.y, r);
-      grad.addColorStop(0, '#ff7b74');
-      grad.addColorStop(1, color);
-      ctx.fillStyle = grad;
-      ctx.fill();
+      if (this.tvDisplay) {
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(n.x - r * 0.28, n.y - r * 0.28, r * 0.42, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      } else {
+        const grad = ctx.createRadialGradient(n.x - r * 0.3, n.y - r * 0.3, 2, n.x, n.y, r);
+        grad.addColorStop(0, '#ff7b74');
+        grad.addColorStop(1, color);
+        ctx.fillStyle = grad;
+        ctx.fill();
+      }
       ctx.strokeStyle = '#07111b';
       ctx.lineWidth = 2;
       ctx.stroke();
@@ -1776,10 +1839,10 @@ export class MemoryGraphView {
       const label = n.label.length > maxChars ? `${n.label.slice(0, maxChars - 1)}…` : n.label;
       const fontSize = this.tvDisplay
         ? n.type === 'workspace'
-          ? 14
+          ? 15
           : livePulse
-            ? 13.5
-            : 12.5
+            ? 14.5
+            : 13.5
         : n.type === 'workspace'
           ? 12
           : 11;
@@ -1811,7 +1874,9 @@ export class MemoryGraphView {
       roundRectPath(ctx, bx, by, boxW, boxH, 6);
       ctx.fillStyle = isFocused
         ? 'rgba(15, 30, 48, 0.96)'
-        : 'rgba(7, 17, 27, 0.82)';
+        : this.tvDisplay
+          ? 'rgba(7, 17, 27, 0.9)'
+          : 'rgba(7, 17, 27, 0.82)';
       ctx.fill();
       ctx.strokeStyle = isFocused
         ? NODE_COLORS[n.type] || '#e5534b'
@@ -1819,31 +1884,17 @@ export class MemoryGraphView {
           ? livePulse.color
           : isMatch
             ? 'rgba(253, 224, 71, 0.7)'
-            : 'rgba(148, 179, 214, 0.22)';
+            : 'rgba(148, 179, 214, 0.28)';
       ctx.lineWidth = isFocused ? 1.3 : 1;
       ctx.stroke();
 
-      ctx.fillStyle = isFocused || isMatch || n.type === 'workspace' ? '#f8fbff' : '#d2e2f2';
+      ctx.fillStyle = isFocused || isMatch || n.type === 'workspace' ? '#f8fbff' : this.tvDisplay ? '#e2e8f0' : '#d2e2f2';
       ctx.fillText(label, pos.x, by + boxH / 2 + 0.5);
     }
   }
 
-  draw() {
-    const ctx = this.ctx;
-    const timeSec = performance.now() / 1000;
-    ctx.clearRect(0, 0, this.width, this.height);
-
+  drawStaticScene(ctx, activeId, neighborSet, timeSec) {
     this.drawBackdrop(ctx);
-
-    const activeId = this.hoveredId || this.selectedId;
-    const neighborSet = new Set();
-    if (activeId) {
-      neighborSet.add(activeId);
-      for (const e of this.edges) {
-        if (e.source === activeId) neighborSet.add(e.target);
-        if (e.target === activeId) neighborSet.add(e.source);
-      }
-    }
 
     ctx.save();
     ctx.translate(this.width / 2 + this.camera.x, this.height / 2 + this.camera.y);
@@ -1868,12 +1919,72 @@ export class MemoryGraphView {
     }
 
     if (this.cellMode) this.drawCellChrome(ctx, timeSec);
-    this.drawLlmActivity(ctx, timeSec);
-
     ctx.restore();
 
     // Draw crisp screen-space pill labels on top
     this.drawLabels(ctx, activeId, neighborSet);
+  }
+
+  draw(nowMs = performance.now()) {
+    const ctx = this.ctx;
+    const timeSec = nowMs / 1000;
+    ctx.clearRect(0, 0, this.width, this.height);
+
+    const activeId = this.hoveredId || this.selectedId;
+    const neighborSet = new Set();
+    if (activeId) {
+      neighborSet.add(activeId);
+      for (const e of this.edges) {
+        if (e.source === activeId) neighborSet.add(e.target);
+        if (e.target === activeId) neighborSet.add(e.source);
+      }
+    }
+
+    const useStaticCache =
+      this.tvDisplay &&
+      !this.isAnimating(nowMs) &&
+      !this.draggingNode &&
+      !this.panning &&
+      !this.hoveredId;
+
+    if (useStaticCache) {
+      const camSig = `${this.canvas.width}|${this.canvas.height}|${this.camera.x.toFixed(2)}|${this.camera.y.toFixed(2)}|${this.camera.zoom.toFixed(4)}|${activeId || ''}|${this.searchTerm}`;
+      if (
+        !this._staticCanvas ||
+        this._staticDirty ||
+        this._lastCamSig !== camSig ||
+        nowMs - this._staticBuiltAt > 15000
+      ) {
+        if (!this._staticCanvas) {
+          this._staticCanvas = document.createElement('canvas');
+          this._staticCtx = this._staticCanvas.getContext('2d');
+        }
+        if (this._staticCanvas.width !== this.canvas.width || this._staticCanvas.height !== this.canvas.height) {
+          this._staticCanvas.width = this.canvas.width;
+          this._staticCanvas.height = this.canvas.height;
+        }
+        const dpr = this.pixelRatio();
+        const sctx = this._staticCtx;
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.clearRect(0, 0, this._staticCanvas.width, this._staticCanvas.height);
+        sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        this.drawStaticScene(sctx, activeId, neighborSet, timeSec);
+        this._staticDirty = false;
+        this._staticBuiltAt = nowMs;
+        this._lastCamSig = camSig;
+      }
+      ctx.drawImage(this._staticCanvas, 0, 0, this.width, this.height);
+    } else {
+      this.drawStaticScene(ctx, activeId, neighborSet, timeSec);
+    }
+
+    if (this.llm.size) {
+      ctx.save();
+      ctx.translate(this.width / 2 + this.camera.x, this.height / 2 + this.camera.y);
+      ctx.scale(this.camera.zoom, this.camera.zoom);
+      this.drawLlmActivity(ctx, timeSec);
+      ctx.restore();
+    }
   }
 
   needsTvFrame(nowMs) {
@@ -1883,7 +1994,7 @@ export class MemoryGraphView {
       for (const [id, p] of this.nodePulses.entries()) {
         if (nowMs >= p.expiresAt) {
           this.nodePulses.delete(id);
-          this._dirty = true;
+          this.markDirty();
         }
       }
       if (this.nodePulses.size > 0 || this._dirty) return true;
@@ -1893,13 +2004,13 @@ export class MemoryGraphView {
       Math.abs(this.targetCamera.y - this.camera.y) > 0.2 ||
       Math.abs(this.targetCamera.zoom - this.camera.zoom) > 0.0015;
     if (camMoving) return true;
-    // A model call running now needs a live timer and a spinning ring (~10 frames/s).
+    // A model call running now needs a live timer and a spinning ring (~8 frames/s, blitted from static cache).
     for (const st of this.llm.values()) {
       if (st.calls.size) {
-        if (nowMs - this._lastDrawAt > 90) return true;
+        if (nowMs - this._lastDrawAt > 125) return true;
       } else if (st.flash) {
         if (Date.now() < st.flash.until) {
-          if (nowMs - this._lastDrawAt > 200) return true;
+          if (nowMs - this._lastDrawAt > 250) return true;
         } else {
           st.flash = null; // one last frame to erase the result chip
           return true;
@@ -1908,9 +2019,9 @@ export class MemoryGraphView {
     }
     if (this.cellMode) {
       if (!this._cellsSettled) return true;
-      // The "working" dot only needs a gentle pulse: ~5 frames/s, not 60.
+      // The "working" dot only needs a gentle pulse: ~2 frames/s when no LLM call is spinning.
       const now = Date.now();
-      if (nowMs - this._lastDrawAt > 200) {
+      if (nowMs - this._lastDrawAt > 500) {
         for (const t of this.activity.values()) if (now - t < HOT_MS) return true;
       }
       // Cells are placed directly; the force-layout energy does not apply here.
@@ -1932,17 +2043,15 @@ export class MemoryGraphView {
     return camMoving || this.livePackets.length > 0 || this.nodePulses.size > 0 || !this._cellsSettled;
   }
 
-  /** Keep animation smooth on weak TV hardware by trading a little sharpness for frame time. */
+  /** Keep animation smooth on weak TV hardware by trading a little sharpness only under heavy draw cost. */
   adaptRenderScale(drawMs, nowMs) {
     this._drawMsAvg = this._drawMsAvg ? this._drawMsAvg * 0.9 + drawMs * 0.1 : drawMs;
     if (nowMs < this._scaleCheckAt) return;
-    this._scaleCheckAt = nowMs + 2000;
-    if (this.sharp) return; // only motion frames teach the adaptive scale
-    let next = this.motionScale;
-    if (this._drawMsAvg > 20 && next > 0.6) next = Math.max(0.6, next - 0.15);
-    else if (this._drawMsAvg < 7 && next < 1) next = Math.min(1, next + 0.1);
-    if (next !== this.motionScale) {
-      this.motionScale = next;
+    this._scaleCheckAt = nowMs + 3000;
+    let next = this.renderScale;
+    if (this._drawMsAvg > 32 && next > 0.75) next = Math.max(0.75, next - 0.125);
+    else if (this._drawMsAvg < 10 && next < 1) next = Math.min(1, next + 0.125);
+    if (next !== this.renderScale) {
       this.renderScale = next;
       this.applyPixelRatio();
     }
@@ -1959,32 +2068,21 @@ export class MemoryGraphView {
       // TV boxes are slow: cap animation at ~30 frames/s and draw only when something changed.
       const tvReady = !this.tvDisplay || nowMs - this._lastDrawAt >= 31;
       const wantFrame = !this.tvDisplay || this.needsTvFrame(nowMs);
-      if (this.tvDisplay) {
-        // Real movement (not the slow "working" dot) decides between smooth and sharp.
-        if (wantFrame && this.isAnimating(nowMs)) {
-          this._idleSince = 0;
-          if (this.sharp) {
-            this.sharp = false;
-            this.renderScale = this.motionScale;
-            this.applyPixelRatio();
-          }
-        } else if (!this.sharp) {
-          // Still for 0.6 s: draw one crisp full-resolution frame and keep it.
-          if (!this._idleSince) this._idleSince = nowMs;
-          else if (nowMs - this._idleSince > 600) {
-            this.sharp = true;
-            this.applyPixelRatio();
-          }
-        }
-      }
       if (tvReady && (wantFrame || (this.tvDisplay && this._dirty))) {
         this._dirty = false;
         this._lastDrawAt = nowMs;
         this.stepPhysics();
+        const geometryChanged = Boolean(
+          this._staticDirty ||
+          this.isAnimating(nowMs) ||
+          this.draggingNode ||
+          this.panning ||
+          this.hoveredId,
+        );
         const t0 = performance.now();
-        this.draw();
+        this.draw(nowMs);
         if (this.tvDisplay) this.adaptRenderScale(performance.now() - t0, nowMs);
-        this.onFrame?.();
+        this.onFrame?.(geometryChanged);
       }
       this.rafId = requestAnimationFrame(tick);
     };
