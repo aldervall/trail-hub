@@ -512,6 +512,40 @@ describe('Continuous improvement with self-hosted local AI', () => {
       assert.ok(rows.every((r) => r.actor_name === 'Local AI' && r.user_id === null));
     });
 
+    it('gives each project its best-ranked task once, then moves on', async () => {
+      const rankWs = await makeWs('Rank Lab');
+      note(rankWs, 'Puma ranked note');
+      note(rankWs, 'Jaguar ranked note');
+      // Every other project had its memory check just now, so only Rank Lab is due.
+      const stamp = app.db.prepare(
+        `INSERT INTO project_ai_tasks (workspace_id, task, last_run_at) VALUES (?, 'memory', ?)
+         ON CONFLICT(workspace_id, task) DO UPDATE SET last_run_at = excluded.last_run_at`,
+      );
+      for (const w of app.db.prepare('SELECT id FROM workspaces WHERE id != ?').all(rankWs.id)) stamp.run(w.id, new Date().toISOString());
+      const events = [];
+      curationReply = () => ({ suggestions: [] });
+      const worker = createImprovementWorker(app.db, app.config, { fetchImpl, liveHub: { recordEvent: (e) => events.push(e) } });
+
+      const first = await worker.runOnce({ embeddings: false, ranked: true });
+      assert.deepEqual(first.errors, []);
+      assert.deepEqual(first.ranked.ran, [{ workspace: rankWs.slug, task: 'memory', repo: '' }]);
+      const plan = events.find((e) => e.tool === 'ai_plan');
+      assert.equal(plan.workspaceId, rankWs.id);
+      assert.equal(plan.meta.intent, 'Planning');
+      assert.equal(plan.meta.chosen, 'Improving memory');
+      assert.match(plan.summary, /^Improving memory — 2 notes new or changed$/);
+      assert.ok(events.some((e) => e.tool === 'ai_improvement_done' && e.workspaceId === rankWs.id));
+
+      // Up next: the check just ran, so nothing is due for Rank Lab now.
+      const row = worker.status().queue.find((q) => q.slug === rankWs.slug);
+      assert.equal(row.task, 'memory');
+      assert.equal(row.rank, null);
+      assert.match(row.why, /^checked/);
+
+      const second = await worker.runOnce({ embeddings: false, ranked: true });
+      assert.deepEqual(second.ranked.ran, []);
+    });
+
     it('keeps big projects inside the prompt budget and never rewrites a note it only saw part of', async () => {
       const big = await makeWs('Budget Lab');
       const long = note(big, 'Long frigate note', { body: `Frigate go2rtc restart notes. ${'Camera detail sentence. '.repeat(400)}` });

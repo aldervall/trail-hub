@@ -101,8 +101,26 @@ function renderAiStats(data) {
   el.hidden = false;
 }
 
+/** "Up next": each project's best-ranked task, numbered, the one being worked on lit. */
+function renderQueue(worker) {
+  const el = $('tvQueue');
+  const rows = (worker?.queue || []).filter((q) => q.rank).slice(0, 5);
+  if (!rows.length) {
+    el.hidden = true;
+    return;
+  }
+  const busy = worker.current?.workspaceSlug || '';
+  $('tvQueueList').innerHTML = rows
+    .map(
+      (q) => `<li class="${q.slug === busy ? 'now' : ''}"><span class="n">${q.rank}</span><span class="what">${intentHtml(q.intent)} · ${esc(q.workspace)}</span><span class="why">${esc(q.why)}</span></li>`,
+    )
+    .join('');
+  el.hidden = false;
+}
+
 function renderAiPanel(data) {
   renderAiStats(data);
+  renderQueue(data?.worker);
   syncTopInset();
   pinLogBottom({ snapFlows: true });
 }
@@ -317,6 +335,7 @@ function clockTime(iso) {
 /** Intents group by colour: memory work, code work, GitHub changes, failures. */
 function intentFamily(intent) {
   if (/fail/i.test(intent)) return 'fail';
+  if (/^Planning/.test(intent)) return 'plan';
   if (/issue|PR$|^Creating PR|^Merging PR|person/i.test(intent) && !/^Reviewing|^Learning/.test(intent)) return 'change';
   if (/memor/i.test(intent)) return 'memory';
   return 'code';
