@@ -104,31 +104,6 @@ function renderAiStats(data) {
 function renderAiPanel(data) {
   renderAiStats(data);
   syncTopInset();
-  const el = $('tvLogStatus');
-  if (!data || (!data.enabled?.embeddings && !data.enabled?.curation)) {
-    el.textContent = '';
-    return;
-  }
-  const w = data.worker || {};
-  const working = Boolean(w.running || w.current);
-  const failing = !working && Number(w.consecutiveFailures || 0) > 0;
-  const model = modelName(w.lastProvider?.model || data.models?.chat);
-  const phase = {
-    embedding: 'indexing memory in',
-    linking: 'improving memory in',
-    curating: 'improving memory in',
-    reviewing: 'reviewing PRs in',
-    sweeping: 'improving GitHub code in',
-  }[w.current?.phase] || 'working on';
-  const now = working
-    ? `${phase} ${w.current?.workspace || 'projects'}`
-    : failing
-      ? `retrying ${formatUntil(w.nextRunAt)}`
-      : `idle · next pass ${formatUntil(w.nextRunAt) || 'soon'}`;
-  const pending = data.suggestions?.pending ? ` · ${data.suggestions.pending} to review` : '';
-  el.classList.toggle('working', working);
-  el.classList.toggle('failing', failing);
-  el.textContent = `LOCAL AI · ${model} · ${now}${pending}`;
   pinLogBottom({ snapFlows: true });
 }
 
@@ -697,18 +672,16 @@ function renderLlmPill() {
   syncTopInset();
 }
 
-/** Stage and cells start right under the top bar and between the side panels. */
+/** Stage and cells start right under the top bar and clear of the left repo column. */
 function syncTopInset() {
   const bar = document.querySelector('.tv-topbar');
   if (!bar) return;
   const bottom = Math.round(bar.getBoundingClientRect().bottom + 6);
   document.documentElement.style.setProperty('--tv-top', `${bottom}px`);
   const reposRect = document.querySelector('.tv-repos-pane')?.getBoundingClientRect();
-  const logRect = $('tvLog')?.getBoundingClientRect();
   const stacked = window.innerWidth <= 760;
   const left = !stacked && reposRect?.width ? Math.round(reposRect.right + 12) : 0;
-  const right = !stacked && logRect?.width ? Math.round(window.innerWidth - logRect.left + 12) : 0;
-  if (state.graphView?.setTopInset) state.graphView.setTopInset(bottom, left, right);
+  if (state.graphView?.setTopInset) state.graphView.setTopInset(bottom, left, 0);
 }
 
 function placeLog() {

@@ -453,7 +453,7 @@ a:focus-visible {
   text-align: right;
 }
 
-/* ---------------- THREE-ZONE TV STAGE (Repos left, Constellation center, Streamed Log right) ---------------- */
+/* ---------------- TWO-ZONE TV STAGE (Repos left, Constellation center+right, frameless corner log) ---------------- */
 .tv-stage {
   position: absolute;
   top: var(--tv-top, 54px);
@@ -462,7 +462,7 @@ a:focus-visible {
   bottom: max(22px, 4vh);
   z-index: 8;
   display: grid;
-  grid-template-columns: clamp(260px, 23vw, 340px) minmax(0, 1fr) clamp(340px, 30vw, 480px);
+  grid-template-columns: clamp(260px, 23vw, 340px) minmax(0, 1fr);
   gap: 16px;
   min-height: 0;
   pointer-events: none;
@@ -479,42 +479,31 @@ a:focus-visible {
 .tv-repos-pane::-webkit-scrollbar { display: none; }
 
 .tv-log {
-  grid-column: 3;
-  position: relative;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: clamp(300px, 32vw, 480px);
+  max-height: 62%;
   min-width: 0;
   min-height: 0;
-  padding: 16px 20px 12px;
-  border-radius: 14px;
-  background: rgba(6, 12, 24, 0.78);
-  border: 1px solid rgba(148, 179, 214, 0.18);
-  box-shadow: 0 16px 42px rgba(2, 5, 11, 0.55);
+  padding: 12px 6px 4px 20px;
   contain: layout style paint;
-  pointer-events: auto;
+  pointer-events: none;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   overflow: hidden;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.48;
   color: rgba(241, 245, 249, 0.85);
   font-style: italic;
-  text-shadow: 0 1px 4px rgba(2, 5, 11, 0.9);
+  text-shadow: 0 1px 6px rgba(2, 5, 11, 0.96);
+  opacity: 0.5;
+  transition: opacity 350ms ease;
 }
 
-.tv-log-status {
-  /* It clips its own text, so a full log would squeeze it to nothing; the oldest lines go instead. */
-  flex: 0 0 auto;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(148, 179, 214, 0.14);
-  font-style: normal;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: rgba(196, 181, 253, 0.78);
-  white-space: normal;
-  line-height: 1.45;
+.tv-log.has-live {
+  opacity: 1;
 }
 
 .tv-log-status.working { color: rgba(221, 214, 254, 0.92); }
@@ -648,7 +637,7 @@ a:focus-visible {
 
 @media (max-width: 1050px) {
   .tv-stage {
-    grid-template-columns: clamp(230px, 27vw, 280px) minmax(0, 1fr) clamp(280px, 34vw, 360px);
+    grid-template-columns: clamp(230px, 27vw, 280px) minmax(0, 1fr);
     gap: 12px;
   }
 }
@@ -658,7 +647,11 @@ a:focus-visible {
     grid-template-columns: 1fr;
     grid-template-rows: auto minmax(0, 1fr);
   }
-  .tv-log { grid-column: 1; }
+  .tv-log {
+    position: relative;
+    width: 100%;
+    max-height: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
