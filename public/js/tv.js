@@ -434,6 +434,17 @@ function liveFeed(stream, text, length) {
   stream.length = length;
 }
 
+/**
+ * Keep the newest text in view. Boxes with hidden overflow are scrolled to their
+ * end: Chrome keeps bottom-aligned content that overflows a clipping box at its
+ * top ("safe" alignment), so CSS alone would cut off the newest words.
+ */
+function pinLogBottom() {
+  const log = $('tvLog');
+  log.scrollTop = log.scrollHeight;
+  for (const entry of live.values()) for (const flow of entry.el.querySelectorAll('.flow')) flow.scrollTop = flow.scrollHeight;
+}
+
 function liveTypeFrame() {
   typing = 0;
   let more = false;
@@ -452,6 +463,7 @@ function liveTypeFrame() {
       }
     }
   }
+  pinLogBottom();
   if (more) typing = requestAnimationFrame(liveTypeFrame);
 }
 
@@ -525,6 +537,7 @@ function renderLog() {
   const running = [...live.values()].slice(-2);
   for (const entry of running) $('tvLogLines').append(entry.el);
   for (const entry of live.values()) if (!running.includes(entry)) entry.el.remove();
+  pinLogBottom();
 }
 
 /** Top bar: is the model busy right now, and how fast was the last answer. */

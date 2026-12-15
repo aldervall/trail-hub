@@ -415,7 +415,10 @@ a:focus-visible {
   /* Own compositor layer: the canvas below repaints without re-rasterizing this text. */
   will-change: transform;
   right: 26px;
-  bottom: 18px;
+  /* Clear of the screen edge: TVs crop a few percent (overscan), which would cut the newest row. */
+  bottom: max(18px, 4vh);
+  /* Never taller than the space under the top bar; the oldest lines leave at the top. */
+  max-height: calc(100% - 110px);
   z-index: 9;
   width: min(680px, 38vw);
   pointer-events: none;
@@ -427,6 +430,8 @@ a:focus-visible {
 }
 
 .tv-log-status {
+  /* It clips its own text, so a full log would squeeze it to nothing; the oldest lines go instead. */
+  flex-shrink: 0;
   margin-top: 10px;
   font-style: normal;
   font-size: 10.5px;
@@ -443,6 +448,7 @@ a:focus-visible {
 .tv-log-status.failing { color: rgba(252, 165, 165, 0.7); }
 
 .tv-log-lines {
+  flex-shrink: 0;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -453,7 +459,7 @@ a:focus-visible {
   /* Half the free height, anchored to the bottom-right. */
   top: auto;
   height: calc((100% - 90px) / 2);
-  bottom: 18px;
+  bottom: max(18px, 4vh);
   right: 0;
   padding: 10px 26px 0 22px;
   justify-content: flex-start;
