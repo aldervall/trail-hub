@@ -112,7 +112,7 @@ function renderQueue(worker) {
   const busy = worker.current?.workspaceSlug || '';
   $('tvQueueList').innerHTML = rows
     .map(
-      (q) => `<li class="${q.slug === busy ? 'now' : ''}"><span class="n">${q.rank}</span><span class="what">${intentHtml(q.intent)} · ${esc(q.workspace)}</span><span class="why">${esc(q.why)}</span></li>`,
+      (q) => `<li class="${[q.slug === busy ? 'now' : '', q.star ? 'asked' : ''].join(' ').trim()}"><span class="n">${q.star ? '★' : q.rank}</span><span class="what">${intentHtml(q.intent)} · ${esc(q.workspace)}</span><span class="why">${esc(q.why)}</span></li>`,
     )
     .join('');
   el.hidden = false;

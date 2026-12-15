@@ -892,6 +892,103 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     return { reviewed, workspaces: rows.length, errors };
   }
 
+  // "@AI-vall" requests from the repo team: they go before every ranked task.
+  const openRequests = () =>
+    db
+      .prepare(
+        `SELECT r.*, w.slug, w.name FROM ai_requests r JOIN workspaces w ON w.id = r.workspace_id
+          WHERE r.status IN ('queued', 'working') ORDER BY r.created_at`,
+      )
+      .all();
+  const setRequest = (id, status, url = '') =>
+    db.prepare('UPDATE ai_requests SET status = ?, result_url = ?, updated_at = ? WHERE id = ?').run(status, url, new Date().toISOString(), id);
+
+  /** Runs every open request, oldest first. Stops quietly if the local AI is switched off. */
+  async function runRequests() {
+    const errors = [];
+    const ran = [];
+    if (!reviewer) return { ran, errors };
+    for (const req of openRequests()) {
+      const ws = { id: req.workspace_id, slug: req.slug, name: req.name };
+      stats.current = { workspace: ws.name, workspaceSlug: ws.slug, phase: 'request', task: 'request', since: new Date().toISOString() };
+      setRequest(req.id, 'working');
+      try {
+        const r = await reviewer.runRequest(ws, req);
+        setRequest(req.id, r.status, r.url);
+        ran.push({ workspace: ws.slug, task: 'request', repo: req.repo, number: req.number, status: r.status });
+      } catch (err) {
+        if (err instanceof LocalAiOffError || err?.name === 'LocalAiOffError') {
+          setRequest(req.id, 'queued');
+          break;
+        }
+        setRequest(req.id, 'failed');
+        errors.push(`${ws.slug}/${req.repo}#${req.number}: ${errorText(err)}`);
+      }
+    }
+    return { ran, errors };
+  }
+
+  /**
+   * "@AI-vall …" from the repo team on an issue or PR (webhook). Stores the request,
+   * answers with 👀 at once and starts on it if the worker is idle.
+   */
+  async function summon({ repo, number, pull = false, request = '', by = '', commentId = '' }) {
+    if (!reviewer || !repo || !Number(number)) return 0;
+    const rows = db.prepare('SELECT workspace_id, installation_id FROM github_repos WHERE full_name = ? AND enabled = 1').all(repo);
+    if (!rows.length) return 0;
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      const open = db
+        .prepare("SELECT id FROM ai_requests WHERE workspace_id = ? AND repo = ? AND number = ? AND status IN ('queued', 'working')")
+        .get(row.workspace_id, repo, Number(number));
+      if (open) {
+        db.prepare('UPDATE ai_requests SET request = ?, requested_by = ?, comment_id = ?, updated_at = ? WHERE id = ?').run(request, by, String(commentId || ''), now, open.id);
+      } else {
+        db.prepare(
+          `INSERT INTO ai_requests (id, workspace_id, repo, number, kind, request, requested_by, comment_id, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        ).run(randomUUID(), row.workspace_id, repo, Number(number), pull ? 'pull' : 'issue', request, by, String(commentId || ''), now, now);
+      }
+      const ws = db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(row.workspace_id);
+      if (ws) {
+        publish(ws, 'ai_request', `@${by || 'someone'} asked AI-vall on ${repo}#${number}`, {
+          nodeIds: memNodes(ws),
+          meta: { repo, number: Number(number), by, pull: Boolean(pull) },
+        });
+      }
+    }
+    const gh = reviewer.client;
+    await gh?.addReaction?.(rows[0].installation_id, repo, { number: Number(number), commentId }).catch(() => {});
+    if (!running && !stopped && !allTargetsOff(config)) {
+      setImmediate(() => runOnce({ embeddings: false, curation: false, github: false, requestsOnly: true }).catch(() => {}));
+    }
+    stats.queue = withRequests(stats.queue);
+    return rows.length;
+  }
+
+  /** The up-next list with open requests on top and the ranked rows numbered after them. */
+  function withRequests(rows) {
+    const asked = requestRows();
+    let rank = 0;
+    for (const row of asked) row.rank = ++rank;
+    return asked.concat(rows.filter((q) => q.task !== 'request').map((q) => ({ ...q, rank: q.rank ? ++rank : null })));
+  }
+
+  /** Up-next rows for open requests: always first, marked with a star on screen. */
+  const requestRows = () =>
+    openRequests().map((r) => ({
+      rank: 0,
+      star: true,
+      workspace: r.name,
+      slug: r.slug,
+      task: 'request',
+      repo: r.repo,
+      intent: r.kind === 'pull' ? TASK.change : TASK.fix,
+      why: `asked by @${r.requested_by || 'the team'} on #${r.number}`,
+      score: 1000,
+      next: [],
+    }));
+
   /**
    * Ranks every project's tasks (src/ai-priority.js). `memory` / `github` say which
    * kinds are due this pass. Returns projects best first, each with its ranked tasks.
@@ -918,20 +1015,22 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
   /** What the TV and the Local AI page show as "Up next": one row per project, best first. */
   function setQueue(ranked) {
     let rank = 0;
-    stats.queue = ranked
+    stats.queue = withRequests(ranked
       .filter((p) => p.ranked.length)
       .map((p) => {
         const [top, ...rest] = p.ranked;
         const row = (c) => ({ task: c.task, repo: c.repo, intent: c.intent, why: c.why, score: c.score });
         return { rank: top.score ? (rank += 1) : null, workspace: p.ws.name, slug: p.ws.slug, ...row(top), next: rest.map(row) };
-      });
+      }));
     stats.queueAt = new Date().toISOString();
   }
 
   /** The scheduled pass: each project gets its single best task, best project first. */
   async function rankedPass(due) {
-    const errors = [];
-    const ran = [];
+    // People asked for these: before anything ranked.
+    const asked = due.github ? await runRequests() : { ran: [], errors: [] };
+    const errors = [...asked.errors];
+    const ran = [...asked.ran];
     const ranked = await rankAll(due);
     setQueue(ranked);
     for (const { ws, ranked: tasks } of ranked) {
@@ -989,7 +1088,12 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       let curation;
       let github;
       let ranked = null;
-      if (options.ranked) {
+      if (options.requestsOnly) {
+        ranked = chatOff ? off : await runRequests();
+        curation = { skipped: true, errors: [] };
+        github = { skipped: true, errors: [] };
+        stats.queue = withRequests(stats.queue);
+      } else if (options.ranked) {
         // Scheduled: people's PRs first, then each project's best-ranked task.
         const due = { memory: options.curation !== false, github: options.github !== false };
         github = !due.github ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: ['reviews'] });
@@ -1027,6 +1131,10 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       running = false;
       // A pull request that arrived during this pass must not wait for the next scheduled one.
       if (reviewer?.pending() && !options.githubPhases) reviewQueued();
+      // An "@AI-vall" request that came in while this pass ran is done now, not at the next pass.
+      else if (!options.requestsOnly && !stopped && !allTargetsOff(config) && openRequests().some((r) => r.status === 'queued')) {
+        setImmediate(() => runOnce({ embeddings: false, curation: false, github: false, requestsOnly: true }).catch(() => {}));
+      }
     }
   }
 
@@ -1165,5 +1273,5 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     return n;
   }
 
-  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, reschedule, reviewer, status };
+  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, summon, reschedule, reviewer, status };
 }

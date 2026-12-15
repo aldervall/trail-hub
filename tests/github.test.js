@@ -11,6 +11,8 @@ import { clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, 
 import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
 import { onLlmEvent } from '../src/llm-trace.js';
+import { createImprovementWorker } from '../src/curation.js';
+import { summonFrom } from '../src/integrations-api.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -29,6 +31,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
   const prs = [];
   const refs = [];
   const writes = [];
+  const reactions = [];
   const comments = [];
   let fixIssuesOpen = false;
   let sweepCleanup = false;
@@ -87,6 +90,14 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
   };
 
   const findingsFor = (text) => {
+    if (text.includes('You change an open pull request')) {
+      return {
+        summary: 'Bound the id as asked.',
+        can_fix: true,
+        confidence: 0.95,
+        patches: [{ path: 'src/db.js', content: 'const q = "SELECT * FROM t WHERE id=?";\ndb.exec(q, [id]);\n', explanation: 'Bind the id.' }],
+      };
+    }
     if (text.includes('You fix GitHub issues')) {
       if (text.includes('#13')) {
         return {
@@ -169,6 +180,13 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       merges.push({ number: Number(mergeMatch[1]), ...JSON.parse(init.body) });
       return json({ merged: true });
     }
+    const reactionMatch = path.match(/^\/repos\/acme\/widget\/issues\/(?:comments\/(\d+)|(\d+))\/reactions$/);
+    if (reactionMatch && method === 'POST') {
+      reactions.push({ commentId: reactionMatch[1] || '', number: Number(reactionMatch[2] || 0), ...JSON.parse(init.body) });
+      return json({ id: 1, content: 'eyes' });
+    }
+    const pullFilesMatch = path.match(/^\/repos\/acme\/widget\/pulls\/(\d+)\/files/);
+    if (pullFilesMatch && pulls.has(Number(pullFilesMatch[1]))) return json([{ filename: 'src/db.js', patch: '@@ -1 +1 @@\n-a\n+b' }]);
     const checkMatch = path.match(/^\/repos\/acme\/widget\/commits\/([^/]+)\/(check-runs|status)/);
     if (checkMatch) {
       const state = ci.get(checkMatch[1]) || { runs: [], statuses: [] };
@@ -782,5 +800,93 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.ok(Array.isArray(row.next));
     const status = await (await fetch(`${base}/api/v1/ai/status`, { headers: { cookie } })).json();
     assert.ok(status.worker.queue.some((q) => q.slug === ws.slug));
+  });
+
+  describe('@AI-vall requests', () => {
+    const hook = async (event, payload) => {
+      const body = JSON.stringify({ installation: { id: 123 }, repository: { full_name: 'acme/widget' }, ...payload });
+      const sig = `sha256=${createHmac('sha256', 'whsec-test').update(body).digest('hex')}`;
+      return fetch(`${base}/api/github/webhook`, { method: 'POST', headers: { 'x-github-event': event, 'x-hub-signature-256': sig }, body });
+    };
+    const comment = (number, text, { association = 'OWNER', login = 'niklas', type = 'User', pull = false, id = 501 } = {}) => ({
+      action: 'created',
+      issue: { number, ...(pull ? { pull_request: { url: 'x' } } : {}) },
+      comment: { id, body: text, author_association: association, user: { login, type } },
+    });
+    const settled = async (number) => {
+      for (let i = 0; i < 200; i += 1) {
+        const row = app.db.prepare('SELECT * FROM ai_requests WHERE repo = ? AND number = ? ORDER BY created_at DESC').get('acme/widget', number);
+        if (row && !['queued', 'working'].includes(row.status)) return row;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`request #${number} never finished`);
+    };
+
+    it('only listens to the repo team, never to bots or strangers', async () => {
+      const config = { github: { summon: '@AI-vall', appSlug: 'trail-local-ai' } };
+      assert.ok(summonFrom(config, 'issue_comment', { ...comment(5, 'hey @ai-vall can you look?'), repository: { full_name: 'a/b' } }));
+      assert.ok(summonFrom(config, 'issue_comment', { ...comment(5, '@trail-local-ai[bot] please'), repository: { full_name: 'a/b' } }));
+      assert.equal(summonFrom(config, 'issue_comment', { ...comment(5, 'mail@AI-vall.se or @AI-valley'), repository: { full_name: 'a/b' } }), null);
+      assert.equal(summonFrom(config, 'issue_comment', { ...comment(5, '@AI-vall', { association: 'NONE' }), repository: { full_name: 'a/b' } }), null);
+      assert.equal(summonFrom(config, 'issue_comment', { ...comment(5, '@AI-vall', { type: 'Bot', login: 'x[bot]' }), repository: { full_name: 'a/b' } }), null);
+      const stranger = await hook('issue_comment', comment(12, '@AI-vall fix this now', { association: 'NONE' }));
+      assert.equal(stranger.status, 200);
+      assert.equal(app.db.prepare('SELECT COUNT(*) AS c FROM ai_requests').get().c, 0);
+    });
+
+    it('puts a request first in up next and answers with eyes at once', async () => {
+      const seen = [];
+      const worker = createImprovementWorker(app.db, app.config, {
+        fetchImpl,
+        githubClient: { addReaction: async (i, repo, target) => seen.push({ repo, ...target }) },
+      });
+      assert.equal(await worker.summon({ repo: 'acme/widget', number: 77, request: '@AI-vall look at this', by: 'niklas', commentId: '9' }), 1);
+      const [first] = worker.status().queue;
+      assert.deepEqual([first.rank, first.star, first.intent, first.why], [1, true, 'Solving GitHub issue', 'asked by @niklas on #77']);
+      assert.deepEqual(seen, [{ repo: 'acme/widget', number: 77, commentId: '9' }]);
+      app.db.prepare('DELETE FROM ai_requests WHERE number = 77').run();
+    });
+
+    it('solves an issue it is asked to at once, past the daily limit, with the request in the prompt', async () => {
+      fixIssuesOpen = true;
+      const prsBefore = prs.length;
+      // The daily limit is used up: only a request may still open a fix PR.
+      for (let i = 0; i < 3; i += 1) {
+        app.db
+          .prepare(
+            "INSERT INTO github_findings (id, workspace_id, repo, kind, ref, status, source_hash, created_at, updated_at) VALUES (?, ?, 'acme/widget', 'issue_fix', 'x', 'posted', ?, ?, ?)",
+          )
+          .run(`limit-${i}`, ws.id, `limit-hash-${i}`, new Date().toISOString(), new Date().toISOString());
+      }
+      const res = await hook('issue_comment', comment(12, '@AI-vall please bind the id as a parameter', { id: 601 }));
+      assert.equal(res.status, 202);
+      assert.equal((await res.json()).queued, 1);
+      const row = await settled(12);
+      assert.equal(row.status, 'done');
+      assert.equal(row.requested_by, 'niklas');
+      assert.ok(reactions.some((r) => r.commentId === '601' && r.content === 'eyes'));
+      assert.equal(prs.length, prsBefore + 1);
+      assert.match(prs.at(-1).body, /Fixes #12/);
+      assert.ok(chats.some((c) => c.messages.some((m) => String(m.content).includes('Request from @niklas: @AI-vall please bind the id'))));
+    });
+
+    it('pushes a requested change to its own PR, and only suggests it on a person\'s PR', async () => {
+      pulls.set(30, { number: 30, state: 'open', title: 'Fix #12', body: '', head: { ref: 'trail-local-ai/issue-12-abc', sha: 'h30', repo: { full_name: 'acme/widget' } }, html_url: 'https://github.test/acme/widget/pull/30' });
+      pulls.set(31, { number: 31, state: 'open', title: 'Feature', body: '', head: { ref: 'feature/x', sha: 'h31', repo: { full_name: 'acme/widget' } }, html_url: 'https://github.test/acme/widget/pull/31' });
+      const writesBefore = writes.length;
+      await hook('issue_comment', comment(30, '@AI-vall bind the id here too', { pull: true, id: 701 }));
+      const own = await settled(30);
+      assert.equal(own.kind, 'pull');
+      assert.equal(own.status, 'done');
+      assert.equal(writes.length, writesBefore + 1);
+      assert.equal(writes.at(-1).branch, 'trail-local-ai/issue-12-abc');
+      assert.match(prComments.filter((c) => c.number === 30).at(-1).body, /pushed the change/);
+
+      await hook('issue_comment', comment(31, '@AI-vall bind the id here too', { pull: true, id: 702 }));
+      const theirs = await settled(31);
+      assert.equal(theirs.status, 'done');
+      assert.equal(writes.length, writesBefore + 1, 'never pushes to a branch it did not open');
+      assert.match(prComments.filter((c) => c.number === 31).at(-1).body, /```diff/);
+    });
   });
 });

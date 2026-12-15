@@ -160,6 +160,14 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       as(installationId, 'POST', `${repoPath(fullName)}/issues/${number}/assignees`, { body: { assignees: [login] } }),
     createIssueComment: (installationId, fullName, number, body) =>
       as(installationId, 'POST', `${repoPath(fullName)}/issues/${number}/comments`, { body: { body } }),
+    /** 👀 on the issue itself, or on one of its comments. */
+    addReaction: (installationId, fullName, { number, commentId = '', content = 'eyes' }) =>
+      as(
+        installationId,
+        'POST',
+        commentId ? `${repoPath(fullName)}/issues/comments/${commentId}/reactions` : `${repoPath(fullName)}/issues/${number}/reactions`,
+        { body: { content } },
+      ),
 
     // Fix flow: read the base ref, branch from it, write files to that branch
     // only, then open a PR. No method here can force-push or target the base.
