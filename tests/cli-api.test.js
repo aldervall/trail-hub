@@ -127,6 +127,28 @@ describe('Trail CLI API (/api/cli)', () => {
     assert.equal((await call('POST', '/api/cli/repos', { key: 'small-hours', name: 'small-hours' }, auth)).status, 200);
   });
 
+  it('never revives a merged memory from an unchanged file, and keeps one copy per file whatever the repo tag', async () => {
+    const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
+    const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
+    const auth = { authorization: `Bearer ${token}` };
+    const note = { path: '.trail/learnings/merge-me.md', title: 'Merge me', body: 'A note the memory check will merge.', hash: 'm1', author: 'n' };
+    const push = (repo, learnings) => call('PUT', '/api/cli/learnings', { repo, learnings }, auth);
+    assert.equal((await push({ key: 'github.com/x/small-hours', name: 'small-hours' }, [note])).json.added, 1);
+    // The same file under another spelling of the project's repo is the same memory, not a second copy.
+    const again = await push({ key: 'small-hours', name: 'small-hours' }, [note]);
+    assert.equal(again.json.added, 0);
+    const copies = () => app.db.prepare("SELECT id, status FROM learnings WHERE cli_path = '.trail/learnings/merge-me.md'").all();
+    assert.equal(copies().length, 1);
+
+    // A memory check merges it away; the next sync of the unchanged file leaves it merged.
+    app.db.prepare("UPDATE learnings SET status = 'superseded' WHERE id = ?").run(copies()[0].id);
+    assert.equal((await push({ key: 'github.com/x/small-hours', name: 'small-hours' }, [note])).json.updated, 0);
+    assert.equal(copies()[0].status, 'superseded');
+    // An edited file is news: it comes back.
+    assert.equal((await push({ key: 'github.com/x/small-hours', name: 'small-hours' }, [{ ...note, body: 'Edited.', hash: 'm2' }])).json.updated, 1);
+    assert.equal(copies()[0].status, 'active');
+  });
+
   it('lists CLI devices with kind and IP, and renames them', async () => {
     const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
     const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;

@@ -160,8 +160,9 @@ function upsertLearnings(db, ws, user, body) {
   const refused = ensureRepo(db, ws.id, repo, displayName);
   if (refused) return { status: 409, body: { error: refused } };
 
+  // One memory place per project: a file is the same memory whatever repo tag an older sync gave it.
   const find = db.prepare(
-    'SELECT id, cli_hash, status FROM learnings WHERE workspace_id = ? AND repo = ? AND cli_path = ?',
+    "SELECT id, cli_hash, status FROM learnings WHERE workspace_id = ? AND cli_path = ? ORDER BY (status = 'active') DESC, updated_at DESC LIMIT 1",
   );
   const insert = db.prepare(
     `INSERT INTO learnings (
@@ -188,19 +189,21 @@ function upsertLearnings(db, ws, user, body) {
       const hash = String(l.hash || sha(text));
       const author = String(l.author || displayName).slice(0, 200);
       const ts = nowIso();
-      const row = find.get(ws.id, repo.key, path);
+      const row = find.get(ws.id, path);
       if (!row) {
         insert.run(randomUUID(), ws.id, kind, title, '', text, repo.key, files, user.id, author, ts, ts, path, hash);
         added += 1;
-      } else if (row.cli_hash !== hash || row.status !== 'active') {
+      } else if (row.cli_hash !== hash) {
+        // Only a changed file updates (and revives) a memory. An unchanged file never undoes a
+        // memory check's merge or archive, or the same merge would repeat after every sync.
         update.run(kind, title, text, files, author, ts, hash, row.id);
         updated += 1;
       }
     }
     for (const path of Array.isArray(body.removed) ? body.removed : []) {
       db.prepare(
-        "UPDATE learnings SET status = 'archived', updated_at = ? WHERE workspace_id = ? AND repo = ? AND cli_path = ? AND status = 'active'",
-      ).run(nowIso(), ws.id, repo.key, String(path));
+        "UPDATE learnings SET status = 'archived', updated_at = ? WHERE workspace_id = ? AND cli_path = ? AND status = 'active'",
+      ).run(nowIso(), ws.id, String(path));
     }
     db.exec('COMMIT');
   } catch (err) {
@@ -208,8 +211,8 @@ function upsertLearnings(db, ws, user, body) {
     throw err;
   }
   const total = db
-    .prepare("SELECT COUNT(*) AS c FROM learnings WHERE workspace_id = ? AND repo = ? AND status = 'active'")
-    .get(ws.id, repo.key).c;
+    .prepare("SELECT COUNT(*) AS c FROM learnings WHERE workspace_id = ? AND cli_path IS NOT NULL AND cli_path != '' AND status = 'active'")
+    .get(ws.id).c;
   if (added || updated) {
     logActivity(db, {
       workspaceId: ws.id,
