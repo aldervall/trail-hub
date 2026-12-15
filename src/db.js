@@ -575,6 +575,8 @@ export function serializeWorkspace(row) {
     name: row.name,
     description: row.description,
     repos: parseJson(row.repos_json, []),
+    // Repos removed from the project: GitHub and the CLI leave them out until restored.
+    removed_repos: parseJson(row.ignored_repos_json, []),
     ai_brief: normalizeAiBrief(parseJson(row.ai_brief_json, {})),
     created_at: row.created_at,
     updated_at: row.updated_at,

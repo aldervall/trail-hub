@@ -29,7 +29,9 @@ import {
   listLearnings,
   rankLearnings,
   removeRepoFromWorkspace,
+  restoreRepoToWorkspace,
   repoIdentity,
+  repoNodeIdFor,
   updateLearning,
 } from './memory.js';
 import { allTargetsOff, localTargets } from './local-llm.js';
@@ -38,7 +40,7 @@ import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
-import { handleGitHubSetup, handleWorkspaceIntegrations, canManage } from './integrations-api.js';
+import { handleGitHubSetup, handleWorkspaceIntegrations, canManage, resyncGitHub } from './integrations-api.js';
 import { CLIENT_OPTIONS, formatClientConfig } from './mcp-config.js';
 import {
   applyLearningSuggestion,
@@ -763,7 +765,7 @@ export async function handleApiRequest(
           }
           nodeIds = [
             `ws:${ws.id}`,
-            ...[...repos].map((r) => `repo:${ws.id}:${r}`),
+            ...[...new Set([...repos].map((r) => repoNodeIdFor(ws.id, r)))],
             ...sample.map((m) => `mem:${m.id}`),
           ];
           if (!hits.length) {
@@ -787,7 +789,7 @@ export async function handleApiRequest(
           }
           nodeIds = [
             `ws:${ws.id}`,
-            ...[...repos].map((r) => `repo:${ws.id}:${r}`),
+            ...[...new Set([...repos].map((r) => repoNodeIdFor(ws.id, r)))],
             ...alwaysFollow.map((r) => `mem:${r.id}`),
             ...matches.map((m) => `mem:${m.id}`),
           ];
@@ -863,6 +865,21 @@ export async function handleApiRequest(
       const wsRow = findAccessibleWorkspace(db, user, wsRef);
       if (!wsRow) return sendJson(res, 404, { error: 'Workspace not found' });
       const ws = serializeWorkspace(wsRow);
+
+      // Bring back a removed repo: GitHub review, sweeps and the TV folder map return.
+      const repoRestoreMatch = sub.match(/^\/repos\/([^/]+)\/restore$/);
+      if (repoRestoreMatch && method === 'POST') {
+        if (!canDeleteWorkspace(db, user, wsRow)) {
+          return sendJson(res, 403, { error: 'Only admins and project owners can change project repos' });
+        }
+        const repo = decodeURIComponent(repoRestoreMatch[1]);
+        const result = restoreRepoToWorkspace(db, ws.id, repo);
+        if (!result.restored) return sendJson(res, 404, { error: 'That repo was not removed from this project' });
+        const synced = await resyncGitHub(db, config, ws.id, { fetchImpl }).catch(() => 0);
+        const github = db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ?').all(ws.id).map((r) => r.full_name).filter((n) => repoIdentity(n) === repoIdentity(repo));
+        logActivity(db, { workspaceId: ws.id, userId: user.id, kind: 'repo_restored', targetId: ws.id, summary: `Restored repo ${repo}${github.length ? ' and its GitHub connection' : ''}` });
+        return sendJson(res, 200, { ...result, synced, github });
+      }
 
       // Remove an unwanted repo from the memory module (keeps the learnings).
       const repoRemoveMatch = sub.match(/^\/repos\/([^/]+)$/);
@@ -1021,7 +1038,7 @@ export async function handleApiRequest(
             repo: learning.repo || '',
             nodeIds: [
               `ws:${ws.id}`,
-              ...(learning.repo ? [`repo:${ws.id}:${learning.repo}`] : []),
+              ...(repoIdentity(learning.repo) ? [repoNodeIdFor(ws.id, learning.repo)] : []),
               `mem:${learning.id}`,
             ],
             summary: `Saved ${learning.always_follow ? 'rule' : learning.kind}: "${learning.title}"`,
@@ -1234,7 +1251,7 @@ export async function handleApiRequest(
               repo: updated.repo || '',
               nodeIds: [
                 `ws:${ws.id}`,
-                ...(updated.repo ? [`repo:${ws.id}:${updated.repo}`] : []),
+                ...(repoIdentity(updated.repo) ? [repoNodeIdFor(ws.id, updated.repo)] : []),
                 `mem:${updated.id}`,
               ],
               summary: `Updated ${updated.always_follow ? 'rule' : updated.kind}: "${updated.title}"`,

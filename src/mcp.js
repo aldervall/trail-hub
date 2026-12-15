@@ -11,6 +11,8 @@ import {
   getTeamOverview,
   incrementReuse,
   listLearnings,
+  repoIdentity,
+  repoNodeIdFor,
   updateLearning,
 } from './memory.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
@@ -237,7 +239,7 @@ export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) 
     for (const item of items || []) {
       if (item?.repo) repos.add(String(item.repo).trim());
     }
-    return [...repos].filter(Boolean).map((r) => `repo:${wsId}:${r}`);
+    return [...new Set([...repos].filter((r) => repoIdentity(r)).map((r) => repoNodeIdFor(wsId, r)))];
   }
 
   function dedupeHits(list) {
@@ -577,7 +579,7 @@ export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) 
           repo: saved.repo || '',
           nodeIds: [
             `ws:${ws.id}`,
-            ...(saved.repo ? [`repo:${ws.id}:${saved.repo}`] : []),
+            ...(repoIdentity(saved.repo) ? [repoNodeIdFor(ws.id, saved.repo)] : []),
             ...(saved.replaces_id ? [`mem:${saved.replaces_id}`] : []),
             `mem:${saved.id}`,
           ],
