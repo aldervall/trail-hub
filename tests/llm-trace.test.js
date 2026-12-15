@@ -194,6 +194,75 @@ describe('streamed replies', () => {
     });
     assert.equal(noStream[0].stream, undefined, 'LOCAL_LLM_STREAM=0 turns it off');
   });
+
+  it('keeps waiting past timeoutMs while thinking tokens keep streaming', async () => {
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'qwen4' }, peers: [] } } };
+    const words = Array.from({ length: 6 }, (_, i) => ({ delta: { reasoning_content: `thought ${i} ` } }));
+    const fetchImpl = async () =>
+      sse([...words, { delta: { content: 'done' }, finish: 'stop' }], { pauseMs: 50 }); // 7 * 50ms = 350ms > 130ms
+    const out = await callLocalChat({ prompt: 'hi', timeoutMs: 130, maxTimeoutMs: 1000, config, fetchImpl });
+    assert.equal(out.result, 'done');
+  });
+
+  it('aborts with idle timeout when a stream stalls (keep-alive only) and preserves partial thinking', async () => {
+    const { events, off } = collect();
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'qwen4' }, peers: [] } } };
+    const enc = new TextEncoder();
+    const fetchImpl = async () => {
+      let timer;
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'half thought' } }] })}\n\n`));
+          timer = setInterval(() => {
+            try {
+              controller.enqueue(enc.encode(': keep-alive\n\n'));
+            } catch {
+              clearInterval(timer);
+            }
+          }, 30);
+        },
+        cancel() {
+          clearInterval(timer);
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    await assert.rejects(
+      callLocalChat({ prompt: 'hi', timeoutMs: 120, maxTimeoutMs: 1000, config, fetchImpl }),
+      /timeout after 120ms/,
+    );
+    off();
+    const end = events.find((e) => e.type === 'llm_end');
+    assert.equal(end.ok, false);
+    assert.equal(end.thinking_excerpt, 'half thought');
+  });
+
+  it('aborts at maxTimeoutMs even when deltas keep arriving', async () => {
+    const config = { ai: { localChat: { primary: { baseUrl: 'http://a.test/v1', model: 'qwen4' }, peers: [] } } };
+    const enc = new TextEncoder();
+    const fetchImpl = async () => {
+      let timer;
+      const body = new ReadableStream({
+        start(controller) {
+          timer = setInterval(() => {
+            try {
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'loop ' } }] })}\n\n`));
+            } catch {
+              clearInterval(timer);
+            }
+          }, 35);
+        },
+        cancel() {
+          clearInterval(timer);
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    await assert.rejects(
+      callLocalChat({ prompt: 'hi', timeoutMs: 120, maxTimeoutMs: 220, config, fetchImpl }),
+      /max timeout after 220ms/,
+    );
+  });
 });
 
 describe('live hub: model calls', () => {

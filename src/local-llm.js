@@ -73,7 +73,7 @@ export function parseJsonObject(text) {
  * the thinking and answer text so far. Tool calls arrive in pieces and are
  * joined by index.
  */
-export async function readChatReply(r, onDelta = () => {}) {
+export async function readChatReply(r, onDelta = () => {}, onActivity = () => {}, signal = null) {
   const type = String(r.headers?.get?.('content-type') || '');
   if (!type.includes('text/event-stream') || !r.body) return r.json().catch(() => ({}));
   const message = { role: 'assistant', content: '', reasoning_content: '' };
@@ -104,7 +104,8 @@ export async function readChatReply(r, onDelta = () => {}) {
     const think = delta.reasoning_content ?? delta.reasoning;
     if (typeof think === 'string') message.reasoning_content += think;
     if (typeof delta.content === 'string') message.content += delta.content;
-    for (const part of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+    const hasToolDelta = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+    for (const part of hasToolDelta ? delta.tool_calls : []) {
       const i = Number.isInteger(part.index) ? part.index : calls.length;
       calls[i] ||= { id: '', type: 'function', function: { name: '', arguments: '' } };
       if (part.id) calls[i].id = part.id;
@@ -112,17 +113,48 @@ export async function readChatReply(r, onDelta = () => {}) {
       if (part.function?.name) calls[i].function.name += part.function.name;
       if (part.function?.arguments) calls[i].function.arguments += part.function.arguments;
     }
+    if (think || delta.content || hasToolDelta) onActivity();
     if (think || delta.content) onDelta({ thinking: message.reasoning_content, text: message.content });
   };
   const decoder = new TextDecoder();
   let buffer = '';
-  for await (const chunk of r.body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let at;
-    while ((at = buffer.indexOf('\n')) >= 0) {
-      handle(buffer.slice(0, at));
-      buffer = buffer.slice(at + 1);
+  const reader = typeof r.body.getReader === 'function' ? r.body.getReader() : null;
+  const abortError = () => Object.assign(new Error('Aborted'), { name: 'AbortError' });
+  const onAbort = reader ? () => reader.cancel(abortError()).catch(() => {}) : null;
+  if (signal && onAbort) {
+    if (signal.aborted) {
+      await reader.cancel(abortError()).catch(() => {});
+      throw signal.reason || abortError();
     }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (signal?.aborted) throw signal.reason || abortError();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let at;
+        while ((at = buffer.indexOf('\n')) >= 0) {
+          handle(buffer.slice(0, at));
+          buffer = buffer.slice(at + 1);
+        }
+      }
+    } else {
+      for await (const chunk of r.body) {
+        if (signal?.aborted) throw signal.reason || abortError();
+        buffer += decoder.decode(chunk, { stream: true });
+        let at;
+        while ((at = buffer.indexOf('\n')) >= 0) {
+          handle(buffer.slice(0, at));
+          buffer = buffer.slice(at + 1);
+        }
+      }
+    }
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    reader?.releaseLock?.();
   }
   buffer += decoder.decode();
   if (buffer) handle(buffer);
@@ -236,6 +268,7 @@ export async function callLocalChat({
   systemPrompt = '',
   prompt = '',
   timeoutMs,
+  maxTimeoutMs,
   jsonSchema = null,
   temperature = 0.2,
   messages: conversation = null,
@@ -249,13 +282,29 @@ export async function callLocalChat({
     throw new Error('No local chat endpoint is configured');
   }
   const limit = Number.parseInt(timeoutMs || config?.ai?.localChat?.timeoutMs || DEFAULT_CHAT.timeoutMs, 10);
+  const maxLimit =
+    Number.parseInt(maxTimeoutMs || config?.ai?.localChat?.maxTimeoutMs || 0, 10) ||
+    Math.max(limit * 6, 15 * 60_000);
   const failed = [];
 
   const switches = switchesFor(config);
   for (const target of targets) {
     if (switches.off.has(target.id)) continue; // switched off while an earlier model was failing
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), limit);
+    let timedOut = '';
+    let idleTimer = null;
+    const bumpIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = 'idle';
+        controller.abort();
+      }, limit);
+    };
+    bumpIdle();
+    const maxTimer = setTimeout(() => {
+      timedOut = 'max';
+      controller.abort();
+    }, maxLimit);
     if (!switches.inflight.has(target.id)) switches.inflight.set(target.id, new Set());
     switches.inflight.get(target.id).add(controller);
     let trace = null;
@@ -308,7 +357,18 @@ export async function callLocalChat({
         },
         body: JSON.stringify(payload),
       });
-      const data = r.ok ? await readChatReply(r, (so_far) => trace.progress(so_far)) : await r.json().catch(() => ({}));
+      const data = r.ok
+        ? await readChatReply(
+            r,
+            (so_far) => {
+              seenThinking = so_far.thinking || '';
+              seenText = so_far.text || '';
+              trace.progress(so_far);
+            },
+            bumpIdle,
+            controller.signal,
+          )
+        : await r.json().catch(() => ({}));
       if (!r.ok || data?.error) throw new Error(data?.error?.message || data?.message || `HTTP ${r.status}`);
       const choice = data?.choices?.[0] || {};
       const result = messageText(choice.message?.content);
@@ -365,11 +425,17 @@ export async function callLocalChat({
         provider: { name: 'local', baseUrl: target.baseUrl, model: target.model },
       };
     } catch (err) {
-      const reason = err?.name === 'AbortError' ? `timeout after ${limit}ms` : String(err?.message || err);
+      const reason =
+        timedOut === 'max'
+          ? `max timeout after ${maxLimit}ms`
+          : err?.name === 'AbortError' || timedOut === 'idle'
+            ? `timeout after ${limit}ms`
+            : String(err?.message || err);
       failed.push(`${target.baseUrl} (${target.model}): ${reason}`);
       trace?.end({ ok: false, error: reason, response: seenText, thinking: seenThinking });
     } finally {
-      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      clearTimeout(maxTimer);
       switches.inflight.get(target.id)?.delete(controller);
     }
   }
