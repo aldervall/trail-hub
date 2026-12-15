@@ -869,6 +869,54 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     }
   });
 
+  it('skips a file the model fails on instead of stalling the sweep on it, but stops when the gateway is down', async () => {
+    const repo = 'acme/stall';
+    app.db
+      .prepare("INSERT INTO github_repos (workspace_id, full_name, installation_id, default_branch, enabled, review_prs, sweep, created_at) VALUES (?, ?, '123', 'main', 1, 0, 1, ?)")
+      .run(ws.id, repo, new Date().toISOString());
+    const row = () => app.db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, repo);
+    const sweeper = (fetchImpl) =>
+      createGitHubReviewer(app.db, app.config, {
+        client: {
+          getTree: async () => [
+            { type: 'blob', path: 'src/a.js', size: 40 },
+            { type: 'blob', path: 'src/b.js', size: 40 },
+          ],
+          getFile: async (i, r, path) => ({ path, size: 20, sha: 's', text: `export const ${path.slice(4, 5)} = 1;` }),
+          listIssues: async () => [],
+        },
+        publish: () => {},
+        fetchImpl,
+      });
+    const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(ws.id);
+    try {
+      // The gateway is down: nothing is marked as swept, the next pass tries the same files.
+      const down = sweeper(async (url) => {
+        if (String(url).includes('/embeddings')) throw new Error('no embeddings');
+        throw new Error('connect ECONNREFUSED');
+      });
+      await assert.rejects(down.sweepRepo(wsRow, row()), /All local chat endpoints failed/);
+      assert.equal(row().last_sweep_path, '');
+      assert.equal(row().last_sweep_at, null);
+
+      // The model cannot answer for a.js (prose twice), but b.js still gets audited and the sweep completes.
+      const fine = sweeper(async (url, init) => {
+        if (String(url).includes('/embeddings')) throw new Error('no embeddings');
+        const text = JSON.stringify(JSON.parse(init.body).messages);
+        const content = text.includes('File src/a.js') ? 'I would need to read more files first.' : '{"summary":"ok","findings":[]}';
+        return json({ choices: [{ message: { content } }] });
+      });
+      const out = await fine.sweepRepo(wsRow, row());
+      assert.equal(out.swept, 2);
+      assert.equal(out.errors.length, 1);
+      assert.match(out.errors[0], /^src\/a\.js: Local model did not return JSON/);
+      assert.equal(row().last_sweep_path, 'src/b.js');
+      assert.ok(row().last_sweep_at, 'the sweep is recorded as done, so the ranking moves on');
+    } finally {
+      app.db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(ws.id, repo);
+    }
+  });
+
   it('lets a sweep suggest a current, better way only with a web source it really saw', async () => {
     const sweepOnce = async (web) => {
       const created = [];
