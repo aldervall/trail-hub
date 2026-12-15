@@ -1,7 +1,7 @@
 /**
  * Which task the local AI does next on a project. Each pass a project gets only its
- * best-ranked task, so a project whose memories were just improved moves on to its
- * GitHub issues or code, and a repo with many open issues comes first.
+ * best-ranked task. Open issues it may solve always come first, pass after pass, until
+ * none is left or the daily limit is reached; then memories, code sweeps and research.
  * Pure: the signals are gathered by the worker (src/curation.js).
  */
 import { TASK } from './ai-intent.js';
@@ -10,6 +10,7 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const ROTATION = 0.4; // the task done last on a project counts for less next time
 export const BUSY_REPO_ISSUES = 5;
+export const FIX_FIRST = 100; // above any other task's best score
 const BUSY_FIX_LIMIT = 3;
 
 /** Issue fixes a repo may get in a day: more when its backlog is long. */
@@ -58,7 +59,7 @@ export function rankProject(signals = {}) {
       const open = Number(r.fix.open) || 0;
       const limit = fixLimit(open, r.fix.base ?? 1);
       const left = (Number(r.fix.today) || 0) < limit;
-      const score = open && left ? 50 + 8 * Math.min(open, 10) : 0;
+      const score = open && left ? FIX_FIRST + 8 * Math.min(open, 10) : 0;
       const why = !open ? 'no open issues' : left ? plural(open, 'open issue') : `${plural(open, 'open issue')} · daily limit reached`;
       out.push({ task: 'fix', repo: r.repo, intent: TASK.fix, score, why });
     }
@@ -78,9 +79,13 @@ export function rankProject(signals = {}) {
     }
   }
 
-  for (const c of out) if (c.score && c.task === signals.lastTask) c.score = Math.round(c.score * ROTATION);
+  // Other tasks take turns; solving issues never steps aside for them.
+  for (const c of out) if (c.score && c.task === signals.lastTask && c.task !== 'fix') c.score = Math.round(c.score * ROTATION);
   return out.sort((a, b) => b.score - a.score);
 }
+
+/** True while a project's best task is solving an issue: the worker then starts the next pass at once. */
+export const issuesWaiting = (projects) => projects.some(({ ranked }) => ranked?.[0]?.task === 'fix' && ranked[0].score > 0);
 
 /** Projects in the order they get their turn: highest best task first. */
 export function rankProjects(projects) {

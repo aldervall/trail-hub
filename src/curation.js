@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createLearningLink, deleteLearningLink, listLearnings, updateLearning } from './memory.js';
 import { runWithLlmContext } from './llm-trace.js';
 import { TASK, intentFor } from './ai-intent.js';
-import { rankProjects } from './ai-priority.js';
+import { issuesWaiting, rankProjects } from './ai-priority.js';
 import { LocalAiOffError, allTargetsOff, callLocalChat, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
@@ -650,6 +650,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
 
   const embeddingIntervalMs = Math.max(60_000, Number(config?.ai?.embeddings?.intervalMs) || 300_000);
   const schedules = () => aiSchedules(db, config);
+  const CONTINUE_MS = Math.max(1000, Number(config?.ai?.curation?.continueMs) || 60_000);
   const retryMs = Math.max(60_000, Number(config?.ai?.curation?.retryMs) || 300_000);
   const indexLimit = Math.max(1, Number(config?.ai?.embeddings?.indexLimit) || 500);
   const stats = {
@@ -1072,8 +1073,10 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       }
     }
     // Show what comes next, now that this pass has changed the picture.
-    setQueue(await rankAll(due).catch(() => ranked));
-    return { ran, errors };
+    const next = await rankAll(due).catch(() => ranked);
+    setQueue(next);
+    // Issues still waiting: the next pass comes right away instead of after the interval.
+    return { ran, errors, issuesLeft: issuesWaiting(next) };
   }
 
   async function runOnce(options = {}) {
@@ -1184,6 +1187,8 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
           if (due.github) nextGithubAt = soon;
         } else {
           planNext(due);
+          // Keep solving while issues are left, unless the pass failed (then the backoff holds).
+          if (due.github && result.ranked?.issuesLeft && !stats.consecutiveFailures) nextGithubAt = Math.min(nextGithubAt, Date.now() + CONTINUE_MS);
         }
       }
       scheduleNext();

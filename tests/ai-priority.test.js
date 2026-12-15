@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ROTATION, fixLimit, rankProject, rankProjects } from '../src/ai-priority.js';
+import { ROTATION, fixLimit, issuesWaiting, rankProject, rankProjects } from '../src/ai-priority.js';
 
 const HOUR = 3_600_000;
 const now = Date.parse('2026-12-15T12:00:00Z');
@@ -18,6 +18,19 @@ describe('local AI task ranking', () => {
     assert.equal(top.task, 'fix');
     assert.equal(top.intent, 'Solving GitHub issue');
     assert.equal(top.why, '6 open issues');
+  });
+
+  it('always solves open issues first, pass after pass, even with one issue', () => {
+    const signals = { now, memory: memory({ changed: 15 }), repos: [repo({ fix: { open: 1, base: 10 }, sweep: { lastSweepAt: null } })] };
+    assert.equal(rankProject(signals)[0].task, 'fix');
+    // Just fixed one: other tasks take turns, issues do not step aside.
+    const after = rankProject({ ...signals, lastTask: 'fix' });
+    assert.equal(after[0].task, 'fix');
+    assert.equal(after[0].score, rankProject(signals)[0].score);
+    assert.equal(issuesWaiting(rankProjects([{ signals }])), true);
+    // None left, or the daily limit reached: nothing makes the worker hurry.
+    assert.equal(issuesWaiting(rankProjects([{ signals: { ...signals, repos: [repo({ fix: { open: 0 } })] } }])), false);
+    assert.equal(issuesWaiting(rankProjects([{ signals: { ...signals, repos: [repo({ fix: { open: 2, today: 1 } })] } }])), false);
   });
 
   it('moves on from the task it did last on a project', () => {
