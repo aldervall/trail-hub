@@ -716,6 +716,7 @@ export function createGitHubReviewer(
     );
     let found = 0;
     let opened = 0;
+    const errors = [];
     for (const path of batch) {
       const file = await client.getFile(repoRow.installation_id, repoRow.full_name, path, ref);
       if (!file?.text) continue;
@@ -729,20 +730,30 @@ export function createGitHubReviewer(
         .join('\n');
       const excerpt = numbered.length > FILE_BUDGET ? `${numbered.slice(0, FILE_BUDGET)}\n…(truncated)` : numbered;
       const tools = agentTools(ws, repoRow, ref);
-      const { output } = await runToolAgent({
-        db,
-        config,
-        workspace: ws,
-        fetchImpl,
-        schema: FINDINGS_SCHEMA,
-        task: taskLabel(TASK.sweep, path),
-        llmContext: { repo: repoRow.full_name, path },
-        tools,
-        onToolCall: onTool(ws, repoRow.full_name, TASK.sweep),
-        maxSteps: 4,
-        system: sweepSystem({ web: webOn, project: ws.name, repo: repoRow.full_name, brief: briefFor(ws, repoRow, true) }),
-        prompt: `File ${path}:\n${excerpt}`,
-      });
+      let output;
+      try {
+        ({ output } = await runToolAgent({
+          db,
+          config,
+          workspace: ws,
+          fetchImpl,
+          schema: FINDINGS_SCHEMA,
+          task: taskLabel(TASK.sweep, path),
+          llmContext: { repo: repoRow.full_name, path },
+          tools,
+          onToolCall: onTool(ws, repoRow.full_name, TASK.sweep),
+          maxSteps: 4,
+          system: sweepSystem({ web: webOn, project: ws.name, repo: repoRow.full_name, brief: briefFor(ws, repoRow, true) }),
+          prompt: `File ${path}:\n${excerpt}`,
+        }));
+      } catch (err) {
+        // The model or gateway is out: stop, and audit this file again next time.
+        if (err?.name === 'LocalAiOffError' || /All local chat endpoints failed/.test(String(err?.message))) throw err;
+        // One file the model could not answer must not stall the sweep on it forever: note it and move on.
+        errors.push(`${path}: ${String(err?.message || err).slice(0, 200)}`);
+        db.prepare('UPDATE github_repos SET last_sweep_path = ? WHERE workspace_id = ? AND full_name = ?').run(path, ws.id, repoRow.full_name);
+        continue;
+      }
       for (const raw of (output?.findings || []).slice(0, 3)) {
         const f = cleanFinding({ ...raw, path }, null);
         if (!f) continue;
@@ -802,7 +813,7 @@ export function createGitHubReviewer(
         meta: { repo: repoRow.full_name, files: batch, found, opened },
       });
     }
-    return { swept: batch.length, found, opened };
+    return { swept: batch.length, found, opened, errors };
   }
 
   function fixesToday(repo) {
@@ -1461,7 +1472,11 @@ export function createGitHubReviewer(
         result.merged = merges.merged;
         result.errors.push(...merges.errors);
       }
-      if (task === 'sweep') result.swept = (await sweepRepo(ws, repoRow)).swept;
+      if (task === 'sweep') {
+        const swept = await sweepRepo(ws, repoRow);
+        result.swept = swept.swept;
+        result.errors.push(...(swept.errors || []));
+      }
       if (task === 'research') result.researched = await researchRepo(ws, repoRow);
       if (task === 'fix') {
         const fixes = await fixIssues(ws, repoRow);
