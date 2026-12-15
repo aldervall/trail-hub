@@ -106,25 +106,25 @@ describe('Trail CLI API (/api/cli)', () => {
     assert.equal((await call('GET', '/api/cli/me')).status, 401);
   });
 
-  it('does not bring back a repo removed in the hub; Restore does', async () => {
+  it('keeps one repo per project: the first sync claims it, another repo is refused', async () => {
     const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
     const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
     const auth = { authorization: `Bearer ${token}` };
-    const repo = { key: 'github.com/x/side-tool', name: 'side-tool' };
-    await call('POST', '/api/cli/repos', repo, auth);
-    const keys = async () => (await call('GET', '/api/cli/me', null, auth)).json.repos.map((r) => r.key);
-    assert.ok((await keys()).includes(repo.key));
+    // The earlier test synced github.com/x/small-hours first: that is this project's repo now.
+    const ws = (await call('GET', `/api/v1/workspaces/${slug}`, null, { cookie })).json.workspace;
+    assert.equal(ws.project_repo, 'x/small-hours');
+    assert.deepEqual(ws.repos, ['x/small-hours']);
 
-    assert.equal((await call('DELETE', `/api/v1/workspaces/${slug}/repos/side-tool`, {}, { cookie })).status, 200);
-    assert.ok(!(await keys()).includes(repo.key));
-    // A later CLI sync of the same repo must not quietly re-add it (that hid the Restore button).
-    await call('PUT', '/api/cli/learnings', { repo, learnings: [] }, auth);
-    await call('POST', '/api/cli/repos', repo, auth);
-    assert.ok(!(await keys()).includes(repo.key));
-
-    assert.equal((await call('POST', `/api/v1/workspaces/${slug}/repos/side-tool/restore`, null, { cookie })).status, 200);
-    await call('POST', '/api/cli/repos', repo, auth);
-    assert.ok((await keys()).includes(repo.key));
+    const other = { key: 'github.com/x/side-tool', name: 'side-tool' };
+    const added = await call('POST', '/api/cli/repos', other, auth);
+    assert.equal(added.status, 409);
+    assert.match(added.json.error, /syncs x\/small-hours only, one repo per project\. Make a project for x\/side-tool/);
+    const pushed = await call('PUT', '/api/cli/learnings', { repo: other, learnings: [{ path: '.trail/learnings/s.md', title: 'S', body: 'b', hash: 'h' }] }, auth);
+    assert.equal(pushed.status, 409);
+    const keys = (await call('GET', '/api/cli/me', null, auth)).json.repos.map((r) => r.key);
+    assert.deepEqual(keys, ['github.com/x/small-hours']);
+    // Its own repo, spelled another way, is still fine.
+    assert.equal((await call('POST', '/api/cli/repos', { key: 'small-hours', name: 'small-hours' }, auth)).status, 200);
   });
 
   it('lists CLI devices with kind and IP, and renames them', async () => {

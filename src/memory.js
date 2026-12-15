@@ -479,20 +479,32 @@ export function repoIdentity(value) {
     .pop();
 }
 
-function ignoredRepos(db, workspaceId) {
-  const row = db.prepare('SELECT ignored_repos_json FROM workspaces WHERE id = ?').get(workspaceId);
-  return parseJson(row?.ignored_repos_json, []).map(repoIdentity).filter(Boolean);
+/** The project's one repo ("owner/name", or a bare name when only the CLI knows it); '' when none yet. */
+export function projectRepo(db, workspaceId) {
+  return db.prepare('SELECT project_repo FROM workspaces WHERE id = ?').get(workspaceId)?.project_repo || '';
 }
 
-/** A repo removed from memories stays removed even if GitHub syncs it again. */
-export function isRepoIgnored(db, workspaceId, repoName) {
-  const target = repoIdentity(repoName);
-  return Boolean(target) && ignoredRepos(db, workspaceId).includes(target);
+/** Sets the project's one repo and keeps the legacy repo list in step. */
+export function setProjectRepo(db, workspaceId, repoName) {
+  const repo = String(repoName || '').trim().replace(/^github\.com\//i, '');
+  db.prepare("UPDATE workspaces SET project_repo = ?, repos_json = ?, ignored_repos_json = '[]', updated_at = ? WHERE id = ?").run(
+    repo,
+    JSON.stringify(repo ? [repo] : []),
+    nowIso(),
+    workspaceId,
+  );
+  return repo;
+}
+
+/** True when `repoName` is the project's repo, however it is spelled. */
+export function isProjectRepo(db, workspaceId, repoName) {
+  const current = repoIdentity(projectRepo(db, workspaceId));
+  return Boolean(current) && current === repoIdentity(repoName);
 }
 
 export function ensureRepoOnWorkspace(db, workspaceId, repoName) {
   const clean = String(repoName || '').trim();
-  if (!clean || isRepoIgnored(db, workspaceId, clean)) return;
+  if (!clean) return;
   const row = db.prepare('SELECT repos_json FROM workspaces WHERE id = ?').get(workspaceId);
   if (!row) return;
   const repos = parseJson(row.repos_json, []);
@@ -504,78 +516,6 @@ export function ensureRepoOnWorkspace(db, workspaceId, repoName) {
       workspaceId,
     );
   }
-}
-
-/** Undo a removal: the repo may come back from GitHub and the CLI. Memories keep whatever tag they have now. */
-export function restoreRepoToWorkspace(db, workspaceId, repoName) {
-  const target = repoIdentity(repoName);
-  const row = db.prepare('SELECT ignored_repos_json FROM workspaces WHERE id = ?').get(workspaceId);
-  if (!target || !row) return { restored: false };
-  const ignored = parseJson(row.ignored_repos_json, []);
-  const remaining = ignored.filter((r) => repoIdentity(r) !== target);
-  if (remaining.length === ignored.length) return { restored: false };
-  db.prepare('UPDATE workspaces SET ignored_repos_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(remaining), nowIso(), workspaceId);
-  return { restored: true, repo: repoName };
-}
-
-/**
- * Remove a repo from a project's memory module without deleting the memories.
- * Cleans the graph label, the CLI repo list and the GitHub connection, and
- * either moves the affected memories to another repo or clears their tag.
- */
-export function removeRepoFromWorkspace(db, workspaceId, repoName, { reassignTo = '' } = {}) {
-  const target = repoIdentity(repoName);
-  if (!target) return { removed: false };
-  const nextRepo = String(reassignTo || '').trim();
-  if (repoIdentity(nextRepo) === target) return { removed: false, reason: 'same_repo' };
-
-  const wsRow = db.prepare('SELECT repos_json, ignored_repos_json FROM workspaces WHERE id = ?').get(workspaceId);
-  if (!wsRow) return { removed: false };
-  const repos = parseJson(wsRow.repos_json, []);
-  const ignored = parseJson(wsRow.ignored_repos_json, []).map(repoIdentity).filter(Boolean);
-  const remaining = repos.filter((r) => repoIdentity(r) !== target);
-  const counts = { workspace: repos.length - remaining.length, cliRepos: 0, githubRepos: 0, learnings: 0 };
-  if (counts.workspace) {
-    db.prepare('UPDATE workspaces SET repos_json = ?, updated_at = ? WHERE id = ?').run(
-      JSON.stringify(remaining),
-      nowIso(),
-      workspaceId,
-    );
-  }
-
-  for (const row of db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ?').all(workspaceId)) {
-    if (repoIdentity(row.key) !== target) continue;
-    db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ? AND key = ?').run(workspaceId, row.key);
-    counts.cliRepos += 1;
-  }
-  for (const row of db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ?').all(workspaceId)) {
-    if (repoIdentity(row.full_name) !== target) continue;
-    db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(workspaceId, row.full_name);
-    counts.githubRepos += 1;
-  }
-  for (const row of db.prepare('SELECT id, repo FROM learnings WHERE workspace_id = ?').all(workspaceId)) {
-    if (repoIdentity(row.repo) !== target) continue;
-    db.prepare('UPDATE learnings SET repo = ?, updated_at = ? WHERE id = ?').run(nextRepo, nowIso(), row.id);
-    counts.learnings += 1;
-  }
-
-  const removed = Object.values(counts).some(Boolean);
-  if (removed && !ignored.includes(target)) {
-    ignored.push(target);
-    db.prepare('UPDATE workspaces SET ignored_repos_json = ?, updated_at = ? WHERE id = ?').run(
-      JSON.stringify(ignored),
-      nowIso(),
-      workspaceId,
-    );
-  }
-  return {
-    removed,
-    repo: repoName,
-    reassignTo: nextRepo,
-    counts,
-    repos: removed ? remaining : repos,
-    ignoredRepos: ignored,
-  };
 }
 
 /**
@@ -635,7 +575,9 @@ export function buildMemoryGraph(
     // One node per repo, however it is spelled ("trail-hub" from GitHub,
     // "github.com/aldervall/trail-hub" from the CLI), named by its fullest spelling.
     const repoNames = new Map(); // identity -> spellings
-    for (const name of [...(ws.repos || []), ...learnings.map((l) => l.repo)]) {
+    // One repo per project: when it is set, that is the only repo node, and every memory hangs off it.
+    const oneRepo = repoIdentity(ws.project_repo) ? ws.project_repo : '';
+    for (const name of oneRepo ? [oneRepo] : [...(ws.repos || []), ...learnings.map((l) => l.repo)]) {
       const key = repoIdentity(name);
       if (key) repoNames.set(key, [...(repoNames.get(key) || []), String(name)]);
     }
@@ -765,9 +707,9 @@ export function buildMemoryGraph(
         },
       });
 
-      if (repoIdentity(l.repo)) {
+      if (oneRepo || repoIdentity(l.repo)) {
         addEdge({
-          source: repoNodeIdFor(ws.id, l.repo),
+          source: repoNodeIdFor(ws.id, oneRepo || l.repo),
           target: lNodeId,
           type: 'in_repo',
           label: 'repo',

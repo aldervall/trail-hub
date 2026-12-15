@@ -8,7 +8,7 @@ import {
   logActivity,
 } from './auth.js';
 import { nowIso } from './db.js';
-import { getTeamOverview, isRepoIgnored } from './memory.js';
+import { getTeamOverview, isProjectRepo, projectRepo, setProjectRepo } from './memory.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 /**
@@ -126,12 +126,22 @@ function cleanRepo(repo) {
   return { key, name };
 }
 
+/**
+ * One repo per project. The first CLI sync of a project without a repo claims
+ * it; another repo is refused with a message that says where it belongs.
+ * Returns null when fine, else the error text.
+ */
 function ensureRepo(db, workspaceId, repo, addedBy) {
-  // A repo removed from the project stays removed; Restore in Manage repos brings it back.
-  if (isRepoIgnored(db, workspaceId, repo.key)) return;
+  const current = projectRepo(db, workspaceId);
+  if (!current) setProjectRepo(db, workspaceId, repo.key);
+  else if (!isProjectRepo(db, workspaceId, repo.key)) {
+    const ws = db.prepare('SELECT name FROM workspaces WHERE id = ?').get(workspaceId);
+    return `The "${ws?.name || 'linked'}" project syncs ${current} only, one repo per project. Make a project for ${repo.key.replace(/^github\.com\//, '')} in the hub and link this folder to it.`;
+  }
   db.prepare(
     'INSERT OR IGNORE INTO workspace_repos (workspace_id, key, name, added_by, created_at) VALUES (?, ?, ?, ?, ?)',
   ).run(workspaceId, repo.key, repo.name, addedBy, nowIso());
+  return null;
 }
 
 function parseJson(text, fallback) {
@@ -147,7 +157,8 @@ function upsertLearnings(db, ws, user, body) {
   if (!repo) return { status: 400, body: { error: 'repo.key is required' } };
   const items = Array.isArray(body.learnings) ? body.learnings : [];
   const displayName = userInfo(db, user.id).name || 'Unknown';
-  ensureRepo(db, ws.id, repo, displayName);
+  const refused = ensureRepo(db, ws.id, repo, displayName);
+  if (refused) return { status: 409, body: { error: refused } };
 
   const find = db.prepare(
     'SELECT id, cli_hash, status FROM learnings WHERE workspace_id = ? AND repo = ? AND cli_path = ?',
@@ -368,7 +379,8 @@ export async function handleCliRequest(db, config, req, res, url) {
       const body = await readJsonBody(req, config.maxBodyBytes);
       const repo = cleanRepo(body);
       if (!repo) return sendJson(res, 400, { error: 'key is required' });
-      ensureRepo(db, ws.id, repo, userInfo(db, user.id).name);
+      const refused = ensureRepo(db, ws.id, repo, userInfo(db, user.id).name);
+      if (refused) return sendJson(res, 409, { error: refused });
       return sendJson(res, 200, { repos: repoRows(db, ws.id) });
     }
 

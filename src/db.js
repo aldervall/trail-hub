@@ -335,6 +335,11 @@ export function openDatabase(dbPath) {
   if (!workspaceCols.has('ignored_repos_json')) {
     db.exec("ALTER TABLE workspaces ADD COLUMN ignored_repos_json TEXT NOT NULL DEFAULT '[]';");
   }
+  // One repo per project: the GitHub repo it works on, and the one place its memories sync to.
+  const foldRepos = !workspaceCols.has('project_repo');
+  if (foldRepos) {
+    db.exec("ALTER TABLE workspaces ADD COLUMN project_repo TEXT NOT NULL DEFAULT '';");
+  }
   if (!workspaceCols.has('ai_brief_json')) {
     db.exec("ALTER TABLE workspaces ADD COLUMN ai_brief_json TEXT NOT NULL DEFAULT '{}';");
   }
@@ -558,6 +563,7 @@ export function openDatabase(dbPath) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 1;');
   }
 
+  if (foldRepos) foldProjectRepos(db);
   return db;
 }
 
@@ -586,6 +592,39 @@ export function defaultBrand(workspaceId) {
   };
 }
 
+const repoKey = (name) => String(name || '').trim().toLowerCase().replace(/^github\.com\//, '').split('/').pop();
+const repoDisplay = (name) => String(name || '').trim().replace(/^github\.com\//i, '');
+
+/**
+ * One-time move to "one repo per project". Each project keeps a single repo:
+ * its GitHub repo (the one named like the project when there are several),
+ * else the repo most of its memories are tagged with. Leftover repo names,
+ * other GitHub rows, other CLI links and the removed list are cleared.
+ * Memories are not touched: they all count as the project's own.
+ */
+export function foldProjectRepos(db) {
+  for (const ws of db.prepare('SELECT id, slug, name, repos_json FROM workspaces').all()) {
+    const named = (n) => [repoKey(ws.slug), repoKey(String(ws.name).replace(/\s+/g, '-'))].includes(repoKey(n));
+    const github = db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ? ORDER BY created_at').all(ws.id).map((r) => r.full_name);
+    const tags = db
+      .prepare("SELECT repo, COUNT(*) AS c FROM learnings WHERE workspace_id = ? AND repo IS NOT NULL AND repo != '' GROUP BY repo ORDER BY c DESC")
+      .all(ws.id)
+      .map((r) => r.repo);
+    const cli = db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ? ORDER BY created_at').all(ws.id).map((r) => r.key);
+    let pick = github.length === 1 ? github[0] : github.find(named) || github[0] || '';
+    if (!pick) {
+      const tag = tags.find(named) || tags[0] || cli.find(named) || '';
+      // Prefer the owner/name spelling when the CLI knows it.
+      pick = cli.find((k) => repoKey(k) === repoKey(tag)) || tag;
+    }
+    const repo = repoDisplay(pick);
+    const key = repoKey(repo);
+    db.prepare("UPDATE workspaces SET project_repo = ?, repos_json = ?, ignored_repos_json = '[]' WHERE id = ?").run(repo, JSON.stringify(repo ? [repo] : []), ws.id);
+    for (const g of github) if (repoKey(g) !== key) db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(ws.id, g);
+    for (const k of cli) if (repoKey(k) !== key) db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ? AND key = ?').run(ws.id, k);
+  }
+}
+
 export function serializeWorkspace(row) {
   if (!row) return null;
   return {
@@ -596,9 +635,10 @@ export function serializeWorkspace(row) {
     slug: row.slug,
     name: row.name,
     description: row.description,
-    repos: parseJson(row.repos_json, []),
-    // Repos removed from the project: GitHub and the CLI leave them out until restored.
-    removed_repos: parseJson(row.ignored_repos_json, []),
+    // One repo per project: the GitHub repo it works on and its one memory place.
+    project_repo: row.project_repo || '',
+    repos: row.project_repo ? [row.project_repo] : parseJson(row.repos_json, []),
+    removed_repos: [],
     ai_brief: normalizeAiBrief(parseJson(row.ai_brief_json, {})),
     created_at: row.created_at,
     updated_at: row.updated_at,

@@ -318,7 +318,7 @@ const hasPrepared = () => Boolean(state.preparedDeck);
 // `page` is the page an action needs; `when` hides it where it cannot work.
 const ACTIONS = {
   'project.new': { label: 'New project', icon: 'plus', run: openNewProjectModal },
-  'project.repos': { label: 'Manage repos', icon: 'repo', when: canManageProject, run: () => openReposModal(state.activeWorkspace) },
+  'project.repos': { label: 'Project repo', icon: 'repo', when: canManageProject, run: () => switchTab('integrations') },
   'project.delete': { label: 'Delete project', icon: 'trash', danger: true, when: canManageProject, run: () => openDeleteWorkspaceModal(state.activeWorkspace) },
   'account.logout': { label: 'Sign out', icon: 'exit', run: signOut },
   'memory.new': { label: 'New memory', icon: 'plus', when: hasProject, run: () => openMemoryModal() },
@@ -594,19 +594,28 @@ function renderGitHub(base, gh) {
   actions.innerHTML = !gh.configured
     ? '<span class="pill">GitHub App not configured on the hub</span>'
     : gh.can_manage
-      ? `<button id="ghConnectBtn" class="btn ${connected ? 'ghost' : 'primary'} sm">${connected ? 'Add repositories' : `Connect GitHub to ${esc(projectName())}`}</button>${
+      ? `<button id="ghConnectBtn" class="btn ${connected ? 'ghost' : 'primary'} sm">${connected ? 'Repo access on GitHub' : `Connect GitHub to ${esc(projectName())}`}</button>${
           connected ? `<button id="ghDisconnectBtn" class="btn ghost sm">Disconnect ${esc(projectName())}</button>` : ''
         }`
       : '';
   if (!gh.configured) {
     reposEl.innerHTML =
       '<div class="muted sm">An admin needs to create the Trail GitHub App and set GITHUB_APP_ID, GITHUB_APP_SLUG, GITHUB_APP_PRIVATE_KEY and GITHUB_WEBHOOK_SECRET (see README).</div>';
-  } else if (!gh.repos.length) {
-    reposEl.innerHTML = `<div class="muted sm">${connected ? 'The installation grants no repositories yet.' : 'Not connected. Connect GitHub to choose which repositories this project may see.'}</div>`;
+  } else if (!connected) {
+    reposEl.innerHTML = `<div class="muted sm">Not connected. Connect GitHub, then pick the one repo this project works on.${
+      gh.project_repo ? ` Its memories sync to <b>${esc(gh.project_repo)}</b>.` : ''
+    }</div>`;
   } else {
     const account = gh.installations.map((i) => i.account_login).filter(Boolean).join(', ');
     reposEl.innerHTML =
-      (account ? `<div class="muted xs">Installed on ${esc(account)}</div>` : '') +
+      `<div class="int-row">
+        <div class="int-row-head"><b>Project repo</b><span class="muted xs">One repo per project: the local AI works on it, and all memories sync to it.</span></div>
+        <div class="row gap-xs wrap">
+          <select id="ghProjectRepo" class="input sm" ${gh.can_manage ? '' : 'disabled'}><option>${esc(gh.project_repo || 'Loading…')}</option></select>
+          ${account ? `<span class="muted xs">from the GitHub install on ${esc(account)}</span>` : ''}
+        </div>
+      </div>` +
+      (gh.repos.length ? '' : `<div class="muted sm">${gh.project_repo ? `${esc(gh.project_repo)} is not granted to the GitHub install: add it under the app's repository access on GitHub.` : 'Pick the repo above.'}</div>`) +
       gh.repos
         .map(
           (r) => `<div class="int-row">
@@ -629,6 +638,39 @@ function renderGitHub(base, gh) {
           </div>`,
         )
         .join('');
+  }
+  const picker = $('ghProjectRepo');
+  if (picker) {
+    api(`${base}/github/available`)
+      .then(({ project_repo: current, repos }) => {
+        const names = repos.map((r) => r.full_name);
+        picker.innerHTML = [
+          current ? '' : '<option value="">Pick this project\'s repo…</option>',
+          ...(current && !names.includes(current) ? [`<option value="${esc(current)}">${esc(current)} (not granted)</option>`] : []),
+          ...names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`),
+        ].join('');
+        picker.value = current || '';
+      })
+      .catch(() => {
+        picker.innerHTML = `<option>${esc(gh.project_repo || 'Could not list the granted repos')}</option>`;
+      });
+    picker.addEventListener('change', async () => {
+      const full_name = picker.value;
+      if (!full_name || full_name === gh.project_repo) return;
+      if (gh.project_repo && !confirm(`Switch ${projectName()} from ${gh.project_repo} to ${full_name}? GitHub work moves to the new repo (its sweeps start switched off). Memories stay.`)) {
+        picker.value = gh.project_repo;
+        return;
+      }
+      try {
+        await api(`${base}/github/repo`, { method: 'PUT', body: { full_name } });
+        await loadWorkspaces();
+        toast(`${projectName()} now works on ${full_name}`);
+        await loadIntegrationsTab();
+      } catch (err) {
+        picker.value = gh.project_repo || '';
+        toast(err.message);
+      }
+    });
   }
   reposEl.querySelectorAll('[data-flag]').forEach((box) => {
     box.addEventListener('change', async () => {
@@ -1049,111 +1091,6 @@ function openDeleteWorkspaceModal(ws) {
         }
       });
       confirmInput.focus();
-    },
-  );
-}
-
-async function openReposModal(ws) {
-  const base = `/api/v1/workspaces/${encodeURIComponent(ws.slug)}`;
-  let graph = { nodes: [] };
-  try {
-    graph = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws.slug)}`);
-  } catch {
-    /* fall back to the repos stored on the project */
-  }
-  const fromGraph = (graph.nodes || [])
-    .filter((n) => n.type === 'repo')
-    .map((n) => n.meta?.repo || n.label)
-    .filter(Boolean);
-  // One row per repo: "trail-hub" (GitHub) and "github.com/aldervall/trail-hub" (CLI) are the same repo.
-  const identity = (r) => String(r || '').trim().toLowerCase().replace(/^github\.com\//, '').split('/').pop();
-  const fullest = (names) => names.map((n) => String(n).replace(/^github\.com\//i, '')).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b))[0];
-  // A removed repo stays under Removed (with Restore) even if the CLI re-added its name.
-  const removedNames = [...new Set((ws.removed_repos || []).map(identity).filter(Boolean))];
-  const groups = new Map();
-  for (const name of [...(ws.repos || []), ...fromGraph].filter(Boolean)) {
-    const key = identity(name);
-    if (key && !removedNames.includes(key)) groups.set(key, [...(groups.get(key) || []), name]);
-  }
-  const repos = [...groups.values()].map((names) => ({ label: fullest(names), key: names[0] })).sort((a, b) => a.label.localeCompare(b.label));
-  if (!repos.length && !removedNames.length) {
-    toast('This project has no repos yet');
-    return;
-  }
-  const optionsFor = (current) =>
-    [
-      '<option value="">No repo — keep memories here</option>',
-      ...repos.filter((r) => r.key !== current).map((r) => `<option value="${esc(r.key)}">${esc(r.label)}</option>`),
-    ].join('');
-  const done = async (message) => {
-    closeModal();
-    await loadWorkspaces();
-    connectLiveStream();
-    await refreshActiveTab();
-    toast(message);
-  };
-  openModal(
-    'Project repos',
-    `<div class="stack sm">
-      <p class="muted sm"><b>Remove</b> takes a repo out of this project completely: its graph node, its GitHub connection (PR reviews, sweeps, issue fixes, the TV folder map) and the CLI link. Memories are kept: move their repo tag to another repo, or leave them untagged. <b>Restore</b> undoes it.</p>
-      ${repos
-        .map(
-          (repo) => `<div class="int-row">
-            <div class="int-row-head"><b>${esc(repo.label)}</b></div>
-            <div class="row gap-xs">
-              <select data-target="${esc(encodeURIComponent(repo.key))}" title="Move memories to">${optionsFor(repo.key)}</select>
-              <button class="btn danger xs" type="button" data-remove="${esc(encodeURIComponent(repo.key))}" data-label="${esc(repo.label)}">Remove</button>
-            </div>
-          </div>`,
-        )
-        .join('')}
-      ${
-        removedNames.length
-          ? `<h4>Removed</h4>${removedNames
-              .map(
-                (name) => `<div class="int-row">
-                  <div class="int-row-head"><b>${esc(name)}</b><small class="muted"> · left out of GitHub and the CLI</small></div>
-                  <button class="btn xs" type="button" data-restore="${esc(encodeURIComponent(name))}">Restore</button>
-                </div>`,
-              )
-              .join('')}`
-          : ''
-      }
-    </div>`,
-    (body) => {
-      const selects = new Map([...body.querySelectorAll('[data-target]')].map((el) => [el.dataset.target, el]));
-      body.querySelectorAll('[data-remove]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const key = decodeURIComponent(btn.dataset.remove);
-          const label = btn.dataset.label || key;
-          const target = selects.get(btn.dataset.remove)?.value || '';
-          const message = `Remove "${label}" from this project? This also disconnects GitHub for it: no more PR reviews, sweeps or issue fixes, and no folder map on the TV. ${
-            target ? `Its memories move to "${target}".` : 'Its memories stay but lose the repo tag.'
-          } You can restore it later.`;
-          if (!confirm(message)) return;
-          btn.disabled = true;
-          try {
-            await api(`${base}/repos/${encodeURIComponent(key)}`, { method: 'DELETE', body: { reassignTo: target } });
-            await done(target ? `Removed ${label}; memories moved to ${target}` : `Removed ${label}`);
-          } catch (err) {
-            btn.disabled = false;
-            toast(err.message);
-          }
-        });
-      });
-      body.querySelectorAll('[data-restore]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const name = decodeURIComponent(btn.dataset.restore);
-          btn.disabled = true;
-          try {
-            const r = await api(`${base}/repos/${encodeURIComponent(name)}/restore`, { method: 'POST' });
-            await done(r.github?.length ? `Restored ${r.github[0]} with its GitHub connection` : `Restored ${name}`);
-          } catch (err) {
-            btn.disabled = false;
-            toast(err.message);
-          }
-        });
-      });
     },
   );
 }
@@ -1731,22 +1668,8 @@ function renderInspector(node, neighbors) {
     `;
     actions = `<button id="inspOpenDeck" class="btn primary sm">Open in Slide Studio →</button>`;
   } else if (node.type === 'repo') {
-    const others = (state.graphView?.rawNodes || [])
-      .filter((n) => n.type === 'repo' && n.id !== node.id && (!n.workspaceSlug || n.workspaceSlug === node.workspaceSlug))
-      .map((n) => n.meta?.repo || n.label)
-      .filter(Boolean);
-    details = `<p class="muted sm">Repository tag on this project's memories.</p>`;
-    actions = state.activeWorkspace?.can_delete
-      ? `<div class="stack xs">
-          <label class="xs"><span>Move its memories to</span>
-            <select id="inspRepoTarget">
-              <option value="">No repo — keep memories here</option>
-              ${others.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
-            </select>
-          </label>
-          <button id="inspRepoRemoveBtn" class="btn danger sm">Remove repo from memories</button>
-        </div>`
-      : `<p class="muted xs">Only admins and project owners can remove repos.</p>`;
+    details = `<p class="muted sm">This project's repo: every memory in the project belongs to it${meta.github ? ', and the local AI works on it on GitHub' : ''}.</p>`;
+    actions = `<button id="inspRepoPick" class="btn ghost sm">Change project repo →</button>`;
   } else if (node.type === 'workspace') {
     details = `<p class="muted sm">${esc(meta.description || 'Project workspace')}</p>`;
     actions = `<button id="inspConnectBtn" class="btn ghost sm">Connect Project / MCP →</button>`;
@@ -1791,26 +1714,7 @@ function renderInspector(node, neighbors) {
     switchTab('slides');
   });
   el.querySelector('#inspConnectBtn')?.addEventListener('click', () => switchTab('connect'));
-  el.querySelector('#inspRepoRemoveBtn')?.addEventListener('click', async () => {
-    const repo = meta.repo || node.label;
-    const target = el.querySelector('#inspRepoTarget')?.value || '';
-    const message = target
-      ? `Remove "${repo}" from memories? Memories tagged with it will be moved to "${target}".`
-      : `Remove "${repo}" from memories? Its memories will stay but lose the repo tag.`;
-    if (!confirm(message)) return;
-    try {
-      await api(`/api/v1/workspaces/${encodeURIComponent(node.workspaceSlug)}/repos/${encodeURIComponent(repo)}`, {
-        method: 'DELETE',
-        body: { reassignTo: target },
-      });
-      toast(target ? `Removed ${repo}; memories moved to ${target}` : `Removed ${repo}`);
-      await loadWorkspaces();
-      await loadGraph();
-      renderInspector(null);
-    } catch (err) {
-      toast(err.message);
-    }
-  });
+  el.querySelector('#inspRepoPick')?.addEventListener('click', () => switchTab('integrations'));
 
   el.querySelector('#inspEditBtn')?.addEventListener('click', () => {
     openMemoryModal({ id: node.entityId, ...meta, title: node.label, workspaceSlug: node.workspaceSlug });

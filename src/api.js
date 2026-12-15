@@ -28,9 +28,8 @@ import {
   getTeamOverview,
   listLearnings,
   rankLearnings,
-  removeRepoFromWorkspace,
-  restoreRepoToWorkspace,
   repoIdentity,
+  setProjectRepo,
   repoNodeIdFor,
   updateLearning,
 } from './memory.js';
@@ -40,7 +39,7 @@ import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
-import { handleGitHubSetup, handleWorkspaceIntegrations, canManage, resyncGitHub } from './integrations-api.js';
+import { handleGitHubSetup, handleWorkspaceIntegrations, canManage } from './integrations-api.js';
 import { CLIENT_OPTIONS, formatClientConfig } from './mcp-config.js';
 import {
   applyLearningSuggestion,
@@ -553,9 +552,8 @@ export async function handleApiRequest(
       const id = randomUUID();
       const slug = uniqueSlug(db, 'workspaces', slugify(body.slug || name));
       const ts = nowIso();
-      const repos = Array.isArray(body.repos)
-        ? body.repos.map((r) => String(r).trim()).filter(Boolean)
-        : [];
+      // One repo per project: the first one given (or none until GitHub or the CLI brings it).
+      const repos = (Array.isArray(body.repos) ? body.repos.map((r) => String(r).trim().replace(/^github\.com\//i, '')).filter(Boolean) : []).slice(0, 1);
       db.prepare(
         'INSERT INTO workspaces (id, team_id, slug, name, description, repos_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(
@@ -568,6 +566,7 @@ export async function handleApiRequest(
         ts,
         ts,
       );
+      if (repos[0]) setProjectRepo(db, id, repos[0]);
 
       const brand = defaultBrand(id);
       db.prepare(
@@ -866,44 +865,6 @@ export async function handleApiRequest(
       if (!wsRow) return sendJson(res, 404, { error: 'Workspace not found' });
       const ws = serializeWorkspace(wsRow);
 
-      // Bring back a removed repo: GitHub review, sweeps and the TV folder map return.
-      const repoRestoreMatch = sub.match(/^\/repos\/([^/]+)\/restore$/);
-      if (repoRestoreMatch && method === 'POST') {
-        if (!canDeleteWorkspace(db, user, wsRow)) {
-          return sendJson(res, 403, { error: 'Only admins and project owners can change project repos' });
-        }
-        const repo = decodeURIComponent(repoRestoreMatch[1]);
-        const result = restoreRepoToWorkspace(db, ws.id, repo);
-        if (!result.restored) return sendJson(res, 404, { error: 'That repo was not removed from this project' });
-        const synced = await resyncGitHub(db, config, ws.id, { fetchImpl }).catch(() => 0);
-        const github = db.prepare('SELECT full_name FROM github_repos WHERE workspace_id = ?').all(ws.id).map((r) => r.full_name).filter((n) => repoIdentity(n) === repoIdentity(repo));
-        logActivity(db, { workspaceId: ws.id, userId: user.id, kind: 'repo_restored', targetId: ws.id, summary: `Restored repo ${repo}${github.length ? ' and its GitHub connection' : ''}` });
-        return sendJson(res, 200, { ...result, synced, github });
-      }
-
-      // Remove an unwanted repo from the memory module (keeps the learnings).
-      const repoRemoveMatch = sub.match(/^\/repos\/([^/]+)$/);
-      if (repoRemoveMatch && method === 'DELETE') {
-        if (!canDeleteWorkspace(db, user, wsRow)) {
-          return sendJson(res, 403, { error: 'Only admins and project owners can change project repos' });
-        }
-        const body = await readJsonBody(req, config.maxBodyBytes);
-        const repo = decodeURIComponent(repoRemoveMatch[1]);
-        const reassignTo = String(body.reassignTo || '').trim();
-        if (repoIdentity(reassignTo) === repoIdentity(repo)) {
-          return sendJson(res, 400, { error: 'Choose a different repo to move memories to' });
-        }
-        const result = removeRepoFromWorkspace(db, ws.id, repo, { reassignTo });
-        if (!result.removed) return sendJson(res, 404, { error: 'Repository not found in this project' });
-        logActivity(db, {
-          workspaceId: ws.id,
-          userId: user.id,
-          kind: 'repo_removed',
-          targetId: ws.id,
-          summary: `Removed repo ${repo} from project memories${reassignTo ? ` — moved to ${reassignTo}` : ''}`,
-        });
-        return sendJson(res, 200, result);
-      }
 
       if (sub.startsWith('/github') || sub.startsWith('/mcp-servers')) {
         return handleWorkspaceIntegrations({ db, config, req, res, method, sub, ws, wsRow, user, improvements, mcpPool });
@@ -918,15 +879,24 @@ export async function handleApiRequest(
         const name = body.name !== undefined ? String(body.name).trim() : ws.name;
         const description =
           body.description !== undefined ? String(body.description).trim() : ws.description;
-        const repos = Array.isArray(body.repos)
-          ? body.repos.map((r) => String(r).trim()).filter(Boolean)
-          : ws.repos;
+        // One repo per project: `project_repo`, or the first of `repos`.
+        const wantedRepo = String(body.project_repo ?? (Array.isArray(body.repos) ? body.repos[0] || '' : ws.project_repo) ?? '')
+          .trim()
+          .replace(/^github\.com\//i, '');
+        if (repoIdentity(wantedRepo) !== repoIdentity(ws.project_repo)) {
+          if (db.prepare('SELECT 1 FROM github_repos WHERE workspace_id = ?').get(ws.id)) {
+            return sendJson(res, 409, { error: 'This project is connected to GitHub: change its repo under GitHub & tools' });
+          }
+          db.prepare('DELETE FROM workspace_repos WHERE workspace_id = ?').run(ws.id);
+        }
+        const repos = wantedRepo ? [wantedRepo] : [];
         const aiBrief =
           body.ai_brief && typeof body.ai_brief === 'object' ? normalizeAiBrief({ ...ws.ai_brief, ...body.ai_brief }) : ws.ai_brief;
         if (!name) return sendJson(res, 400, { error: 'name cannot be empty' });
         db.prepare(
           'UPDATE workspaces SET name = ?, description = ?, repos_json = ?, ai_brief_json = ?, updated_at = ? WHERE id = ?',
         ).run(name, description, JSON.stringify(repos), JSON.stringify(aiBrief || {}), nowIso(), ws.id);
+        setProjectRepo(db, ws.id, wantedRepo);
         return sendJson(res, 200, {
           workspace: serializeWorkspace(findAccessibleWorkspace(db, user, ws.id)),
         });
