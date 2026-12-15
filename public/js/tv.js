@@ -1,4 +1,4 @@
-import { MemoryGraphView, modelName } from './graph.js?v=20261215i';
+import { MemoryGraphView, modelName } from './graph.js?v=20261215n';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
@@ -129,6 +129,7 @@ function renderAiPanel(data) {
   el.classList.toggle('working', working);
   el.classList.toggle('failing', failing);
   el.textContent = `LOCAL AI · ${model} · ${now}${pending}`;
+  pinLogBottom({ snapFlows: true });
 }
 
 async function refreshAiPanel() {
@@ -384,19 +385,28 @@ function logItems() {
 }
 
 /**
- * Model calls still running. Each keeps its own element, and new words are typed
+ * Model calls still running. Each keeps its own element, and new words are paced
  * onto the end instead of the block being redrawn, so lines stay where they are,
  * move up as rows are added and fade out above. Only what is new is appended:
  * each update carries the newest text and the length of all of it.
  */
-const live = new Map(); // llm id -> { el, think, reply }
+const live = new Map(); // llm id -> { el, think, reply, startedAt, transitionUntil }
 const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 let typing = 0;
+let lastFrameAt = 0;
 
-function liveStream(root) {
-  const node = document.createTextNode('');
-  root.append(node);
-  return { node, length: 0, pending: '' };
+function liveStream(flow, txt, box) {
+  const settled = document.createTextNode('');
+  txt.append(settled);
+  return { flow, txt, box, settled, tokens: [], length: 0, pending: '', budget: 0, rate: 60, lastFeedAt: 0, scrollY: 0, lastScrollTop: 0 };
+}
+
+function syncLiveClasses() {
+  const log = $('tvLog');
+  if (!log) return;
+  const visibleCount = Math.min(live.size, 2);
+  log.classList.toggle('has-live', visibleCount > 0);
+  log.classList.toggle('multi-live', visibleCount > 1);
 }
 
 function liveEntry(call) {
@@ -405,65 +415,207 @@ function liveEntry(call) {
   // A line of the log itself, kept across redraws (renderLog puts it back at the bottom).
   const el = document.createElement('li');
   el.className = 'tv-log-line llm live';
-  el.innerHTML = `<div class="head"><span class="t"></span><span class="who"></span><span class="where"></span></div>
+  el.innerHTML = `<div class="head"><span class="t"></span><i class="live-dot" aria-hidden="true"></i><span class="who"></span><span class="phase-pill"></span><span class="elapsed"></span><span class="where"></span></div>
     <div class="what"></div>
-    <div class="flow think"><p><span class="txt"></span><i class="cursor" aria-hidden="true"></i></p></div>
-    <div class="flow reply" hidden><p><span class="label">writes</span> <span class="txt"></span></p></div>`;
-  el.querySelector('.t').textContent = clockTime(call.started_at || new Date().toISOString());
+    <div class="flow-box think-box is-waiting"><div class="flow think"><p><span class="wait-msg">Thinking…</span><span class="txt"></span><i class="cursor" aria-hidden="true"></i></p></div></div>
+    <div class="flow-box reply-box" hidden><div class="flow reply"><p><span class="label">writes</span> <span class="txt"></span><i class="cursor" aria-hidden="true"></i></p></div></div>`;
+  const startedAt = Date.parse(call.started_at || '') || Date.now();
+  el.querySelector('.t').textContent = clockTime(call.started_at || new Date(startedAt).toISOString());
   $('tvLogLines').append(el);
-  entry = { el, think: liveStream(el.querySelector('.think .txt')), reply: liveStream(el.querySelector('.reply .txt')) };
+  entry = {
+    el,
+    startedAt,
+    transitionUntil: 0,
+    think: liveStream(el.querySelector('.flow.think'), el.querySelector('.flow.think .txt'), el.querySelector('.think-box')),
+    reply: liveStream(el.querySelector('.flow.reply'), el.querySelector('.flow.reply .txt'), el.querySelector('.reply-box')),
+  };
   live.set(call.id, entry);
+  syncLiveClasses();
   return entry;
 }
 
 function liveHead(entry, call) {
-  const phase = call.phase === 'writing' ? 'writing' : call.thinking_len ? 'thinking' : 'waiting for the model';
+  const phaseLabel = call.phase === 'writing' ? 'WRITING' : call.thinking_len ? 'THINKING' : 'WAITING';
   const head = entry.el.querySelector('.head');
   head.querySelector('.who').textContent = modelName(call.model, call.host, call.kind);
+  head.querySelector('.phase-pill').textContent = phaseLabel;
+  head.querySelector('.elapsed').textContent = `${Math.max(0, Math.floor((Date.now() - entry.startedAt) / 1000))}s`;
   head.querySelector('.where').textContent = call.workspace_slug || '';
-  entry.el.querySelector('.what').innerHTML = `${taskHtml(call.task)} · ${phase}…`;
-  entry.el.classList.toggle('writing', call.phase === 'writing');
+  entry.el.querySelector('.what').innerHTML = taskHtml(call.task);
+  const wasWriting = entry.el.classList.contains('writing');
+  const isWriting = call.phase === 'writing';
+  entry.el.classList.toggle('writing', isWriting);
+  if (wasWriting !== isWriting) entry.transitionUntil = performance.now() + 300;
 }
 
-/** Queue only the part of `text` this viewer has not seen yet. */
+/** Queue only the part of `text` this viewer has not seen yet and adapt pacing to arrival speed. */
 function liveFeed(stream, text, length) {
   if (!(length > stream.length)) return;
   const fresh = length - stream.length;
   const gap = fresh > text.length; // joined late or missed updates: start from what we have
-  stream.pending += gap ? `${stream.node.length || stream.pending ? ' … ' : '…'}${text}` : text.slice(text.length - fresh);
+  const hasExisting = stream.settled.length || stream.tokens.length || stream.pending;
+  const added = gap ? `${hasExisting ? ' … ' : '…'}${text}` : text.slice(text.length - fresh);
+  if (added) {
+    const now = performance.now();
+    if (stream.lastFeedAt) {
+      const dt = Math.max(0.08, (now - stream.lastFeedAt) / 1000);
+      const instantRate = Math.max(28, Math.min(240, added.length / dt));
+      stream.rate = stream.rate * 0.65 + instantRate * 0.35;
+    }
+    stream.lastFeedAt = now;
+    stream.pending += added;
+    stream.box.classList.remove('is-waiting');
+  }
   stream.length = length;
 }
 
-function liveTypeFrame() {
-  typing = 0;
-  let more = false;
-  for (const entry of live.values()) {
-    for (const stream of [entry.think, entry.reply]) {
-      if (!stream.pending) continue;
-      // Spread each update over a few frames, so text flows instead of jumping.
-      const n = reducedMotion ? stream.pending.length : Math.max(1, Math.ceil(stream.pending.length / 12));
-      stream.node.appendData(stream.pending.slice(0, n));
-      stream.pending = stream.pending.slice(n);
-      if (stream.pending) more = true;
-      // Keep the node small; only rows far above the faded edge are dropped.
-      if (stream.node.length > 4000) {
-        const cut = stream.node.data.indexOf(' ', stream.node.length - 2500);
-        stream.node.deleteData(0, cut > 0 ? cut + 1 : stream.node.length - 2500);
+function takeNextToken(pending, budget) {
+  if (!pending || budget < 1) return '';
+  const m = /^\S*\s+/.exec(pending);
+  if (m && m[0].length <= 14) {
+    return budget >= m[0].length ? m[0] : '';
+  }
+  if (pending.length <= 12) {
+    return budget >= pending.length ? pending : '';
+  }
+  const n = Math.min(pending.length, Math.max(4, Math.floor(budget)), 10);
+  return budget >= n ? pending.slice(0, n) : '';
+}
+
+function coalesceTokens(stream, now) {
+  while (stream.tokens.length > 18 && now - stream.tokens[0].at > 280) {
+    const old = stream.tokens.shift();
+    stream.settled.appendData(old.el.textContent);
+    old.el.remove();
+  }
+  if (stream.settled.length > 3500) {
+    const beforeH = stream.flow.scrollHeight;
+    const cut = stream.settled.data.indexOf(' ', stream.settled.length - 2200);
+    stream.settled.deleteData(0, cut > 0 ? cut + 1 : stream.settled.length - 2200);
+    const diff = beforeH - stream.flow.scrollHeight;
+    if (diff > 0) {
+      stream.scrollY = Math.max(0, stream.scrollY - diff);
+      stream.lastScrollTop = Math.round(stream.scrollY);
+      stream.flow.scrollTop = stream.lastScrollTop;
+    }
+  }
+}
+
+function appendToken(stream, chunk, now) {
+  if (reducedMotion) {
+    stream.settled.appendData(chunk);
+  } else {
+    const span = document.createElement('span');
+    span.className = 'tok';
+    span.textContent = chunk;
+    stream.txt.append(span);
+    stream.tokens.push({ el: span, at: now });
+  }
+  coalesceTokens(stream, now);
+}
+
+/**
+ * Keep the newest text in view. Boxes with hidden overflow are scrolled to their
+ * end: block layout + scrollTop avoids Chromium flex-end overflow clipping, and
+ * re-appending persistent nodes in renderLog() resets scrollTop unless restored.
+ */
+function pinLogBottom({ snapFlows = false } = {}) {
+  const lines = $('tvLogLines');
+  if (lines) {
+    const maxOuter = Math.max(0, lines.scrollHeight - lines.clientHeight);
+    lines.classList.toggle('has-overflow', maxOuter > 2);
+    lines.scrollTop = maxOuter;
+  }
+  if (snapFlows) {
+    for (const entry of live.values()) {
+      for (const stream of [entry.think, entry.reply]) {
+        if (stream.box.hidden) continue;
+        const maxInner = Math.max(0, stream.flow.scrollHeight - stream.flow.clientHeight);
+        stream.flow.classList.toggle('has-overflow', maxInner > 2);
+        stream.scrollY = maxInner;
+        stream.lastScrollTop = maxInner;
+        stream.flow.scrollTop = maxInner;
       }
     }
   }
+}
+
+function liveTypeFrame(now) {
+  typing = 0;
+  const dt = lastFrameAt ? Math.min(0.2, Math.max(0.004, (now - lastFrameAt) / 1000)) : 0.016;
+  lastFrameAt = now;
+  let more = false;
+  let changed = false;
+  for (const entry of live.values()) {
+    const transitioning = now < entry.transitionUntil;
+    if (transitioning) more = true;
+    for (const stream of [entry.think, entry.reply]) {
+      if (stream.box.hidden) continue;
+      if (stream.pending) {
+        if (reducedMotion) {
+          stream.settled.appendData(stream.pending);
+          stream.pending = '';
+          coalesceTokens(stream, now);
+          changed = true;
+        } else {
+          const targetRate = Math.max(stream.rate, stream.pending.length / 0.28);
+          stream.budget += targetRate * dt;
+          while (stream.pending) {
+            const chunk = takeNextToken(stream.pending, stream.budget);
+            if (!chunk) break;
+            stream.budget -= chunk.length;
+            stream.pending = stream.pending.slice(chunk.length);
+            appendToken(stream, chunk, now);
+            changed = true;
+          }
+          stream.flow.classList.toggle('is-typing', Boolean(stream.pending));
+          if (stream.pending) more = true;
+        }
+      } else {
+        stream.budget = 0;
+        stream.flow.classList.remove('is-typing');
+      }
+      const maxInner = Math.max(0, stream.flow.scrollHeight - stream.flow.clientHeight);
+      stream.flow.classList.toggle('has-overflow', maxInner > 2);
+      if (reducedMotion || Math.abs(maxInner - stream.scrollY) < 1) {
+        stream.scrollY = maxInner;
+      } else {
+        const eased = stream.scrollY + (maxInner - stream.scrollY) * (1 - Math.exp(-16 * dt));
+        // Keep the newest line + cursor inside the bottom padding cushion even on the wrap frame.
+        stream.scrollY = Math.max(eased, maxInner - 8);
+        more = true;
+      }
+      const rounded = Math.round(stream.scrollY);
+      if (rounded !== stream.lastScrollTop) {
+        stream.lastScrollTop = rounded;
+        stream.flow.scrollTop = rounded;
+        changed = true;
+      }
+    }
+  }
+  if (changed) pinLogBottom();
   if (more) typing = requestAnimationFrame(liveTypeFrame);
+  else lastFrameAt = 0;
 }
 
 function liveUpdate(call) {
   if (call.kind === 'embed') return;
   const entry = liveEntry(call);
   liveHead(entry, call);
-  if (call.thinking_hidden && !entry.think.node.length) entry.think.node.data = '[hidden: looks like a secret]';
-  else liveFeed(entry.think, call.thinking_tail || '', Number(call.thinking_len || 0));
-  const reply = entry.el.querySelector('.reply');
-  reply.hidden = !(state.verbose && call.response_len);
+  if (call.thinking_hidden) {
+    if (!entry.think.settled.length && !entry.think.tokens.length) {
+      entry.think.settled.data = '[hidden: looks like a secret]';
+      entry.think.box.classList.remove('is-waiting');
+    }
+  } else {
+    liveFeed(entry.think, call.thinking_tail || '', Number(call.thinking_len || 0));
+  }
+  const showReply = Boolean(state.verbose && call.response_len);
+  const wasReplyHidden = entry.reply.box.hidden;
+  entry.reply.box.hidden = !showReply;
   if (state.verbose) liveFeed(entry.reply, call.response_tail || '', Number(call.response_len || 0));
+  syncLiveClasses();
+  pinLogBottom({ snapFlows: wasReplyHidden && showReply });
   if (!typing) typing = requestAnimationFrame(liveTypeFrame);
 }
 
@@ -472,13 +624,20 @@ function liveDone(id) {
   if (!entry) return;
   live.delete(id);
   entry.el.classList.add('done');
-  setTimeout(() => entry.el.remove(), 700);
+  syncLiveClasses();
+  pinLogBottom({ snapFlows: true });
+  setTimeout(() => {
+    entry.el.remove();
+    pinLogBottom({ snapFlows: true });
+  }, 700);
 }
 
 function liveReset(calls) {
   for (const entry of live.values()) entry.el.remove();
   live.clear();
+  syncLiveClasses();
   for (const call of calls) liveUpdate(call);
+  pinLogBottom({ snapFlows: true });
 }
 
 /** One model run: what ran, for which task, how long, what it was thinking, and (verbose) what went in and out. */
@@ -507,12 +666,12 @@ function renderLog() {
   const max = (column ? 8 : 6) + (state.verbose ? 2 : 0);
   const lines = logItems().slice(0, max).reverse(); // newest at the bottom
   const total = lines.length;
-  const fade = column ? 0.11 : 0.14;
+  const fade = column ? 0.085 : 0.11;
   $('tvLogLines').innerHTML =
     lines
       .map((item, i) => {
         const age = total - 1 - i; // 0 = newest
-        const opacity = Math.max(0.1, 1 - age * fade);
+        const opacity = Math.max(0.36, 1 - age * fade);
         if (item.call) return llmLine(item.call, opacity);
         const d = describeEvent(item.ev);
         return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
@@ -525,6 +684,8 @@ function renderLog() {
   const running = [...live.values()].slice(-2);
   for (const entry of running) $('tvLogLines').append(entry.el);
   for (const entry of live.values()) if (!running.includes(entry)) entry.el.remove();
+  syncLiveClasses();
+  pinLogBottom({ snapFlows: true });
 }
 
 /** Top bar: is the model busy right now, and how fast was the last answer. */
@@ -558,6 +719,7 @@ function placeLog() {
   el.classList.toggle('column', column);
   el.style.width = column ? `${slot.w}px` : '';
   if (changed) renderLog();
+  else pinLogBottom({ snapFlows: true });
 }
 
 /** Faint background ticker with the raw detail behind every event. */
@@ -875,22 +1037,35 @@ function placeRepoMaps() {
     const spots = [clamp(hub.x + reach, cell.x + margin, cell.x + cell.w - w - margin), clamp(hub.x - reach - w, cell.x + margin, cell.x + cell.w - w - margin)];
     const hits = (x) => logBox && x < logBox.right && x + w > logBox.left && y < logBox.bottom && y + h > logBox.top;
     const x = hits(spots[0]) && !hits(spots[1]) ? spots[1] : spots[0];
-    el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    const tx = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    if (el.dataset.tx !== tx) {
+      el.dataset.tx = tx;
+      el.style.transform = tx;
+    }
 
     // Connectors: repo node -> the live log row -> the folder it is working in (around the map, never across other blocks).
     const set = linkSet(full);
     const marker = el.classList.contains('active') ? el.querySelector('.rs-mark') : null;
     if (!marker || !node) {
-      set.g.style.display = 'none';
+      if (set.vis1 !== false) {
+        set.vis1 = false;
+        set.g.style.display = 'none';
+      }
       continue;
     }
-    set.g.style.display = '';
+    if (set.vis1 !== true) {
+      set.vis1 = true;
+      set.g.style.display = '';
+    }
     const m = marker.getBoundingClientRect();
     const mx = m.left + m.width / 2;
     const my = m.top + m.height / 2;
     const d1 = `M ${node.x + node.radius + 2} ${node.y - 5} L ${mx} ${my}`;
-    set.glow.setAttribute('d', d1);
-    set.flow.setAttribute('d', d1);
+    if (set.d1 !== d1) {
+      set.d1 = d1;
+      set.glow.setAttribute('d', d1);
+      set.flow.setAttribute('d', d1);
+    }
     const blk = el.querySelector('.rs-blk.here');
     const map = el.querySelector('.rs-map');
     if (blk && map) {
@@ -902,12 +1077,25 @@ function placeRepoMaps() {
       const ty = b.top + b.height / 2;
       const ex = left ? b.left : b.right;
       const d2 = `M ${mx} ${my} L ${mx} ${chan} L ${gx} ${chan} L ${gx} ${ty} L ${ex} ${ty}`;
-      set.glow2.setAttribute('d', d2);
-      set.flow2.setAttribute('d', d2);
-      set.dot.setAttribute('cx', ex);
-      set.dot.setAttribute('cy', ty);
-      set.glow2.style.display = set.flow2.style.display = set.dot.style.display = '';
-    } else {
+      if (set.d2 !== d2) {
+        set.d2 = d2;
+        set.glow2.setAttribute('d', d2);
+        set.flow2.setAttribute('d', d2);
+      }
+      if (set.cx !== ex) {
+        set.cx = ex;
+        set.dot.setAttribute('cx', ex);
+      }
+      if (set.cy !== ty) {
+        set.cy = ty;
+        set.dot.setAttribute('cy', ty);
+      }
+      if (set.vis2 !== true) {
+        set.vis2 = true;
+        set.glow2.style.display = set.flow2.style.display = set.dot.style.display = '';
+      }
+    } else if (set.vis2 !== false) {
+      set.vis2 = false;
       set.glow2.style.display = set.flow2.style.display = set.dot.style.display = 'none';
     }
   }
@@ -919,7 +1107,24 @@ function placeRepoMaps() {
 }
 
 setInterval(() => {
-  if (state.repos.size) renderRepoMaps();
+  if (state.repos.size) {
+    let activeChanged = false;
+    const nowMs = Date.now();
+    for (const [full, el] of repoEls) {
+      const rep = state.repos.get(full);
+      if (rep && el.classList.contains('active') !== repoActive(rep)) activeChanged = true;
+      for (const t of el.querySelectorAll('time[data-at]')) t.textContent = ago(Number(t.dataset.at));
+      for (const s of el.querySelectorAll('.rs-secs')) s.textContent = Math.max(0, Math.floor((nowMs - Number(s.dataset.start)) / 1000));
+    }
+    if (activeChanged) renderRepoMaps();
+  }
+  if (live.size) {
+    const now = Date.now();
+    for (const entry of live.values()) {
+      const el = entry.el.querySelector('.elapsed');
+      if (el) el.textContent = `${Math.max(0, Math.floor((now - entry.startedAt) / 1000))}s`;
+    }
+  }
 }, 1000);
 
 function renderFeed() {
@@ -1097,9 +1302,9 @@ async function startLiveMap() {
       },
     });
     state.graphView.setTvDisplayMode(true);
-    state.graphView.onFrame = () => {
+    state.graphView.onFrame = (geometryChanged = true) => {
       followCallout();
-      placeRepoMaps();
+      if (geometryChanged) placeRepoMaps();
     };
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
