@@ -20,7 +20,7 @@ import { TASK, taskLabel } from './ai-intent.js';
 import { fixLimit } from './ai-priority.js';
 import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
-import { fixSystem, learnSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
+import { changeSystem, fixSystem, learnSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
 import { normalizeAiBrief, parseJson } from './db.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
@@ -684,197 +684,330 @@ export function createGitHubReviewer(
   const solvableIssues = async (repoRow, scope) =>
     (await issuesToSolve(repoRow, scope)).filter((issue) => !(issue.labels || []).some((l) => (typeof l === 'string' ? l : l?.name) === HUMAN_LABEL));
 
+  /** Applies the model's file replacements only after the same checks every AI write gets. */
+  async function preparePatches(ws, repoRow, output, ref) {
+    const repo = repoRow.full_name;
+    const patches = new Map();
+    for (const raw of Array.isArray(output?.patches) ? output.patches : []) {
+      const path = String(raw?.path || '').replace(/^\/+/, '').trim();
+      const content = String(raw?.content || '');
+      if (!path || !CODE_RE.test(path) || SKIP_RE.test(path) || !content || patches.has(path)) continue;
+      patches.set(path, { path, content, explanation: String(raw?.explanation || '').slice(0, 400) });
+    }
+    const candidates = [...patches.values()].slice(0, MAX_PATCH_FILES);
+    if (!candidates.length) return { prepared: [], reason: 'the model returned no usable file replacements' };
+    const learnings = listLearnings(db, ws.id, { status: 'active', excludePersonal: true });
+    const prepared = [];
+    for (const patch of candidates) {
+      const original = await client.getFile(repoRow.installation_id, repo, patch.path, ref);
+      if (!original?.sha || !original.text) return { prepared, reason: `could not read ${patch.path} on ${ref}` };
+      if (patch.content === original.text) continue; // Already fixed or a no-op.
+      if (patch.content.length < original.text.length * 0.5 || patch.content.length > MAX_FILE_BYTES) {
+        return { prepared, reason: `replacement for ${patch.path} looks truncated or too large` };
+      }
+      const guard = checkDiffAgainstMemories({
+        diff: replacementDiff(patch.path, original.text, patch.content),
+        files: [patch.path],
+        learnings,
+        repo: repoShortName(repo),
+      });
+      if (!guard.passed) return { prepared, reason: `would break team rules: ${guard.conflicts.map((c) => c.title).join(', ')}` };
+      prepared.push({ ...patch, sha: original.sha, before: original.text });
+    }
+    return { prepared, reason: prepared.length ? '' : 'the file was already fixed' };
+  }
+
+  /**
+   * One issue: a fix PR when the model is confident, else a handoff comment.
+   * `force` (an @AI-vall request) tries again even if the issue was handled before;
+   * `request` / `by` add the person's words to the prompt.
+   * Returns { pr, handoff, url } or { stop: true } when the local AI was switched off.
+   */
+  async function solveIssue(ws, repoRow, listed, { result = { attempted: 0, prs: 0, handoffs: 0, errors: [] }, force = false, request = '', by = '' } = {}) {
+    const repo = repoRow.full_name;
+    const base = repoRow.default_branch || 'main';
+    const mention = mentionFor(config, repo);
+    const owner = repo.split('/')[0];
+    const autoMerge = gh.autoMerge !== false && Boolean(repoRow.auto_merge);
+    const number = Number(listed.number);
+    const issue = (await client.getIssue(repoRow.installation_id, repo, number).catch(() => listed)) || listed;
+    const hash = force ? sha('issue_request', repo, number, request, Date.now()) : issueHash(repo, issue);
+    if (!force && handled(hash)) return {};
+
+    result.attempted += 1;
+    let pr = null;
+    let branched = false;
+    let comment = null;
+    let reason = '';
+    let files = [];
+    let summary = '';
+    let confidence = 0;
+    let model = '';
+    try {
+      const { output, provider } = await runToolAgent({
+        db,
+        config,
+        workspace: ws,
+        fetchImpl,
+        schema: FIX_SCHEMA,
+        task: `${TASK.fix} #${number}`,
+        llmContext: { repo },
+        tools: fixTools(ws, repoRow, base),
+        onToolCall: onTool(ws, repo, `${TASK.fix} #${number}`),
+        maxSteps: 5,
+        system: fixSystem({ project: ws.name, repo, brief: briefFor(ws, repoRow, true) }),
+        prompt: [
+          `Issue #${number}: ${issue.title}`,
+          String(issue.body || '').slice(0, 3000),
+          request ? `Request from @${by || 'the team'}: ${String(request).slice(0, 1500)}` : '',
+          `Default branch: ${base}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      });
+      model = provider?.model ? ` (${provider.model})` : '';
+      confidence = Math.min(1, Math.max(0, Number(output?.confidence) || 0));
+      summary = String(output?.summary || '').trim().slice(0, 1500);
+
+      if (output?.can_fix !== true || confidence < (gh.fixConfidence ?? 0.9)) {
+        reason =
+          output?.can_fix === false
+            ? String(output?.handoff_reason || 'the local model was not confident').slice(0, 500)
+            : `confidence ${confidence.toFixed(2)} is below the ${gh.fixConfidence ?? 0.9} threshold`;
+      } else {
+        const ready = await preparePatches(ws, repoRow, output, base);
+        const prepared = ready.prepared;
+        reason = ready.reason;
+        files = prepared.map((patch) => patch.path);
+        if (!reason) {
+          const baseRef = await client.getRef(repoRow.installation_id, repo, base);
+          const baseSha = baseRef?.object?.sha;
+          if (!baseSha) throw new Error(`could not read ref ${base}`);
+          const branch = `${BRANCH_PREFIX}issue-${number}-${String(baseSha).slice(0, 7)}`;
+          const existing = await client.getRef(repoRow.installation_id, repo, branch).catch(() => null);
+          if (existing) {
+            reason = `a fix branch already exists (${branch})`;
+          } else {
+            await client.createRef(repoRow.installation_id, repo, { branch, sha: baseSha });
+            branched = true;
+            for (const patch of prepared) {
+              await client.putFile(repoRow.installation_id, repo, {
+                path: patch.path,
+                content: patch.content,
+                sha: patch.sha,
+                branch,
+                message: `Fix #${number}: ${issue.title}`.slice(0, 200),
+              });
+            }
+            const details = prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n');
+            pr = await client.createPull(repoRow.installation_id, repo, {
+              title: `[local AI] Fix #${number}: ${issue.title}`.slice(0, 150),
+              head: branch,
+              base,
+              body: [
+                HEADER.replace('Trail local AI**', `Trail local AI${model}**`),
+                `Fixes #${number}`,
+                summary,
+                details,
+                autoMerge
+                  ? `${mention} this is merged automatically once every CI check passes (never without CI). Close it to stop that. Generated by a small local model.`
+                  : `${mention} please review before merging. Generated by a small local model; verify every line and run the tests.`,
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            });
+            result.prs += 1;
+            count('fixes', 1);
+          }
+        }
+      }
+    } catch (err) {
+      if (err?.name === 'LocalAiOffError') return { stop: true }; // switched off: try again when a model is on
+      const tries = (fixTries.get(hash) || 0) + 1;
+      fixTries.set(hash, tries);
+      if (!branched && tries < FIX_TRIES && !force) {
+        result.errors.push(`issue #${number}: ${err.message}`);
+        return {};
+      }
+      reason = `fix failed: ${err.message}`;
+    }
+
+    try {
+      const body = pr
+        ? `${mention} I opened ${pr.html_url || 'a pull request'} with a fix for this issue. ${summary}\n\n_Generated by a small local model${model}; ${
+            autoMerge ? 'it is merged automatically once every CI check passes._' : 'please review every line before merging._'
+          }`
+        : [
+            `${handoffMention(mention, owner)} I could not safely solve this issue: ${reason || 'no confident fix found'}.`,
+            'Hand this to a bigger coding AI (Claude Code / Antigravity CLI) with this prompt:',
+            `\`\`\`\n${clipText(handoffPrompt(ws, repoRow, issue, reason, files), 5000)}\n\`\`\``,
+          ].join('\n\n');
+      comment = await client.createIssueComment(repoRow.installation_id, repo, number, body);
+      if (!pr) {
+        result.handoffs += 1;
+        // Organizations cannot be assigned; the mention above still reaches the configured people.
+        if (!issue.assignees?.length) await client.addAssignee?.(repoRow.installation_id, repo, number, owner).catch(() => {});
+      }
+    } catch (err) {
+      result.errors.push(`issue #${number} comment: ${err.message}`);
+    }
+
+    saveFinding(
+      ws,
+      repo,
+      force ? 'issue_request' : 'issue_fix', // a person's request never uses up the daily fix limit
+      `issue#${number}`,
+      {
+        title: String(issue.title || '').slice(0, 160),
+        body: summary || reason,
+        severity: 'low',
+        confidence,
+        path: files[0] || '',
+      },
+      hash,
+      pr ? 'posted' : 'handoff',
+      pr?.html_url || comment?.html_url || '',
+    );
+    publish(ws, pr ? 'ai_github_fix' : 'ai_github_handoff', `${pr ? 'Opened fix PR' : 'Handed off issue'} on ${repo}#${number}`, {
+      nodeIds: memNodes(ws, repo),
+      meta: { repo, number, url: pr?.html_url || comment?.html_url || '', files, confidence, pr: Boolean(pr) },
+    });
+    return { pr: Boolean(pr), handoff: !pr, url: pr?.html_url || comment?.html_url || '', reason };
+  }
+
+  /**
+   * "@AI-vall …" in a PR comment: make the change asked for. On a branch the AI
+   * opened it pushes a commit; on anyone else's it replies with the change as a diff.
+   */
+  async function changePull(ws, repoRow, number, { request = '', by = '' } = {}) {
+    const repo = repoRow.full_name;
+    const reply = (body) => client.createIssueComment(repoRow.installation_id, repo, number, body).catch(() => null);
+    const pull = await client.getPull(repoRow.installation_id, repo, number);
+    const who = by ? `@${by} ` : '';
+    if (!pull || pull.state !== 'open') {
+      const c = await reply(`${who}this pull request is closed, so I left it alone.`);
+      return { url: c?.html_url || '', pushed: false };
+    }
+    const headRef = pull.head?.ref || '';
+    const own = headRef.startsWith(BRANCH_PREFIX) && (!pull.head?.repo?.full_name || pull.head.repo.full_name === repo);
+    const files = ((await client.getPullFiles(repoRow.installation_id, repo, number).catch(() => [])) || []).map((f) => f.filename).filter(Boolean);
+    const task = `${TASK.change} #${number}`;
+    let reason = '';
+    let summary = '';
+    let prepared = [];
+    try {
+      const { output } = await runToolAgent({
+        db,
+        config,
+        workspace: ws,
+        fetchImpl,
+        schema: FIX_SCHEMA,
+        task,
+        llmContext: { repo },
+        tools: fixTools(ws, repoRow, headRef),
+        onToolCall: onTool(ws, repo, task),
+        maxSteps: 5,
+        system: changeSystem({ project: ws.name, repo, brief: briefFor(ws, repoRow, true) }),
+        prompt: [
+          `Pull request #${number}: ${pull.title || ''}`,
+          String(pull.body || '').slice(0, 2000),
+          files.length ? `Files changed in this PR: ${files.slice(0, 30).join(', ')}` : '',
+          `Branch: ${headRef}`,
+          `Request from @${by || 'the team'}: ${String(request).slice(0, 1500)}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      });
+      summary = String(output?.summary || '').trim().slice(0, 1500);
+      const confidence = Math.min(1, Math.max(0, Number(output?.confidence) || 0));
+      if (output?.can_fix !== true || confidence < (gh.fixConfidence ?? 0.9)) {
+        reason =
+          output?.can_fix === false
+            ? String(output?.handoff_reason || 'the local model was not confident').slice(0, 500)
+            : `confidence ${confidence.toFixed(2)} is below the ${gh.fixConfidence ?? 0.9} threshold`;
+      } else {
+        const ready = await preparePatches(ws, repoRow, output, headRef);
+        prepared = ready.prepared;
+        reason = ready.reason;
+      }
+    } catch (err) {
+      if (err?.name === 'LocalAiOffError') throw err;
+      reason = `the change failed: ${err.message}`;
+    }
+
+    let body;
+    let pushed = false;
+    if (reason) {
+      body = `${who}I could not make this change safely: ${reason}.`;
+    } else if (own) {
+      for (const patch of prepared) {
+        await client.putFile(repoRow.installation_id, repo, {
+          path: patch.path,
+          content: patch.content,
+          sha: patch.sha,
+          branch: headRef,
+          message: `${by ? `Requested by @${by}: ` : ''}${summary || 'change from review'}`.slice(0, 200),
+        });
+      }
+      pushed = true;
+      count('fixes', 1);
+      body = [`${who}I pushed the change to \`${headRef}\`. ${summary}`, prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n'), '_Generated by a small local model; CI runs again before anything merges._']
+        .filter(Boolean)
+        .join('\n\n');
+    } else {
+      const diffs = prepared.map((p) => `\`\`\`diff\n${clipText(replacementDiff(p.path, p.before, p.content), 3000)}\n\`\`\``).join('\n\n');
+      body = [`${who}this branch is not one I opened, so here is the change to apply yourself. ${summary}`, diffs, '_Generated by a small local model; check every line._']
+        .filter(Boolean)
+        .join('\n\n');
+    }
+    const comment = await reply(body);
+    const url = comment?.html_url || pull.html_url || '';
+    publish(ws, 'ai_github_change', `${pushed ? 'Pushed a requested change to' : reason ? 'Could not change' : 'Suggested a change on'} ${repo}#${number}`, {
+      nodeIds: memNodes(ws, repo),
+      meta: { repo, number, url, files: prepared.map((p) => p.path), pushed, by, intent: task },
+    });
+    return { url, pushed, reason };
+  }
+
+  /** Does one "@AI-vall" request. The project's issue switch and the hub's issues=off still apply. */
+  async function runRequestInner(ws, req) {
+    const repoRow = reposFor(ws.id).find((r) => r.full_name === req.repo);
+    if (!repoRow) return { status: 'failed', url: '' };
+    const allowed = gh.autoFix !== false && aiOptions(db, config).issues.value !== 'off' && projectAiOptions(db, ws.id).issues;
+    if (!allowed) {
+      const c = await client
+        .createIssueComment(repoRow.installation_id, req.repo, req.number, `@${req.requested_by} AI-vall is switched off for GitHub work in this project, so I left this alone.`)
+        .catch(() => null);
+      return { status: 'failed', url: c?.html_url || '' };
+    }
+    if (req.kind === 'pull') {
+      const r = await changePull(ws, repoRow, req.number, { request: req.request, by: req.requested_by });
+      return { status: r.reason ? 'declined' : 'done', url: r.url };
+    }
+    const r = await solveIssue(ws, repoRow, { number: req.number }, { force: true, request: req.request, by: req.requested_by });
+    if (r.stop) return { status: 'queued', url: '' };
+    return { status: r.pr ? 'done' : 'handed_off', url: r.url || '' };
+  }
+  const runRequest = (ws, req) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runRequestInner(ws, req));
+
   /** Fix confident AI issues in a branch + PR; hand the rest to a person or a bigger AI. */
   async function fixIssues(ws, repoRow) {
     const result = { attempted: 0, prs: 0, handoffs: 0, errors: [] };
     const scope = aiOptions(db, config).issues.value;
     if (gh.autoFix === false || !repoRow.auto_fix || scope === 'off' || !projectAiOptions(db, ws.id).issues) return result;
     const repo = repoRow.full_name;
-    const base = repoRow.default_branch || 'main';
-    const mention = mentionFor(config, repo);
-    const owner = repo.split('/')[0];
     const solvable = await solvableIssues(repoRow, scope);
     const open = solvable.slice(0, gh.maxFixesPerPass ?? DEFAULT_MAX_FIXES_PER_PASS);
     const dailyLimit = fixLimit(solvable.length, gh.maxFixesPerDay ?? 1);
-    const autoMerge = gh.autoMerge !== false && Boolean(repoRow.auto_merge);
     let postedToday = fixesToday(repo);
     let handedToday = handoffsToday(repo);
 
     for (const listed of open) {
-      const number = Number(listed.number);
-      if (!number || postedToday >= dailyLimit || handedToday >= MAX_HANDOFFS_PER_DAY) continue;
-      const issue = (await client.getIssue(repoRow.installation_id, repo, number).catch(() => listed)) || listed;
-      const hash = issueHash(repo, issue);
-      if (handled(hash)) continue;
-
-      result.attempted += 1;
-      let pr = null;
-      let branched = false;
-      let comment = null;
-      let reason = '';
-      let files = [];
-      let summary = '';
-      let confidence = 0;
-      let model = '';
-      try {
-        const { output, provider } = await runToolAgent({
-          db,
-          config,
-          workspace: ws,
-          fetchImpl,
-          schema: FIX_SCHEMA,
-          task: `${TASK.fix} #${number}`,
-          llmContext: { repo },
-          tools: fixTools(ws, repoRow, base),
-          onToolCall: onTool(ws, repo, `${TASK.fix} #${number}`),
-          maxSteps: 5,
-          system: fixSystem({ project: ws.name, repo, brief: briefFor(ws, repoRow, true) }),
-          prompt: [`Issue #${number}: ${issue.title}`, String(issue.body || '').slice(0, 3000), `Default branch: ${base}`].join('\n\n'),
-        });
-        model = provider?.model ? ` (${provider.model})` : '';
-        confidence = Math.min(1, Math.max(0, Number(output?.confidence) || 0));
-        summary = String(output?.summary || '').trim().slice(0, 1500);
-
-        const patches = new Map();
-        for (const raw of Array.isArray(output?.patches) ? output.patches : []) {
-          const path = String(raw?.path || '').replace(/^\/+/, '').trim();
-          const content = String(raw?.content || '');
-          if (!path || !CODE_RE.test(path) || SKIP_RE.test(path) || !content || patches.has(path)) continue;
-          patches.set(path, { path, content, explanation: String(raw?.explanation || '').slice(0, 400) });
-        }
-        const candidates = [...patches.values()].slice(0, MAX_PATCH_FILES);
-
-        if (output?.can_fix !== true || confidence < (gh.fixConfidence ?? 0.9)) {
-          reason =
-            output?.can_fix === false
-              ? String(output?.handoff_reason || 'the local model was not confident').slice(0, 500)
-              : `confidence ${confidence.toFixed(2)} is below the ${gh.fixConfidence ?? 0.9} threshold`;
-        } else if (!candidates.length) {
-          reason = 'the model returned no usable file replacements';
-        } else {
-          const learnings = listLearnings(db, ws.id, { status: 'active', excludePersonal: true });
-          const prepared = [];
-          for (const patch of candidates) {
-            const original = await client.getFile(repoRow.installation_id, repo, patch.path, base);
-            if (!original?.sha || !original.text) {
-              reason = `could not read ${patch.path} on ${base}`;
-              break;
-            }
-            if (patch.content === original.text) continue; // Already fixed or a no-op.
-            if (patch.content.length < original.text.length * 0.5 || patch.content.length > MAX_FILE_BYTES) {
-              reason = `replacement for ${patch.path} looks truncated or too large`;
-              break;
-            }
-            const guard = checkDiffAgainstMemories({
-              diff: replacementDiff(patch.path, original.text, patch.content),
-              files: [patch.path],
-              learnings,
-              repo: repoShortName(repo),
-            });
-            if (!guard.passed) {
-              reason = `would break team rules: ${guard.conflicts.map((c) => c.title).join(', ')}`;
-              break;
-            }
-            prepared.push({ ...patch, sha: original.sha });
-          }
-          files = prepared.map((patch) => patch.path);
-
-          if (!reason && !prepared.length) reason = 'the file was already fixed';
-          if (!reason) {
-            const baseRef = await client.getRef(repoRow.installation_id, repo, base);
-            const baseSha = baseRef?.object?.sha;
-            if (!baseSha) throw new Error(`could not read ref ${base}`);
-            const branch = `${BRANCH_PREFIX}issue-${number}-${String(baseSha).slice(0, 7)}`;
-            const existing = await client.getRef(repoRow.installation_id, repo, branch).catch(() => null);
-            if (existing) {
-              reason = `a fix branch already exists (${branch})`;
-            } else {
-              await client.createRef(repoRow.installation_id, repo, { branch, sha: baseSha });
-              branched = true;
-              for (const patch of prepared) {
-                await client.putFile(repoRow.installation_id, repo, {
-                  path: patch.path,
-                  content: patch.content,
-                  sha: patch.sha,
-                  branch,
-                  message: `Fix #${number}: ${issue.title}`.slice(0, 200),
-                });
-              }
-              const details = prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n');
-              pr = await client.createPull(repoRow.installation_id, repo, {
-                title: `[local AI] Fix #${number}: ${issue.title}`.slice(0, 150),
-                head: branch,
-                base,
-                body: [
-                  HEADER.replace('Trail local AI**', `Trail local AI${model}**`),
-                  `Fixes #${number}`,
-                  summary,
-                  details,
-                  autoMerge
-                    ? `${mention} this is merged automatically once every CI check passes (never without CI). Close it to stop that. Generated by a small local model.`
-                    : `${mention} please review before merging. Generated by a small local model; verify every line and run the tests.`,
-                ]
-                  .filter(Boolean)
-                  .join('\n\n'),
-              });
-              result.prs += 1;
-              postedToday += 1;
-              count('fixes', 1);
-            }
-          }
-        }
-      } catch (err) {
-        if (err?.name === 'LocalAiOffError') break; // switched off: try again when a model is on
-        const tries = (fixTries.get(hash) || 0) + 1;
-        fixTries.set(hash, tries);
-        if (!branched && tries < FIX_TRIES) {
-          result.errors.push(`issue #${number}: ${err.message}`);
-          continue;
-        }
-        reason = `fix failed: ${err.message}`;
-      }
-
-      try {
-        const body = pr
-          ? `${mention} I opened ${pr.html_url || 'a pull request'} with a fix for this issue. ${summary}\n\n_Generated by a small local model${model}; ${
-              autoMerge ? 'it is merged automatically once every CI check passes._' : 'please review every line before merging._'
-            }`
-          : [
-              `${handoffMention(mention, owner)} I could not safely solve this issue: ${reason || 'no confident fix found'}.`,
-              'Hand this to a bigger coding AI (Claude Code / Antigravity CLI) with this prompt:',
-              `\`\`\`\n${clipText(handoffPrompt(ws, repoRow, issue, reason, files), 5000)}\n\`\`\``,
-            ].join('\n\n');
-        comment = await client.createIssueComment(repoRow.installation_id, repo, number, body);
-        if (!pr) {
-          result.handoffs += 1;
-          handedToday += 1;
-          // Organizations cannot be assigned; the mention above still reaches the configured people.
-          if (!issue.assignees?.length) await client.addAssignee?.(repoRow.installation_id, repo, number, owner).catch(() => {});
-        }
-      } catch (err) {
-        result.errors.push(`issue #${number} comment: ${err.message}`);
-      }
-
-      saveFinding(
-        ws,
-        repo,
-        'issue_fix',
-        `issue#${number}`,
-        {
-          title: String(issue.title || '').slice(0, 160),
-          body: summary || reason,
-          severity: 'low',
-          confidence,
-          path: files[0] || '',
-        },
-        hash,
-        pr ? 'posted' : 'handoff',
-        pr?.html_url || comment?.html_url || '',
-      );
-      publish(ws, pr ? 'ai_github_fix' : 'ai_github_handoff', `${pr ? 'Opened fix PR' : 'Handed off issue'} on ${repo}#${number}`, {
-        nodeIds: memNodes(ws, repo),
-        meta: { repo, number, url: pr?.html_url || comment?.html_url || '', files, confidence, pr: Boolean(pr) },
-      });
+      if (!Number(listed.number) || postedToday >= dailyLimit || handedToday >= MAX_HANDOFFS_PER_DAY) continue;
+      const done = await solveIssue(ws, repoRow, listed, { result });
+      if (done.stop) break;
+      if (done.pr) postedToday += 1;
+      else if (done.handoff) handedToday += 1;
     }
     return result;
   }
@@ -1176,5 +1309,5 @@ export function createGitHubReviewer(
     return rows.length;
   }
 
-  return { runWorkspace, runTask, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
+  return { client, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
 }

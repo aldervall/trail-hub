@@ -492,6 +492,22 @@ export function openDatabase(dbPath) {
       PRIMARY KEY (workspace_id, id)
     );
 
+    -- "@AI-vall" mentions from the repo team on an issue or PR: done before any other task.
+    CREATE TABLE IF NOT EXISTS ai_requests (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      repo TEXT NOT NULL,
+      number INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      request TEXT NOT NULL DEFAULT '',
+      requested_by TEXT NOT NULL DEFAULT '',
+      comment_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'queued',
+      result_url TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     -- When the local AI last ran each ranked task ('memory', 'fix', 'sweep') on a project, for rotation.
     CREATE TABLE IF NOT EXISTS project_ai_tasks (
       workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

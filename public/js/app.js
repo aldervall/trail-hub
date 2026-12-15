@@ -2066,7 +2066,7 @@ function mountAiPanel() {
       .map((q) => {
         const later = (q.next || []).map((n) => `${n.intent}${where(n)}: ${n.why}`).join(' · ');
         return `<div class="ai-model${q.rank ? '' : ' muted'}">
-          <span class="grow"><b>${q.rank ? `${q.rank}. ` : ''}${esc(q.intent)}${esc(where(q))} · ${esc(q.workspace)}</b><small>${esc(q.rank ? q.why : `Nothing due: ${q.why}`)}${later ? ` · later: ${esc(later)}` : ''}</small></span>
+          <span class="grow"><b>${q.star ? '★ ' : q.rank ? `${q.rank}. ` : ''}${esc(q.intent)}${esc(where(q))} · ${esc(q.workspace)}</b><small>${esc(q.rank ? q.why : `Nothing due: ${q.why}`)}${later ? ` · later: ${esc(later)}` : ''}</small></span>
           <span class="muted sm">${q.slug === busy ? 'Working now' : ''}</span>
         </div>`;
       })

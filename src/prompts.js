@@ -45,6 +45,20 @@ export function sweepSystem({ project, repo, brief = '' }) {
     .join('\n');
 }
 
+export function changeSystem({ project, repo, brief = '' }) {
+  return [
+    `You change an open pull request in ${repo} for the "${project}" project, as a person on the team asked in a comment.`,
+    'Read the changed files on the PR branch with the repo tools, and search the team memories first.',
+    'Do only what the request asks. Return complete replacement file contents for only the files you must change, with every unrelated line preserved.',
+    'Never invent code you have not read. Change at most two files.',
+    'If the request is unclear or you cannot be sure the change is correct, set can_fix to false and explain why in handoff_reason.',
+    'Give an honest confidence between 0 and 1; only claim >= 0.9 when you have read the file.',
+    brief,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 export function fixSystem({ project, repo, brief = '' }) {
   return [
     `You fix GitHub issues for the "${project}" project in ${repo}.`,

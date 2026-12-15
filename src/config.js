@@ -137,6 +137,8 @@ export function loadConfig(env = process.env) {
     // Who gets @mentioned on fixes/handoffs. Comma- or space-separated handles
     // are allowed; an empty value falls back to the repository owner.
     mention: String(env.GITHUB_MENTION || '').trim(),
+    // The name the repo team writes in an issue or PR comment to call the local AI in.
+    summon: String(env.GITHUB_SUMMON || '@AI-vall').trim().replace(/^@?/, '@'),
   };
   // Semgrep pre-scan for PR reviews (all projects). Quietly off if not installed.
   const semgrep = {
