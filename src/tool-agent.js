@@ -11,6 +11,7 @@ import { callLocalChat, parseJsonObject } from './local-llm.js';
 import { listLearnings } from './memory.js';
 import { rankLearningsSemantic } from './embeddings.js';
 import { toolResultText } from './mcp-client.js';
+import { UNTRUSTED, readWebPage, webSearch } from './web-search.js';
 
 const MAX_RESULT_CHARS = 3000;
 const MAX_CALLS_PER_STEP = 3;
@@ -66,6 +67,36 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
       },
     );
   }
+
+  // Web search (SearXNG) and public page reads. Every link the tools hand out is
+  // remembered, so a finding can only cite a source the model really saw.
+  const seenUrls = new Set();
+  if (config?.web?.enabled) {
+    tools.push(
+      {
+        name: 'search_web',
+        description:
+          'Search the web for current docs, deprecations, security advice and better ways to do something. Search general terms (library, API, error, practice); never paste code or secrets.',
+        parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+        async run({ query }) {
+          const hits = await webSearch(config, query, { fetchImpl });
+          for (const h of hits) seenUrls.add(h.url);
+          return hits.length ? `${UNTRUSTED}\n${hits.map((h) => `- ${h.title}\n  ${h.url}\n  ${h.snippet}`).join('\n')}` : 'No results.';
+        },
+      },
+      {
+        name: 'read_web_page',
+        description: 'Read a public web page you found with search_web (text only, first part of the page).',
+        parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+        async run({ url }) {
+          const page = await readWebPage(config, url, { fetchImpl });
+          seenUrls.add(page.url);
+          return `${UNTRUSTED}\nSource: ${page.url}\n\n${page.text}`;
+        },
+      },
+    );
+  }
+  tools.seenUrls = seenUrls;
 
   for (const { server, tool } of mcpPool?.allowedTools?.(workspace.id) || []) {
     tools.push({

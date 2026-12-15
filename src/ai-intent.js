@@ -26,6 +26,7 @@ export const INTENT = Object.freeze({
   ai_plan: 'Planning',
   ai_request: 'Answering a request',
   ai_github_change: 'Changing PR',
+  ai_github_research: 'Researching improvements',
 });
 
 /** Model-call tasks: the intent first, then what it is about. */
@@ -37,6 +38,7 @@ export const TASK = Object.freeze({
   fix: 'Solving GitHub issue',
   learn: 'Learning from PR',
   change: 'Changing PR',
+  research: 'Researching improvements',
 });
 
 /** "Improving GitHub code · src/x.js" */

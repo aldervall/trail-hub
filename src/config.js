@@ -149,6 +149,17 @@ export function loadConfig(env = process.env) {
     timeoutMs: Math.max(5000, Number.parseInt(env.SEMGREP_TIMEOUT_MS || '90000', 10) || 90_000),
   };
   github.enabled = Boolean(github.appId && github.appSlug && github.privateKey && github.webhookSecret);
+  // Web search for the local AI through a SearXNG instance. Off when no URL is set.
+  const web = {
+    searchUrl: trimUrl(env.WEB_SEARCH_URL || ''),
+    engines: String(env.WEB_SEARCH_ENGINES || 'duckduckgo,bing,stackoverflow,github,mdn')
+      .split(/[\s,]+/)
+      .filter(Boolean)
+      .join(','),
+    researchIntervalMs: Math.max(60 * 60_000, Number.parseInt(env.WEB_RESEARCH_INTERVAL_MS || String(24 * 60 * 60_000), 10) || 24 * 60 * 60_000),
+    maxResearchIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_RESEARCH_ISSUES_PER_DAY || '1', 10) || 0),
+  };
+  web.enabled = Boolean(web.searchUrl);
 
   return {
     port,
@@ -182,6 +193,7 @@ export function loadConfig(env = process.env) {
     ai: { localChat, embeddings, curation },
     github,
     semgrep,
+    web,
   };
 }
 

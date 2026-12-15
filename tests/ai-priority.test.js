@@ -58,6 +58,15 @@ describe('local AI task ranking', () => {
     assert.equal(rankProject({ now, repos: [repo({ sweep: { lastSweepAt: null } })] })[0].why, 'never swept');
   });
 
+  it('researches a repo once a day, and rotates away after it', () => {
+    const research = { enabled: true, lastAt: null, intervalMs: 24 * HOUR };
+    const r = { repo: 'acme/widget', research };
+    assert.deepEqual(rankProject({ now, repos: [r] })[0], { task: 'research', repo: 'acme/widget', intent: 'Researching improvements', score: 55, why: 'never researched' });
+    assert.equal(rankProject({ now, repos: [{ ...r, research: { ...research, lastAt: at(2 * HOUR) } }] })[0].score, 0);
+    const both = { now, lastTask: 'research', repos: [{ ...repo(), research }] };
+    assert.equal(rankProject(both)[0].task, 'sweep');
+  });
+
   it('orders projects by their best task', () => {
     const order = rankProjects([
       { ws: { slug: 'quiet' }, signals: { now, memory: memory(), repos: [] } },

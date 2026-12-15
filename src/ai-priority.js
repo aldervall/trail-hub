@@ -23,7 +23,7 @@ const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
  * signals: {
  *   now, lastTask,
  *   memory: { enabled, total, changed, lastRunAt, intervalMs },
- *   repos: [{ repo, fix: { enabled, open, today, base }, sweep: { enabled, lastSweepAt, intervalMs } }],
+ *   repos: [{ repo, fix: { enabled, open, today, base }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
  * }
  * Returns every candidate, best first: { task, repo, intent, score, why }. Score 0: nothing to do.
  */
@@ -68,6 +68,13 @@ export function rankProject(signals = {}) {
       const score = due ? 30 + Math.min(Number.isFinite(age) ? Math.floor(age / HOUR_MS) : 30, 30) : 0;
       const why = Number.isFinite(age) ? `last swept ${ago(age)}` : 'never swept';
       out.push({ task: 'sweep', repo: r.repo, intent: TASK.sweep, score, why });
+    }
+    if (r.research?.enabled) {
+      const age = since(r.research.lastAt, now);
+      const due = age >= (r.research.intervalMs || 0);
+      const score = due ? 25 + Math.min(Number.isFinite(age) ? Math.floor(age / HOUR_MS) : 30, 30) : 0;
+      const why = Number.isFinite(age) ? `last researched ${ago(age)}` : 'never researched';
+      out.push({ task: 'research', repo: r.repo, intent: TASK.research, score, why });
     }
   }
 
