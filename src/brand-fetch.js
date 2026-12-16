@@ -25,7 +25,7 @@ function validateUrl(raw) {
   if (
     host === 'localhost' ||
     host === '127.0.0.1' ||
-    host === '::1' ||
+    host === '[::1]' ||
     host === '0.0.0.0' ||
     host === '169.254.169.254'
   ) {
