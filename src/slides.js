@@ -579,7 +579,7 @@ export function renderDeckHtml(deck, brand, workspaceName = '') {
           ? `<div class="visual-box svg-box">${safeSvg(s.diagramSvg)}</div>`
           : s.imageUrl
             ? `<div class="visual-box"><img src="${esc(s.imageUrl)}" alt="${esc(s.imageCaption || s.title)}" style="object-fit:${s.imageFit === 'cover' ? 'cover' : 'contain'}"/></div>`
-            : `<div class="visual-box empty-visual">${esc(s.imageCaption || 'Lägg till bild eller SVG-diagram')}</div>`;
+            : `<div class="visual-box empty-visual">${esc(s.imageCaption || 'Add an image or SVG diagram')}</div>`;
         bodyHtml = `
           ${s.eyebrow ? `<div class="eyebrow">${esc(s.eyebrow)}</div>` : ''}
           <h2>${esc(s.title)}</h2>
@@ -596,7 +596,7 @@ export function renderDeckHtml(deck, brand, workspaceName = '') {
           ? `<div class="visual-box full-visual svg-box">${safeSvg(s.diagramSvg)}</div>`
           : s.imageUrl
             ? `<div class="visual-box full-visual"><img src="${esc(s.imageUrl)}" alt="${esc(s.imageCaption || s.title)}" style="object-fit:${s.imageFit === 'cover' ? 'cover' : 'contain'}"/></div>`
-            : `<div class="visual-box full-visual empty-visual">${esc(s.imageCaption || 'Lägg till bild eller SVG-diagram')}</div>`;
+            : `<div class="visual-box full-visual empty-visual">${esc(s.imageCaption || 'Add an image or SVG diagram')}</div>`;
         bodyHtml = `
           ${s.eyebrow ? `<div class="eyebrow">${esc(s.eyebrow)}</div>` : ''}
           <h2>${esc(s.title)}</h2>

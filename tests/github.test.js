@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
+import { createUserWithStarterWorkspace } from '../src/auth.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
 import { applyEdits, clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles, alreadyReported } from '../src/github-review.js';
@@ -12,7 +13,7 @@ import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
 import { onLlmEvent } from '../src/llm-trace.js';
 import { createImprovementWorker } from '../src/curation.js';
-import { summonFrom, syncRepos } from '../src/integrations-api.js';
+import { summonFrom, syncRepos, handleGitHubSetup } from '../src/integrations-api.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -306,7 +307,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(JSON.parse(Buffer.from(p, 'base64url')).iss, '42');
 
     const state = signState('k', { workspaceId: 'w1', userId: 'u1' });
-    assert.deepEqual(readState('k', state), { workspaceId: 'w1', userId: 'u1' });
+    const { issuedAt, ...who } = readState('k', state);
+    assert.deepEqual(who, { workspaceId: 'w1', userId: 'u1' });
+    assert.ok(Math.abs(issuedAt - Date.now()) < 5000);
     assert.equal(readState('other', state), null);
     assert.equal(readState('k', state, Date.now() + 11 * 60_000), null);
     assert.equal(readState('k', `${state.split('.')[0]}x.${state.split('.')[1]}`), null);
@@ -348,6 +351,28 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(status.installations[0].account_login, 'acme');
     const repoKey = app.db.prepare('SELECT key FROM workspace_repos WHERE workspace_id = ?').get(ws.id);
     assert.equal(repoKey.key, 'github.com/acme/widget');
+  });
+
+  it('lets a project owner connect only an installation they just set up or already manage', async () => {
+    const owner = createUserWithStarterWorkspace(app.db, { username: 'outsider', password: 'outsiderpassword', role: 'member', teamName: 'Other team', workspaceName: 'Other project' });
+    const user = { id: owner.user.id, role: 'member' };
+    const wsId = app.db.prepare("SELECT id FROM workspaces WHERE name = 'Other project'").get().id;
+    const connect = async (who, id, dates) => {
+      const url = new URL(`http://hub/api/v1/github/setup?installation_id=${id}&state=${encodeURIComponent(signState('test-secret', { workspaceId: wsId, userId: who.id }))}`);
+      let location = '';
+      const res = { writeHead: (_, h) => (location = h.Location), end() {} };
+      await handleGitHubSetup(app.db, app.config, res, url, who, { client: { getInstallation: async () => ({ id, account: { login: 'x' }, ...dates }), listInstallationRepos: async () => [] } });
+      return decodeURIComponent(location);
+    };
+    const linked = (id) => Boolean(app.db.prepare('SELECT 1 FROM github_installations WHERE workspace_id = ? AND installation_id = ?').get(wsId, id));
+    const old = { created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' };
+
+    assert.match(await connect(user, '123', old), /github-error=.*ask a hub admin/, "another team's installation, id typed by hand");
+    assert.equal(linked('123'), false);
+    assert.match(await connect(user, '777', { ...old, updated_at: new Date().toISOString() }), /tab=integrations/, 'changed on GitHub just now');
+    assert.equal(linked('777'), true);
+    assert.match(await connect(user, '777', old), /tab=integrations/, 'already on a project they manage');
+    app.db.prepare('DELETE FROM github_installations WHERE workspace_id = ?').run(wsId);
   });
 
   it('stores a project AI brief and puts it in the review prompt', async () => {

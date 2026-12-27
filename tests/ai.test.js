@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
+import { testAiProvider } from '../src/ai.js';
 import { decryptSecret, encryptSecret, maskApiKey } from '../src/ai.js';
 
 describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
@@ -433,6 +434,14 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
     assert.equal((await send(url, 'PATCH', member, { base_url: 'https://evil.example/v1' })).status, 403);
     assert.equal((await send(url, 'PATCH', member, { model: 'm2', base_url: 'https://evil.example/v1' })).status, 403);
     assert.equal((await send(url, 'DELETE', member)).status, 403);
+    assert.equal((await send(`${base}/ai/providers`, 'POST', member, { name: 'Mine', provider_type: 'openai', is_default: true })).status, 403, 'members cannot point the team at another server');
+    assert.equal((await send(`${base}/ai/providers/test`, 'POST', member, { id: provider.id })).status, 403);
+    assert.equal((await (await send(`${base}/ai/providers`, 'GET', member)).json()).can_manage, false);
+    const works = await (await send(`${base}/ai/providers/test`, 'POST', auth, { id: provider.id })).json();
+    assert.equal(works.ok, true, works.error);
+    const before = (await (await send(`${base}/ai/providers`, 'GET', auth)).json()).providers.length;
+    await send(`${base}/ai/providers/test`, 'POST', auth, { provider_type: 'openai', api_key: 'sk-x', model: 'm' });
+    assert.equal((await (await send(`${base}/ai/providers`, 'GET', auth)).json()).providers.length, before, 'a test saves nothing');
     assert.equal((await send(url, 'PATCH', member, { model: 'm2' })).status, 200, 'members still switch model with /model');
 
     const moved = await send(url, 'PATCH', auth, { base_url: 'https://other.example/v1' });
@@ -442,5 +451,22 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
     const withKey = await send(url, 'PATCH', auth, { base_url: 'https://other.example/v1', api_key: 'sk-new' });
     assert.equal((await withKey.json()).provider.base_url, 'https://other.example/v1');
     assert.equal((await send(url, 'DELETE', auth)).status, 200);
+  });
+
+  it('says what went wrong with a connection, without showing the key, and never returns a cut-off answer', async () => {
+    const reply = (status, body) => async () => new Response(JSON.stringify(body), { status });
+    const run = (fetchImpl) => testAiProvider({}, {}, { workspace: {}, payload: { provider_type: 'anthropic', api_key: 'sk-ant-secret' } }, fetchImpl);
+    const wrong = await run(reply(401, { error: { message: 'invalid x-api-key sk-ant-secret' } }));
+    assert.deepEqual([wrong.ok, wrong.error], [false, 'invalid x-api-key [key]']);
+    assert.match((await run(reply(200, { stop_reason: 'max_tokens', content: [{ type: 'text', text: '{"slid' }] }))).error, /cut off/);
+    assert.match((await run(reply(200, { stop_reason: 'refusal', content: [] }))).error, /declined/);
+    let sent;
+    const ok = await run(async (url, init) => {
+      sent = JSON.parse(init.body);
+      return new Response(JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '{"ok":true}' }] }));
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(sent.model, 'claude-sonnet-5-6');
+    assert.ok(sent.max_tokens >= 16_000, 'room for thinking and a whole deck');
   });
 });

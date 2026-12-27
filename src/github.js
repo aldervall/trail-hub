@@ -25,9 +25,11 @@ export function verifyWebhook(secret, rawBody, signature) {
   return expected.length === given.length && timingSafeEqual(expected, given);
 }
 
+const STATE_TTL_MS = 10 * 60_000;
+
 /** Signed, expiring state for the install redirect (workspace + user). */
 export function signState(secret, { workspaceId, userId }, now = Date.now()) {
-  const body = b64url(JSON.stringify({ w: workspaceId, u: userId, e: now + 10 * 60_000 }));
+  const body = b64url(JSON.stringify({ w: workspaceId, u: userId, e: now + STATE_TTL_MS }));
   const mac = createHmac('sha256', `github-state:${secret}`).update(body).digest('base64url');
   return `${body}.${mac}`;
 }
@@ -40,7 +42,7 @@ export function readState(secret, state, now = Date.now()) {
   try {
     const data = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (!data?.w || !data?.u || Number(data.e) < now) return null;
-    return { workspaceId: data.w, userId: data.u };
+    return { workspaceId: data.w, userId: data.u, issuedAt: Number(data.e) - STATE_TTL_MS };
   } catch {
     return null;
   }

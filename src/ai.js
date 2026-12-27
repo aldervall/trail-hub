@@ -29,7 +29,7 @@ export const PROVIDER_PRESETS = {
   anthropic: {
     label: 'Anthropic (Claude)',
     defaultBaseUrl: 'https://api.anthropic.com',
-    defaultModel: 'claude-sonnet-4-5',
+    defaultModel: 'claude-sonnet-5-6',
   },
   gemini: {
     label: 'Google Gemini',
@@ -50,7 +50,7 @@ export const PROVIDER_PRESETS = {
   'openai-compatible': {
     label: 'OpenAI-Compatible (OpenRouter / GPUStack / Ollama)',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-4.5',
+    defaultModel: 'anthropic/claude-sonnet-5.6',
   },
 };
 
@@ -480,11 +480,57 @@ export function providerSecret(provider, config) {
   return decryptSecret(provider.api_key_enc, config.sessionSecret);
 }
 
+/** The key a call uses: the provider's own, or for Claude Code in the hub the hub-wide setup token. */
+function providerKey(provider, config) {
+  const own = providerSecret(provider, config);
+  if (own || !isLocalClaude(provider)) return own;
+  const chat = config?.ai?.localChat;
+  return chat?.claude?.token || chat?.claudeSavedToken || chat?.claudeEnvToken || '';
+}
+
+/**
+ * Asks a provider for one short reply, so a wrong key, address or model shows up before anyone
+ * needs it. Takes a saved provider's id, or the values of one not saved yet.
+ */
+export async function testAiProvider(db, config, { workspace, id = '', payload = {} }, fetchImpl = fetch) {
+  let row;
+  let key;
+  if (id) {
+    row = getRawProvider(db, workspace.team_id, workspace.id, id);
+    if (!row) throw Object.assign(new Error('AI provider not found'), { status: 404 });
+    key = providerKey(row, config);
+  } else {
+    const type = Object.hasOwn(PROVIDER_PRESETS, payload.provider_type) ? payload.provider_type : 'openai-compatible';
+    const preset = PROVIDER_PRESETS[type];
+    row = {
+      provider_type: type,
+      base_url: String(payload.base_url || preset.defaultBaseUrl).trim().replace(/\/+$/, ''),
+      model: String(payload.model || preset.defaultModel).trim(),
+      api_key_enc: '',
+    };
+    key = String(payload.api_key || '').trim() || providerKey(row, config);
+  }
+  const started = Date.now();
+  try {
+    const reply = await callAiModel(
+      row,
+      key,
+      { systemPrompt: 'This is a connection test. Reply with JSON only.', userPrompt: 'Reply with {"ok":true}', timeoutMs: 45_000 },
+      fetchImpl,
+    );
+    if (!String(reply || '').trim()) throw new Error('It answered, but the reply was empty. Check the model ID.');
+    return { ok: true, model: row.model, ms: Date.now() - started };
+  } catch (err) {
+    const message = String(err?.message || 'The test failed');
+    return { ok: false, model: row.model, error: (key ? message.split(key).join('[key]') : message).slice(0, 400) };
+  }
+}
+
 /** Adds a pointer to /usage and /model when a failure looks like an exhausted quota. */
 function decorateQuotaError(err) {
   const msg = String(err?.message || '');
   if (/quota|limit|exhaust|resource_exhausted|\b429\b|rate/i.test(msg)) {
-    err.message = `${msg}\nKvoten verkar vara slut för den här modellen. Skriv /usage för att se kvot och /model <id> för att byta modell.`;
+    err.message = `${msg}\nThe quota for this model seems to be used up. Type /usage to see it and /model <id> to switch model.`;
   }
   return err;
 }
@@ -576,7 +622,8 @@ export async function callAiModel(
         },
         body: JSON.stringify({
           model,
-          max_tokens: 4096,
+          // Thinking counts toward this on current models, so leave room for a whole deck.
+          max_tokens: 16_000,
           system: systemPrompt,
           messages: turns.map((m) => ({
             role: m.role === 'assistant' ? 'assistant' : 'user',
@@ -588,8 +635,9 @@ export async function callAiModel(
       if (!r.ok) {
         throw new Error(data.error?.message || `Anthropic HTTP ${r.status}`);
       }
-      const textBlock = (data.content || []).find((b) => b.type === 'text');
-      return textBlock?.text || '';
+      if (data.stop_reason === 'refusal') throw new Error('Claude declined this request. Try wording it differently.');
+      if (data.stop_reason === 'max_tokens') throw new Error('The answer was too long and got cut off. Try "Current slide", or ask for fewer changes at once.');
+      return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
     }
 
     if (type === 'gemini') {
@@ -646,7 +694,7 @@ export async function callAiModel(
   } catch (err) {
     if (err?.name === 'AbortError' || /aborted/i.test(String(err?.message || ''))) {
       throw new Error(
-        `AI-anropet tog för lång tid (timeout efter ${Math.round(timeoutMs / 1000)}s). Prova "Current slide" för snabbare ändringar eller en snabbare modell.`,
+        `The AI took too long (stopped after ${Math.round(timeoutMs / 1000)}s). Try "Current slide" for quicker changes, or a faster model.`,
       );
     }
     throw err;
@@ -686,14 +734,7 @@ export async function iterateDeckWithAi(
     throw new Error('No AI provider configured yet. Add an API key (Claude, Gemini, OpenAI, or local GPUStack/Ollama) first.');
   }
 
-  let apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
-  if (!apiKey && isLocalClaude(provider)) {
-    apiKey =
-      config?.ai?.localChat?.claude?.token ||
-      config?.ai?.localChat?.claudeSavedToken ||
-      config?.ai?.localChat?.claudeEnvToken ||
-      '';
-  }
+  const apiKey = providerKey(provider, config);
   const brand = getBrand(db, workspace.id);
   const learnings = listLearnings(db, workspace.id, { status: 'active' });
   const rules = learnings.filter((l) => l.always_follow);
@@ -892,7 +933,7 @@ export function computeSlideChanges(beforeSlides = [], afterSlides = []) {
         action: 'edited',
         slideIndex: idx,
         title: s.title || `Slide ${idx + 1}`,
-        detail: `Ändrade Slide ${idx + 1}: "${s.title}"`,
+        detail: `Changed slide ${idx + 1}: "${s.title}"`,
       });
     } else if (!prev && beforeSlides[idx] && slideSignature(beforeSlides[idx]) !== sig) {
       // Same content moved to a new position
@@ -947,14 +988,7 @@ export async function chatWithDeckAi(
     );
   }
 
-  let apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
-  if (!apiKey && isLocalClaude(provider)) {
-    apiKey =
-      config?.ai?.localChat?.claude?.token ||
-      config?.ai?.localChat?.claudeSavedToken ||
-      config?.ai?.localChat?.claudeEnvToken ||
-      '';
-  }
+  const apiKey = providerKey(provider, config);
   const brand = getBrand(db, workspace.id);
   const mediaAssets = listMediaAssets(db, workspace.id);
   const learnings = listLearnings(db, workspace.id, { status: 'active', viewerUserId: user?.id || null });
