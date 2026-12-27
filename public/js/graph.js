@@ -130,12 +130,13 @@ function hashUnit(str) {
 }
 
 /**
- * What the screens call a model: every chat model is "AI-vall" (the gateway at
- * ai.aldervall.se is the only chat server), whatever model it serves. The embedder
- * keeps its own name.
+ * What the screens call a model: Claude Code runs show their Claude alias,
+ * gateway chat models show "AI-vall", and the embedder keeps its own name.
  */
-export function modelName(model, _host = '', kind = 'chat') {
-  return kind === 'embed' ? model || 'embedder' : 'AI-vall';
+export function modelName(model, host = '', kind = 'chat') {
+  if (kind === 'embed') return model || 'embedder';
+  if (host === 'claude-code') return model ? `Claude ${model}` : 'Claude';
+  return 'AI-vall';
 }
 
 export class MemoryGraphView {

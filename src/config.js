@@ -73,6 +73,7 @@ export function loadConfig(env = process.env) {
           baseUrl: 'claude-code (local)',
           model: claudeModel,
           token: claudeToken,
+          functions: { memory: true, github: true, gateway: true },
         }
       : null,
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),

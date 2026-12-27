@@ -1,5 +1,5 @@
 import { esc } from './esc.js';
-import { MemoryGraphView, modelName } from './graph.js?v=20261227a';
+import { MemoryGraphView, modelName } from './graph.js?v=20261227e';
 import { retryDelay } from './retry.js?v=20261227a';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
@@ -60,7 +60,7 @@ function toolLabel(ev) {
   return labels[ev.tool] || String(ev.tool || 'event').replace(/_/g, ' ').toUpperCase();
 }
 
-// ── Local AI panel ───────────────────────────────────────────
+// ── AI panel ─────────────────────────────────────────────────
 function formatUntil(iso) {
   const ms = Date.parse(iso || '') - Date.now();
   if (!Number.isFinite(ms)) return '';
@@ -73,7 +73,7 @@ function formatUntil(iso) {
 
 const fmtPct = (n) => `${Number(n || 0).toLocaleString('en', { maximumFractionDigits: 1 })}%`;
 
-/** Top bar: what the local AI has actually done, all time. */
+/** Top bar: what AI has actually done, all time. */
 function renderAiStats(data) {
   const el = $('tvAiStats');
   const t = data?.totals;
@@ -93,7 +93,7 @@ function renderAiStats(data) {
   ];
   if (t.prs) parts.push(stat(t.prs, 'PRs', 'Pull requests the AI reviewed'));
   if (t.issues) parts.push(stat(t.issues, 'issues', 'Issues the AI opened'));
-  el.innerHTML = `<span class="tv-ai-label${working ? ' working' : ''}"><i aria-hidden="true"></i>Local AI</span>${parts.join('<span class="sep">·</span>')}`;
+  el.innerHTML = `<span class="tv-ai-label${working ? ' working' : ''}"><i aria-hidden="true"></i>AI</span>${parts.join('<span class="sep">·</span>')}`;
   el.hidden = false;
 }
 
@@ -331,7 +331,7 @@ async function loadGraph() {
   state.graphView.resize();
 }
 
-const AI_ACTOR = /^local ai$/i;
+const AI_ACTOR = /^(local )?ai$/i;
 
 function clockTime(iso) {
   const d = new Date(iso || Date.now());
@@ -361,13 +361,13 @@ function taskHtml(task) {
 function describeEvent(ev) {
   const meta = ev.meta || {};
   const isAi = AI_ACTOR.test(ev.actor_name || '') || String(ev.tool || '').startsWith('ai_');
-  let action = String(ev.summary || ev.query || toolLabel(ev).toLowerCase()).replace(/^Local AI\s+/i, '');
+  let action = String(ev.summary || ev.query || toolLabel(ev).toLowerCase()).replace(/^(Local\s+)?AI\s+/i, '');
   if (ev.workspace_slug) action = action.replace(new RegExp(`\\s+(—|in|for|on)\\s+${ev.workspace_name || ev.workspace_slug}$`, 'i'), '');
   const files = [meta.path, ...(Array.isArray(meta.files) ? meta.files : []), meta.file].filter(Boolean);
   const file = files.find((f) => !action.includes(String(f))) || '';
   return {
     time: clockTime(ev.created_at),
-    actor: isAi ? 'Local AI' : ev.actor_name || 'Agent',
+    actor: isAi ? 'AI' : ev.actor_name || 'Agent',
     kind: isAi ? 'ai' : ev.tool === 'check_diff' && Number(meta.conflicts || 0) > 0 ? 'conflict' : 'agent',
     action,
     file: file ? String(file) : '',
@@ -691,8 +691,8 @@ function renderLlmPill() {
   }
   el.classList.toggle('working', running.length > 0);
   el.textContent = running.length
-    ? `LOCAL AI · ${running.length} in flight · ${modelName(running[0].model, running[0].host, running[0].kind)}`
-    : `LOCAL AI · idle · last ${state.llmTps} tok/s`;
+    ? `AI · ${running.length} in flight · ${modelName(running[0].model, running[0].host, running[0].kind)}`
+    : `AI · idle · last ${state.llmTps} tok/s`;
   el.hidden = false;
   syncTopInset();
 }

@@ -204,7 +204,7 @@ a:focus-visible {
 .tv-topbar .tv-clock { font-size: 13px; }
 .tv-topbar .tv-btn { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
 
-/* What the local AI has done (all time), centered in the top bar. */
+/* What AI has done (all time), centered in the top bar. */
 .tv-ai-stats {
   flex: 1 1 auto;
   min-width: 0;

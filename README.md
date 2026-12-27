@@ -145,29 +145,35 @@ set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
 
 ### Claude Code Setup Token inside the app
 
-Admins can also power Trail Hub's AI gateway directly with a Claude subscription
-— no `.env` edit or container restart needed.
+Admins can also power Trail Hub's system functions directly with a Claude
+subscription — no `.env` edit or container restart needed.
 
 **Only for a hub you use alone.** Anthropic does not allow one person's
 subscription to serve other people ([rules](https://code.claude.com/docs/en/legal-and-compliance)).
 For a team, add an Anthropic API key under **AI providers** for the slides, and
 run the background AI on your own server or gateway.
 
-
 1. On a machine signed in to Claude Code, run `claude setup-token` and copy the
    token (`sk-ant-oat01-...`).
 2. In Trail Hub, open **AI providers → Claude Code for the whole hub**.
-3. Paste the token, pick a model (`sonnet`, `haiku`, or `opus`), leave **Use
-   it for AI-vall** checked, and click **Save Setup Token**.
-4. Click **Test Connection** to run a quick `claude -p` check.
+3. Paste the token, pick a model (`sonnet`, `haiku`, or `opus`), choose which
+   functions route directly to Claude Code:
+   - **Memory improver** — sharpen, merge, link, and clean up project memories.
+   - **GitHub issue creator & reviewer** — sweep repos for bugs & cleanup
+     issues, review PRs, open fix PRs, and handle `@AI-vall` requests.
+   - **AI Gateway (`/api/llm/v1`)** — serve `trail build --deep` and gateway
+     API calls.
+4. Click **Save Setup Token** and **Test Connection** to run a quick `claude -p`
+   check.
 
-The token is encrypted at rest with AES-256-GCM in SQLite and immediately powers
-the background AI pool (memory curation, GitHub PR reviews/sweeps/fixes,
-`@AI-vall` requests), `/api/llm/v1`, and Slide Studio **Claude Code CLI**
-providers that leave their own key blank. Use **Remove Token** to delete it or
-uncheck the toggle to pause it without deleting the token. You can also supply
-`CLAUDE_CODE_OAUTH_TOKEN` (with `LOCAL_LLM_CLAUDE_ENABLED=1` and optional
-`LOCAL_LLM_CLAUDE_MODEL=sonnet`) via `.env`.
+Enabled functions route directly to Claude Code rather than round-robining with
+the gateway pool; unchecked functions fall back to the configured AI gateway.
+The token is encrypted at rest with AES-256-GCM in SQLite and also acts as a
+fallback for Slide Studio **Claude Code CLI** providers that leave their own
+key blank. Use **Remove Token** to delete it or uncheck all functions to pause
+it without deleting the token. You can also supply `CLAUDE_CODE_OAUTH_TOKEN`
+(with `LOCAL_LLM_CLAUDE_ENABLED=1` and optional `LOCAL_LLM_CLAUDE_MODEL=sonnet`)
+via `.env`.
 
 ---
 

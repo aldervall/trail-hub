@@ -380,14 +380,14 @@
         </div>
       </section>
 
-      <!-- TAB: GITHUB & TOOLS (local AI integrations per project) -->
+      <!-- TAB: GITHUB & TOOLS (AI integrations per project) -->
       <section id="tab-integrations" class="tab-panel">
         <div class="connect-grid">
           <div class="card stack">
             <div class="row between">
               <div>
                 <h3>GitHub <span class="pc-inline" data-project-name></span></h3>
-                <p class="muted sm">The local AI reviews pull requests with a comment, sweeps files for bugs and unused code, fixes its own issues in a PR, and merges those PRs only once every CI check passes. It never approves, blocks or merges anyone else's PR.</p>
+                <p class="muted sm">AI creates issues from code sweeps, reviews pull requests with a comment, fixes its own issues in a PR, and merges those PRs only once every CI check passes. It never approves, blocks or merges anyone else's PR.</p>
               </div>
               <div id="ghActions" class="row gap-xs"></div>
             </div>
@@ -408,7 +408,7 @@
           <div class="card stack">
             <div>
               <h3>AI brief <span class="pc-inline" data-project-name></span></h3>
-              <p class="muted sm">Every GitHub prompt for this project gets this: reviews, sweeps, research, fixes and @AI-vall requests. Memory checks do not. It tells the AI to report problems as issues, fix them, merge its own PRs once CI passes, and remove old and unused code. No secrets: this text is sent to the AI gateway.</p>
+              <p class="muted sm">Every GitHub prompt for this project gets this: reviews, sweeps, research, fixes and @AI-vall requests. Memory checks do not. It tells AI to report problems as issues, fix them, merge its own PRs once CI passes, and remove old and unused code. No secrets: this text is sent to the configured AI provider.</p>
             </div>
             <form id="aiBriefForm" class="stack xs">
               <label><span>Production site</span><input id="aiBriefUrl" class="input" type="url" maxlength="300" placeholder="https://example.com" /></label>
@@ -423,7 +423,7 @@
             <div class="row between">
               <div>
                 <h3>MCP servers <span class="pc-inline" data-project-name></span></h3>
-                <p class="muted sm">Tools the local AI may use on this project. Only read-only tools are allowed until you switch others on.</p>
+                <p class="muted sm">Tools AI may use on this project. Only read-only tools are allowed until you switch others on.</p>
               </div>
               <button id="mcpAddBtn" class="btn primary sm">Install MCP server</button>
             </div>
@@ -507,7 +507,7 @@
             <div class="row between">
               <div>
                 <h3>Claude Code for the whole hub</h3>
-                <p class="muted sm">Runs AI-vall, the shared AI address for the Trail CLI, and Claude Code slide providers without their own token on one Claude subscription.</p>
+                <p class="muted sm">Choose which system functions run directly on Claude Code — <b>memory improver</b>, <b>GitHub issue creator &amp; reviewer</b>, and the <b>AI Gateway</b> (<code>/api/llm/v1</code>) — plus Slide Studio Claude Code providers without their own token.</p>
                 <p class="muted sm"><b>Only for a hub you use alone.</b> Anthropic does not allow one person's subscription to serve other people. For a team, add an Anthropic API key above instead. <a href="https://code.claude.com/docs/en/legal-and-compliance" target="_blank" rel="noopener">Anthropic's rules</a></p>
               </div>
               <span id="claudeGatewayPill" class="pill" style="white-space:nowrap;flex-shrink:0">Checking…</span>
@@ -587,6 +587,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261227d"></script>
+  <script type="module" src="/js/app.js?v=20261227e"></script>
 </body>
 </html>

@@ -1116,6 +1116,10 @@ export async function handleApiRequest(
           worker: workerFor(user),
           chat: {
             targets: localTargets(config),
+            claude: (() => {
+              const c = getClaudeGatewayStatus(db, config, user);
+              return { configured: c.configured, enabled: c.enabled, model: c.model, functions: c.functions };
+            })(),
             primary: {
               baseUrl: config.ai?.localChat?.primary?.baseUrl || '',
               model: config.ai?.localChat?.primary?.model || '',
@@ -1194,8 +1198,8 @@ export async function handleApiRequest(
       }
 
       if (sub === '/curation/run' && method === 'POST') {
-        if (allTargetsOff(config)) return sendJson(res, 409, { error: 'Local AI is switched off. Switch a model on first.' });
-        if (!improvements?.runWorkspace) return sendJson(res, 503, { error: 'Local AI worker is not running' });
+        if (allTargetsOff(config)) return sendJson(res, 409, { error: 'AI is switched off. Turn it on first.' });
+        if (!improvements?.runWorkspace) return sendJson(res, 503, { error: 'AI worker is not running' });
         const result = await improvements.runWorkspace(ws);
         if (liveHub) {
           liveHub.recordEvent({

@@ -126,7 +126,7 @@ export function createLlmHandler(
   { runner = null, settings = llmSettings(), fetchImpl = fetch } = {},
 ) {
   const limit = createLimiter(settings.concurrency);
-  const localRunner = (opts) => callLocalChat({ ...opts, config, fetchImpl });
+  const localRunner = (opts) => callLocalChat({ ...opts, purpose: 'gateway', config, fetchImpl });
   const claudeRunner = (opts) => {
     const runnerFn = config?.ai?.localChat?.claudeRunner || runLocalClaude;
     const token =

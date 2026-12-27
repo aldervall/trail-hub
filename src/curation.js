@@ -15,7 +15,7 @@ import { createLearningLink, deleteLearningLink, listLearnings, updateLearning }
 import { runWithLlmContext } from './llm-trace.js';
 import { TASK, intentFor } from './ai-intent.js';
 import { issuesWaiting, rankProjects } from './ai-priority.js';
-import { LocalAiOffError, allTargetsOff, callLocalChat, parseJsonObject } from './local-llm.js';
+import { LocalAiOffError, allTargetsOff, callLocalChat, hasAnyTarget, hasTargetFor, parseJsonObject } from './local-llm.js';
 import { cosine, indexLearnings } from './embeddings.js';
 import { createGitHubClient } from './github.js';
 import { createGitHubReviewer } from './github-review.js';
@@ -427,7 +427,7 @@ export async function runCurationForWorkspace(
     .all(workspace.id);
   const truncated = new Set(batch.filter((item) => String(item.body).length > bodyChars(item)).map((item) => item.id));
   const { systemPrompt, prompt } = buildPrompt(workspace, batch, { mergeHints: hints, avoid, bodyChars });
-  const result = await callLocalChat({ systemPrompt, prompt, jsonSchema: SUGGESTION_SCHEMA, config, fetchImpl });
+  const result = await callLocalChat({ systemPrompt, prompt, jsonSchema: SUGGESTION_SCHEMA, purpose: 'memory', config, fetchImpl });
   const parsed = result.structured_output || parseJsonObject(result.result);
   const suggestions = Array.isArray(parsed?.suggestions) ? parsed.suggestions : [];
   const inBatch = new Map(batch.map((item) => [item.id, item]));
@@ -1084,27 +1084,28 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     running = true;
     stats.lastRunAt = new Date().toISOString();
     try {
-      // Embeddings run on their own server; the chat passes need a local model that is switched on.
-      const chatOff = allTargetsOff(config);
+      // Embeddings run on their own server; each chat function needs an enabled endpoint for its purpose.
+      const memoryOff = allTargetsOff(config) || (hasAnyTarget(config) && !hasTargetFor(config, 'memory'));
+      const githubOff = allTargetsOff(config) || (hasAnyTarget(config) && !hasTargetFor(config, 'github'));
       const off = { skipped: true, reason: 'switched off', errors: [] };
       const embeddings = options.embeddings === false ? { skipped: true, errors: [] } : await indexAll();
       let curation;
       let github;
       let ranked = null;
       if (options.requestsOnly) {
-        ranked = chatOff ? off : await runRequests();
+        ranked = githubOff ? off : await runRequests();
         curation = { skipped: true, errors: [] };
         github = { skipped: true, errors: [] };
         stats.queue = withRequests(stats.queue);
       } else if (options.ranked) {
         // Scheduled: people's PRs first, then each project's best-ranked task.
-        const due = { memory: options.curation !== false, github: options.github !== false };
-        github = !due.github ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: ['reviews'] });
-        ranked = chatOff ? off : await rankedPass(due);
+        const due = { memory: options.curation !== false && !memoryOff, github: options.github !== false && !githubOff };
+        github = !due.github ? { skipped: true, errors: [] } : await githubAll({ phases: ['reviews'] });
+        ranked = !due.memory && !due.github ? off : await rankedPass(due);
         curation = { skipped: !due.memory, errors: [] };
       } else {
-        curation = options.curation === false ? { skipped: true, errors: [] } : chatOff ? off : await curateAll();
-        github = options.github === false ? { skipped: true, errors: [] } : chatOff ? off : await githubAll({ phases: options.githubPhases });
+        curation = options.curation === false ? { skipped: true, errors: [] } : memoryOff ? off : await curateAll();
+        github = options.github === false ? { skipped: true, errors: [] } : githubOff ? off : await githubAll({ phases: options.githubPhases });
       }
       const errors = [...(embeddings.errors || []), ...(curation.errors || []), ...(github.errors || []), ...(ranked?.errors || [])];
       const result = { embeddings, curation, github, ranked, errors };

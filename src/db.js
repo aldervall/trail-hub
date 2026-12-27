@@ -537,6 +537,9 @@ export function openDatabase(dbPath) {
       model TEXT NOT NULL DEFAULT 'sonnet',
       token_enc TEXT NOT NULL DEFAULT '',
       token_hint TEXT NOT NULL DEFAULT '',
+      use_memory INTEGER NOT NULL DEFAULT 1,
+      use_github INTEGER NOT NULL DEFAULT 1,
+      use_gateway INTEGER NOT NULL DEFAULT 1,
       updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       updated_at TEXT NOT NULL
     );
@@ -572,6 +575,23 @@ export function openDatabase(dbPath) {
   }
   if (!repoCols.has('auto_merge')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 1;');
+  }
+
+  // Existing installations gain per-function toggles for the Claude Code setup token.
+  const claudeCols = new Set(
+    db
+      .prepare('PRAGMA table_info(local_ai_claude)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!claudeCols.has('use_memory')) {
+    db.exec('ALTER TABLE local_ai_claude ADD COLUMN use_memory INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!claudeCols.has('use_github')) {
+    db.exec('ALTER TABLE local_ai_claude ADD COLUMN use_github INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!claudeCols.has('use_gateway')) {
+    db.exec('ALTER TABLE local_ai_claude ADD COLUMN use_gateway INTEGER NOT NULL DEFAULT 1;');
   }
 
   if (foldRepos) foldProjectRepos(db);

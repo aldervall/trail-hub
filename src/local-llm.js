@@ -268,10 +268,27 @@ export class LocalAiOffError extends Error {
   }
 }
 
-/** Every configured model with whether it may run: [{ id, role, baseUrl, model, enabled }]. */
+/** Every configured model with whether it may run: [{ id, role, baseUrl, model, enabled, functions? }]. */
 export function localTargets(config) {
   const { off } = switchesFor(config);
-  return poolOf(config).map((t) => ({ id: t.id, role: t.role, baseUrl: t.baseUrl, model: t.model, enabled: !off.has(t.id) }));
+  return poolOf(config).map((t) => ({
+    id: t.id,
+    role: t.role,
+    baseUrl: t.baseUrl,
+    model: t.model,
+    enabled: !off.has(t.id),
+    ...(t.functions ? { functions: { ...t.functions } } : {}),
+  }));
+}
+
+/** True when at least one chat target is configured in the pool. */
+export function hasAnyTarget(config) {
+  return poolOf(config).length > 0;
+}
+
+/** True when at least one enabled chat target can serve the given purpose ('memory' | 'github' | 'gateway'). */
+export function hasTargetFor(config, purpose) {
+  return targetsFor(config, purpose).length > 0;
 }
 
 /** True when models are configured but every one of them is switched off. */
@@ -308,9 +325,18 @@ export function setTargetEnabled(config, id, enabled) {
   return localTargets(config);
 }
 
-function targetsFor(config) {
-  turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
+function targetsFor(config, purpose = null) {
   const { off } = switchesFor(config);
+  const pool = poolOf(config);
+  if (purpose === 'memory' || purpose === 'github' || purpose === 'gateway') {
+    const claude = pool.find((t) => t.id === 'claude-code');
+    if (claude && claude.functions?.[purpose] !== false) {
+      return off.has('claude-code') ? [] : [claude];
+    }
+    turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
+    return orderedTargets(config, turn).filter((t) => t.id !== 'claude-code' && !off.has(t.id));
+  }
+  turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
   return orderedTargets(config, turn).filter((t) => !off.has(t.id));
 }
 
@@ -327,13 +353,15 @@ export async function callLocalChat({
   temperature = 0.2,
   messages: conversation = null,
   tools = null,
+  purpose = null,
   config,
   fetchImpl = fetch,
   claudeRunner = null,
 } = {}) {
-  const targets = targetsFor(config);
+  const targets = targetsFor(config, purpose);
   if (!targets.length) {
     if (allTargetsOff(config)) throw new LocalAiOffError();
+    if (purpose) throw new Error(`No AI endpoint is configured for ${purpose}`);
     throw new Error('No local chat endpoint is configured');
   }
   const limit = Number.parseInt(timeoutMs || config?.ai?.localChat?.timeoutMs || DEFAULT_CHAT.timeoutMs, 10);
@@ -375,7 +403,7 @@ export async function callLocalChat({
         trace = traceCall({
           kind: 'chat',
           model: target.model,
-          endpoint: 'claude-code://local',
+          endpoint: 'claude-code://claude-code',
           effort: '',
           prompt: claudePrompt,
           attempt: failed.length + 1,

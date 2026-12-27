@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -17,6 +17,8 @@ import {
 } from '../src/local-ai-claude.js';
 import { runToolAgent } from '../src/tool-agent.js';
 import { createDeck } from '../src/slides.js';
+import { createImprovementWorker } from '../src/curation.js';
+import { createLearning } from '../src/memory.js';
 
 describe('Claude Code setup-token in the AI gateway', () => {
   it('stores the token encrypted at rest, restores on reload, and preserves kill switches', () => {
@@ -526,6 +528,185 @@ process.stdin.on('end', () => {
       const delJson = await delRes.json();
       assert.equal(delJson.claude.configured, false);
       assert.deepEqual(localTargets(app.config), []);
+    });
+
+    it('persists per-function toggles across reload and exposes them in curation/status', async () => {
+      const secret = 'sk-ant-oat01-fn-toggle-secret-5555';
+      const putRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({
+          token: secret,
+          model: 'sonnet',
+          functions: { memory: true, github: true, gateway: false },
+        }),
+      });
+      assert.equal(putRes.status, 200);
+      const putJson = await putRes.json();
+      assert.deepEqual(putJson.claude.functions, { memory: true, github: true, gateway: false });
+      assert.equal(putJson.claude.enabled, true);
+
+      const statusRes = await fetch(`${base}/api/v1/workspaces/${slug}/curation/status`, {
+        headers: { cookie: adminCookie },
+      });
+      const statusJson = await statusRes.json();
+      assert.deepEqual(statusJson.chat.claude.functions, { memory: true, github: true, gateway: false });
+      assert.equal(statusJson.chat.claude.enabled, true);
+
+      // Simulate restart and verify DB persisted the toggles
+      const reloaded = loadConfig({ DATA_DIR: dir });
+      reloaded.sessionSecret = app.config.sessionSecret;
+      loadClaudeGateway(app.db, reloaded);
+      assert.deepEqual(reloaded.ai.localChat.claude.functions, { memory: true, github: true, gateway: false });
+
+      // Turning all functions off pauses Claude Code cleanly
+      const pauseRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({ functions: { memory: false, github: false, gateway: false } }),
+      });
+      assert.equal(pauseRes.status, 200);
+      const pauseJson = await pauseRes.json();
+      assert.equal(pauseJson.claude.enabled, false);
+      assert.deepEqual(localTargets(app.config), []);
+
+      // Cleanup
+      await fetch(`${base}/api/v1/ai-gateway/claude`, { method: 'DELETE', headers: { cookie: adminCookie } });
+    });
+
+    it('routes memory and github directly to Claude Code and gateway directly to HTTP gateway', async () => {
+      let claudeCalls = 0;
+      let httpCalls = 0;
+      const cfg = {
+        ai: {
+          localChat: {
+            primary: null,
+            peers: [],
+            gateway: { baseUrl: 'https://gw.test/v1', model: 'gw-model', apiKey: 'gw-key' },
+            claude: {
+              kind: 'claude-code',
+              baseUrl: 'claude-code (local)',
+              model: 'sonnet',
+              token: 'tok-route',
+              functions: { memory: true, github: true, gateway: false },
+            },
+            timeoutMs: 10_000,
+            claudeRunner: async (opts) => {
+              claudeCalls += 1;
+              if (opts.jsonSchema?.properties?.suggestions) {
+                return { structured_output: { suggestions: [] }, usage: { input_tokens: 5, output_tokens: 2 } };
+              }
+              if (opts.jsonSchema?.properties?.tool_calls) {
+                return { structured_output: { tool_calls: [], final_answer: '{"ok":true}' }, usage: { input_tokens: 5, output_tokens: 2 } };
+              }
+              return { result: 'from-claude', usage: { input_tokens: 5, output_tokens: 2 } };
+            },
+          },
+        },
+      };
+      const fetchImpl = async () => {
+        httpCalls += 1;
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'from-http-gateway' } }] }), { status: 200 });
+      };
+
+      // Memory hits ONLY Claude Code
+      for (let i = 0; i < 3; i += 1) {
+        const res = await callLocalChat({ prompt: 'curate', purpose: 'memory', config: cfg, fetchImpl });
+        assert.equal(res.provider.name, 'claude-code');
+      }
+      assert.equal(claudeCalls, 3);
+      assert.equal(httpCalls, 0);
+
+      // GitHub tool-agent hits ONLY Claude Code
+      const agentDir = mkdtempSync(join(tmpdir(), 'trail-claude-gh-route-'));
+      try {
+        const db = openDatabase(join(agentDir, 'trail.db'));
+        const out = await runToolAgent({
+          db,
+          config: cfg,
+          workspace: { id: 'ws-r', slug: 'route' },
+          system: 'sys',
+          prompt: 'review',
+          schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+          tools: [{ name: 't', description: 'd', parameters: { type: 'object', properties: {} }, run: async () => 'x' }],
+          maxSteps: 2,
+          fetchImpl,
+        });
+        assert.deepEqual(out.output, { ok: true });
+        assert.equal(out.provider.name, 'claude-code');
+        assert.equal(claudeCalls, 4);
+        assert.equal(httpCalls, 0);
+        db.close();
+      } finally {
+        rmSync(agentDir, { recursive: true, force: true });
+      }
+
+      // Gateway hits ONLY HTTP gateway
+      for (let i = 0; i < 3; i += 1) {
+        const res = await callLocalChat({ prompt: 'gateway call', purpose: 'gateway', config: cfg, fetchImpl });
+        assert.equal(res.result, 'from-http-gateway');
+      }
+      assert.equal(claudeCalls, 4);
+      assert.equal(httpCalls, 3);
+    });
+
+    it('runs memory curation and cleanly skips GitHub when github toggle is off and no HTTP gateway exists', async () => {
+      const wDir = mkdtempSync(join(tmpdir(), 'trail-claude-worker-'));
+      try {
+        const cfg = loadConfig({ DATA_DIR: wDir });
+        cfg.sessionSecret = 'worker-test-secret-0123456789abcdef';
+        cfg.ai.embeddings.enabled = false;
+        cfg.ai.curation.enabled = true;
+        cfg.ai.localChat.claudeRunner = async (opts) => ({
+          structured_output: { suggestions: [] },
+          result: '{"suggestions":[]}',
+          usage: { input_tokens: 10, output_tokens: 3 },
+        });
+        const db = openDatabase(cfg.dbPath);
+        const now = new Date().toISOString();
+        db.prepare("INSERT INTO teams (id, slug, name, created_at) VALUES ('t1', 'team', 'Team', ?)").run(now);
+        db.prepare("INSERT INTO workspaces (id, team_id, slug, name, description, created_at, updated_at) VALUES ('w1', 't1', 'ws', 'WS', '', ?, ?)").run(now, now);
+        createLearning(db, 'w1', null, { title: 'Test note', body: 'Some useful architectural decision and why.' });
+
+        saveClaudeGateway(db, cfg, {
+          token: 'sk-ant-oat01-worker-test-1234',
+          model: 'sonnet',
+          functions: { memory: true, github: false, gateway: false },
+        });
+
+        const worker = createImprovementWorker(db, cfg);
+        const result = await worker.runOnce({ embeddings: false, curation: true, github: true });
+        assert.equal(result.errors.length, 0);
+        assert.equal(result.curation.errors.length, 0);
+        assert.equal(result.github.skipped, true);
+        assert.equal(result.github.reason, 'switched off');
+        db.close();
+      } finally {
+        rmSync(wDir, { recursive: true, force: true });
+      }
+    });
+
+    it('removes Local AI branding from user-visible web/TV pages while keeping Aldervall AI Gateway', () => {
+      const files = [
+        'public/index.html',
+        'public/tv.html',
+        'public/js/nav.js',
+        'public/js/tv.js',
+        'public/js/app.js',
+      ];
+      for (const file of files) {
+        const text = readFileSync(file, 'utf8');
+        // Strip historical actor matching/stripping regexes in tv.js
+        const cleaned = text
+          .replace(/\/\^\(local \)\?ai\$\/i/g, '')
+          .replace(/\/\^\(Local\\s\+\)\?AI\\s\+\/i/g, '');
+        assert.equal(/local ai/i.test(cleaned), false, `${file} should not contain user-facing "Local AI" text`);
+      }
+      const appJs = readFileSync('public/js/app.js', 'utf8');
+      assert.match(appJs, /Aldervall AI Gateway/);
+      assert.match(appJs, /claudeFnMemoryChk/);
+      assert.match(appJs, /claudeFnGithubChk/);
+      assert.match(appJs, /claudeFnGatewayChk/);
     });
 
     it('uses the app-saved setup token for /api/llm/v1 when HUB_LLM_BACKEND=claude', async () => {

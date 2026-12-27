@@ -65,10 +65,10 @@
         </span>
       </div>
 
-      <div id="tvAiStats" class="tv-ai-stats" hidden aria-label="What the local AI has done"></div>
+      <div id="tvAiStats" class="tv-ai-stats" hidden aria-label="What AI has done"></div>
 
       <div class="tv-topbar-right">
-        <span id="tvLlm" class="tv-llm" hidden title="The local model: calls in flight (running or queued) and the last answer's speed"></span>
+        <span id="tvLlm" class="tv-llm" hidden title="AI activity: calls in flight and the last answer's speed"></span>
         <span id="tvClock" class="tv-clock">--:--</span>
         <div class="tv-controls-wrap">
           <button id="tvControlsBtn" class="tv-btn" type="button" aria-expanded="false" aria-controls="tvControlsPopover">Controls</button>
@@ -91,7 +91,7 @@
     <svg id="tvRepoLinks" class="tv-repo-links" aria-hidden="true"></svg>
     <div id="tvRepoCards" class="tv-repo-cards"></div>
 
-    <!-- What the local AI does next: each project's best-ranked task -->
+    <!-- What AI does next: each project's best-ranked task -->
     <section id="tvQueue" class="tv-queue" hidden aria-label="Up next">
       <h2>Up next</h2>
       <ol id="tvQueueList"></ol>
@@ -103,6 +103,6 @@
     </section>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261227d"></script>
+  <script type="module" src="/js/tv.js?v=20261227e"></script>
 </body>
 </html>

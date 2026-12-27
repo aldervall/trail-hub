@@ -8,11 +8,19 @@ export const CLAUDE_GATEWAY_MODELS = [
   { id: 'opus', label: 'Claude Opus' },
 ];
 
+export const CLAUDE_FUNCTIONS = ['memory', 'github', 'gateway'];
+
 const MODEL_IDS = new Set(CLAUDE_GATEWAY_MODELS.map((m) => m.id));
 
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
 
 const readRow = (db) => db.prepare("SELECT * FROM local_ai_claude WHERE id = 'default'").get() || null;
+
+const rowFunctions = (row) => ({
+  memory: row ? Boolean(row.use_memory ?? 1) : true,
+  github: row ? Boolean(row.use_github ?? 1) : true,
+  gateway: row ? Boolean(row.use_gateway ?? 1) : true,
+});
 
 /**
  * Loads the saved Claude Code setup-token configuration from SQLite into
@@ -27,12 +35,15 @@ export function loadClaudeGateway(db, config) {
     const savedToken = row.token_enc ? decryptSecret(row.token_enc, config.sessionSecret) : '';
     chat.claudeSavedToken = savedToken;
     const effectiveToken = savedToken || chat.claudeEnvToken || '';
-    if (Boolean(row.enabled) && effectiveToken) {
+    const functions = rowFunctions(row);
+    const anyFn = functions.memory || functions.github || functions.gateway;
+    if (Boolean(row.enabled) && anyFn && effectiveToken) {
       chat.claude = {
         kind: 'claude-code',
         baseUrl: 'claude-code (local)',
         model: row.model || 'sonnet',
         token: effectiveToken,
+        functions,
       };
     } else {
       chat.claude = null;
@@ -47,6 +58,7 @@ export function loadClaudeGateway(db, config) {
       baseUrl: 'claude-code (local)',
       model: chat.claudeEnvModel || 'sonnet',
       token: chat.claudeEnvToken,
+      functions: { memory: true, github: true, gateway: true },
     };
   } else {
     chat.claude = null;
@@ -63,11 +75,17 @@ export function getClaudeGatewayStatus(db, config, user = null) {
   const hasEnvToken = Boolean(envToken);
   const configured = hasAppToken || hasEnvToken;
   const model = row?.model || chat.claude?.model || chat.claudeEnvModel || 'sonnet';
+  const functions = row
+    ? rowFunctions(row)
+    : chat.claude?.functions
+      ? { ...chat.claude.functions }
+      : { memory: true, github: true, gateway: true };
   return {
     configured,
     enabled: Boolean(chat.claude?.token),
     model,
     models: CLAUDE_GATEWAY_MODELS,
+    functions,
     token_hint: hasAppToken ? row.token_hint || '' : hasEnvToken ? maskApiKey(envToken) : '',
     source: hasAppToken ? 'app' : hasEnvToken ? 'env' : 'none',
     has_app_token: hasAppToken,
@@ -79,7 +97,7 @@ export function getClaudeGatewayStatus(db, config, user = null) {
 }
 
 /** Saves (or updates) the encrypted Claude Code setup-token config and activates it immediately. */
-export function saveClaudeGateway(db, config, { token, model, enabled } = {}, user = null) {
+export function saveClaudeGateway(db, config, { token, model, enabled, functions } = {}, user = null) {
   const row = readRow(db);
   const chat = config?.ai?.localChat || {};
 
@@ -91,6 +109,22 @@ export function saveClaudeGateway(db, config, { token, model, enabled } = {}, us
     }
     nextModel = cleanModel;
   }
+
+  let nextFunctions = rowFunctions(row);
+  if (functions !== undefined) {
+    if (!functions || typeof functions !== 'object' || Array.isArray(functions)) {
+      throw bad('"functions" must be an object with boolean values for memory, github, and gateway');
+    }
+    for (const key of CLAUDE_FUNCTIONS) {
+      if (functions[key] !== undefined) {
+        if (typeof functions[key] !== 'boolean') {
+          throw bad(`"functions.${key}" must be true or false`);
+        }
+        nextFunctions[key] = functions[key];
+      }
+    }
+  }
+  const anyFn = nextFunctions.memory || nextFunctions.github || nextFunctions.gateway;
 
   let tokenEnc = row?.token_enc || '';
   let tokenHint = row?.token_hint || '';
@@ -108,6 +142,8 @@ export function saveClaudeGateway(db, config, { token, model, enabled } = {}, us
   if (enabled !== undefined) {
     if (typeof enabled !== 'boolean') throw bad('"enabled" must be true or false');
     nextEnabled = enabled;
+  } else if (functions !== undefined) {
+    nextEnabled = anyFn;
   } else if (newToken) {
     nextEnabled = true;
   } else if (row) {
@@ -117,30 +153,43 @@ export function saveClaudeGateway(db, config, { token, model, enabled } = {}, us
   }
 
   const effectiveToken = newToken || (row?.token_enc ? decryptSecret(row.token_enc, config.sessionSecret) : '') || chat.claudeEnvToken || '';
-  if (nextEnabled && !effectiveToken) {
+  if (nextEnabled && anyFn && !effectiveToken) {
     throw bad('Paste a token from `claude setup-token` first');
   }
 
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO local_ai_claude (id, enabled, model, token_enc, token_hint, updated_by, updated_at)
-     VALUES ('default', ?, ?, ?, ?, ?, ?)
+    `INSERT INTO local_ai_claude (id, enabled, model, token_enc, token_hint, use_memory, use_github, use_gateway, updated_by, updated_at)
+     VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        enabled = excluded.enabled,
        model = excluded.model,
        token_enc = excluded.token_enc,
        token_hint = excluded.token_hint,
+       use_memory = excluded.use_memory,
+       use_github = excluded.use_github,
+       use_gateway = excluded.use_gateway,
        updated_by = excluded.updated_by,
        updated_at = excluded.updated_at`,
-  ).run(nextEnabled ? 1 : 0, nextModel, tokenEnc, tokenHint, user?.id || null, now);
+  ).run(
+    nextEnabled ? 1 : 0,
+    nextModel,
+    tokenEnc,
+    tokenHint,
+    nextFunctions.memory ? 1 : 0,
+    nextFunctions.github ? 1 : 0,
+    nextFunctions.gateway ? 1 : 0,
+    user?.id || null,
+    now,
+  );
 
-  if (!nextEnabled) {
+  if (!nextEnabled || !anyFn) {
     abortLocalTarget(config, 'claude-code');
   }
 
   loadClaudeGateway(db, config);
 
-  if (nextEnabled && config?.ai?.localChat?.claude?.token) {
+  if (nextEnabled && anyFn && config?.ai?.localChat?.claude?.token) {
     saveLocalAiSwitch(db, config, 'claude-code', true, user);
   }
 

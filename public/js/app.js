@@ -1,5 +1,5 @@
 import { esc } from './esc.js';
-import { MemoryGraphView } from './graph.js?v=20261227a';
+import { MemoryGraphView } from './graph.js?v=20261227e';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -503,10 +503,21 @@ function renderShell() {
 }
 
 /**
- * The Local AI master switch in the sidebar, above the project button. Everyone
- * sees whether the AI runs; admins can turn every model on or off from here.
+ * The AI master switch in the sidebar, above the project button. Everyone
+ * sees whether AI runs; admins can turn it on or off from here.
  */
 const aiSwitch = { slug: '', at: 0, busy: false };
+function aiEngineLabel(chat) {
+  const targets = chat?.targets || [];
+  const claude = targets.find((t) => t.id === 'claude-code' && t.enabled);
+  const hasGateway = targets.some((t) => t.id !== 'claude-code' && t.enabled);
+  if (claude && hasGateway) return `Claude ${claude.model} · AI Gateway`;
+  if (claude) return `Claude ${claude.model}`;
+  if (hasGateway) return 'AI Gateway';
+  const pausedClaude = targets.find((t) => t.id === 'claude-code');
+  if (pausedClaude) return `Claude ${pausedClaude.model}`;
+  return targets.length ? 'AI Gateway' : '';
+}
 async function refreshAiSwitch(force = false) {
   const bar = $('aiSwitchBar');
   const slug = state.activeWorkspace?.slug;
@@ -532,12 +543,12 @@ async function refreshAiSwitch(force = false) {
   }
   const on = targets.filter((t) => t.enabled);
   const working = Boolean(status.worker?.running || status.worker?.current);
-  const models = [...new Set((on.length ? on : targets).map((t) => t.model))].join(' + ');
+  const engine = aiEngineLabel(status.chat);
   const isAdmin = state.user?.role === 'admin';
   bar.hidden = false;
   bar.classList.toggle('on', on.length > 0);
   bar.innerHTML = `<i class="ai-dot" aria-hidden="true"></i>
-    <span class="grow"><b>AI-vall ${on.length ? (working ? 'working' : 'on') : 'off'}</b><small title="${esc(models)}">${esc(models)}</small></span>
+    <span class="grow"><b>AI-vall ${on.length ? (working ? 'working' : 'on') : 'off'}</b><small title="${esc(engine)}">${esc(engine)}</small></span>
     ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${on.length > 0}" aria-label="AI-vall for every project"></button>` : ''}`;
   bar.querySelector('.switch')?.addEventListener('click', async (e) => {
     const enable = on.length === 0;
@@ -617,7 +628,7 @@ async function loadIntegrationsTab() {
   await loadFindings(base);
 }
 
-/** The project's standing brief for the local AI (stored on the workspace). */
+/** The project's standing brief for AI (stored on the workspace). */
 function renderAiBrief(base) {
   const b = state.activeWorkspace?.ai_brief || {};
   // The page is drawn again after every change on it: keep what is being typed.
@@ -669,7 +680,7 @@ function renderGitHub(base, gh) {
     const account = gh.installations.map((i) => i.account_login).filter(Boolean).join(', ');
     reposEl.innerHTML =
       `<div class="int-row">
-        <div class="int-row-head"><b>Project repo</b><span class="muted xs">One repo per project: the local AI works on it, and all memories sync to it.</span></div>
+        <div class="int-row-head"><b>Project repo</b><span class="muted xs">One repo per project: AI works on it, and all memories sync to it.</span></div>
         <div class="row gap-xs wrap">
           <select id="ghProjectRepo" class="input sm" ${gh.can_manage ? '' : 'disabled'}><option>${esc(gh.project_repo || 'Loading…')}</option></select>
           ${account ? `<span class="muted xs">from the GitHub install on ${esc(account)}</span>` : ''}
@@ -1728,7 +1739,7 @@ function renderInspector(node, neighbors) {
     `;
     actions = `<button id="inspOpenDeck" class="btn primary sm">Open in Slide Studio →</button>`;
   } else if (node.type === 'repo') {
-    details = `<p class="muted sm">This project's repo: every memory in the project belongs to it${meta.github ? ', and the local AI works on it on GitHub' : ''}.</p>`;
+    details = `<p class="muted sm">This project's repo: every memory in the project belongs to it${meta.github ? ', and AI works on it on GitHub' : ''}.</p>`;
     actions = `<button id="inspRepoPick" class="btn ghost sm">Change project repo →</button>`;
   } else if (node.type === 'workspace') {
     details = `<p class="muted sm">${esc(meta.description || 'Project workspace')}</p>`;
@@ -1965,7 +1976,7 @@ function mountAiPanel() {
          <div id="aiOptions" class="ai-models"></div>
        </section>
        <section class="stack sm">
-         <div class="row between"><h4>AI models</h4><div id="aiAllSwitch"></div></div>
+         <div class="row between"><h4>AI engine</h4><div id="aiAllSwitch"></div></div>
          <div id="aiTargets" class="ai-models"></div>
        </section>
        <details>
@@ -1990,37 +2001,33 @@ function mountAiPanel() {
   let running = false;
   let paused = true;
 
-  // Kill switches: one per model, plus one for all. Admins only; others just see the state.
-  function renderTargets(targets) {
-    const isAdmin = state.user?.role === 'admin';
+  // Shows which engine powers each AI function without exposing raw server addresses.
+  function renderTargets(targets, chat = {}) {
     const anyOn = targets.some((t) => t.enabled);
-    targetsEl.innerHTML = targets
-      .map(
-        (t) => `<div class="ai-model">
-          <span class="grow"><b>${esc(t.model)}</b><small>${esc(t.role)} · ${esc(t.baseUrl)}</small></span>
-          <span class="muted sm">${t.enabled ? 'On' : 'Off'}</span>
-          ${isAdmin && targets.length > 1 ? `<button class="switch" type="button" role="switch" aria-checked="${Boolean(t.enabled)}" aria-label="${esc(t.model)} (${esc(t.role)})" data-switch="${esc(t.id)}" data-enable="${!t.enabled}"></button>` : ''}
-        </div>`,
-      )
-      .join('');
-    // The master On/Off lives in the sidebar, above the project button.
+    const claude = targets.find((t) => t.id === 'claude-code' && t.enabled);
+    const hasGateway = targets.some((t) => t.id !== 'claude-code' && t.enabled);
+    const fnMap = chat?.claude?.functions || claude?.functions || {};
+    const routeLabel = (fn) => {
+      if (claude && fnMap[fn] !== false) return `Claude Code (${claude.model})`;
+      if (hasGateway) return 'AI Gateway';
+      return 'Not configured';
+    };
+    const rows = [
+      { name: 'Memory improver', engine: routeLabel('memory') },
+      { name: 'GitHub issues & reviews', engine: routeLabel('github') },
+    ];
+    targetsEl.innerHTML =
+      rows
+        .map(
+          (r) => `<div class="ai-model">
+            <span class="grow"><b>${esc(r.name)}</b><small>${esc(r.engine)}</small></span>
+            <span class="muted sm">${r.engine === 'Not configured' ? 'Off' : 'On'}</span>
+          </div>`,
+        )
+        .join('') +
+      `<div class="row" style="margin-top:4px"><button type="button" class="btn ghost xs" id="aiOpenProvidersBtn">Configure in AI providers →</button></div>`;
     allEl.innerHTML = `<span class="muted sm">${anyOn ? 'On' : 'Off'} · switch in the menu</span>`;
-    root.querySelectorAll('[data-switch]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const { switch: target, enable } = btn.dataset;
-        btn.disabled = true;
-        try {
-          await api(`${base}/switch`, { method: 'POST', body: { target, enabled: enable === 'true' } });
-          toast(enable === 'true' ? 'AI turned on' : 'AI turned off');
-          await render();
-          refreshAiSwitch(true);
-          root.querySelector(`[data-switch="${CSS.escape(target)}"]`)?.focus();
-        } catch (err) {
-          toast(err.message);
-          btn.disabled = false;
-        }
-      });
-    });
+    targetsEl.querySelector('#aiOpenProvidersBtn')?.addEventListener('click', () => switchTab('ai'));
   }
 
   // Two schedules for the whole hub: memories and GitHub. Admins change them; others just see them.
@@ -2047,7 +2054,7 @@ function mountAiPanel() {
     const note = (s, missing) => {
       if (!s.available) return missing;
       if (!s.enabled) return 'Off. Nothing runs on its own.';
-      if (paused) return 'Waiting: all AI models are off.';
+      if (paused) return 'Waiting: AI is off.';
       if (!s.nextRunAt) return 'Running soon';
       return `Next: ${Date.parse(s.nextRunAt) <= Date.now() ? 'now' : when(s.nextRunAt)}${s.lastRunAt ? ` · Last: ${when(s.lastRunAt)}` : ''}`;
     };
@@ -2187,7 +2194,7 @@ function mountAiPanel() {
     const worker = status.worker || {};
     const targets = status.chat.targets || [];
     paused = Boolean(worker.chatPaused);
-    renderTargets(targets);
+    renderTargets(targets, status.chat);
     renderSchedules(worker.schedules);
     renderQueue(worker);
     renderOptions(status.options);
@@ -2198,7 +2205,7 @@ function mountAiPanel() {
     const lastCheck = worker.lastRunAt ? `Last check: ${new Date(worker.lastRunAt).toLocaleString()}.` : 'No checks yet.';
     statusEl.classList.toggle('status-error', !paused && failed > 0);
     statusEl.textContent = paused
-      ? 'All AI models are off. Turn one on to check your memories.'
+      ? 'AI is off. Turn it on in the menu or AI providers to check your memories.'
       : failed
         ? `The last ${failed === 1 ? 'check' : `${failed} checks`} failed. The hub will try again. ${lastCheck}`
         : `${lastCheck} AI looks for memories to improve, merge or link.`;
@@ -2837,20 +2844,24 @@ function renderClaudeGateway() {
         { id: 'haiku', label: 'Claude Haiku' },
         { id: 'opus', label: 'Claude Opus' },
       ];
-  const poolTargets = Array.isArray(c.targets) ? c.targets : [];
-  const poolLine = poolTargets.length
-    ? poolTargets
-        .map((t) => `${esc(t.model)} (${esc(t.role)}${t.enabled ? '' : ', off'})`)
-        .join(' · ')
-    : 'none';
+  const fns = c.functions || { memory: true, github: true, gateway: true };
+  const activeFnLabels = [
+    fns.memory ? 'Memory improver' : '',
+    fns.github ? 'GitHub issues & reviews' : '',
+    fns.gateway ? 'AI Gateway' : '',
+  ].filter(Boolean);
+  const fnBadges = activeFnLabels.length
+    ? activeFnLabels.map((label) => `<span class="pill ${c.enabled ? 'skill' : ''}">${esc(label)}</span>`).join(' ')
+    : '<span class="muted xs">No functions selected</span>';
 
   const statusRow = `<div class="token-row">
     <div>
       <b>Claude Code CLI</b>
       <span class="pill ${c.source === 'app' ? 'workspace' : 'learning'}">${esc(sourceLabel)}</span>
-      <div class="muted xs">Model <code>${esc(c.model)}</code>${c.token_hint ? ` · token <code>${esc(c.token_hint)}</code>` : ' · no token saved'} · AI-vall's servers: ${poolLine}</div>
+      <div class="muted xs">Model <code>${esc(c.model)}</code>${c.token_hint ? ` · token <code>${esc(c.token_hint)}</code>` : ' · no token saved'}</div>
+      <div class="row gap-xs" style="flex-wrap:wrap;margin-top:6px">${fnBadges}</div>
     </div>
-    <span class="muted xs">${c.enabled ? 'Used by AI-vall' : c.configured ? 'Disabled' : 'Off'}</span>
+    <span class="muted xs">${c.enabled ? 'Active' : c.configured ? 'Paused' : 'Off'}</span>
   </div>`;
 
   if (!c.can_manage) {
@@ -2861,7 +2872,9 @@ function renderClaudeGateway() {
   const tokenPlaceholder = c.configured && c.token_hint
     ? `Leave blank to keep saved token (${c.token_hint})`
     : 'sk-ant-oat01-...';
-  const checked = c.configured ? (c.enabled ? 'checked' : '') : 'checked';
+  const memChecked = fns.memory ? 'checked' : '';
+  const ghChecked = fns.github ? 'checked' : '';
+  const gwChecked = fns.gateway ? 'checked' : '';
 
   box.innerHTML = `${statusRow}
     <div class="row between gap-xs">
@@ -2872,17 +2885,26 @@ function renderClaudeGateway() {
       <label><span>Claude Code Setup Token (encrypted at rest)</span>
         <input id="claudeGatewayTokenInp" name="token" type="password" autocomplete="off" placeholder="${esc(tokenPlaceholder)}" />
       </label>
-      <div class="row gap-sm" style="flex-wrap:wrap">
-        <label style="min-width:180px"><span>Model</span>
-          <select name="model" id="claudeGatewayModelSel">
-            ${modelChoices
-              .map((m) => `<option value="${esc(m.id)}"${m.id === c.model ? ' selected' : ''}>${esc(m.label)} (${esc(m.id)})</option>`)
-              .join('')}
-          </select>
+      <label style="max-width:260px"><span>Model</span>
+        <select name="model" id="claudeGatewayModelSel">
+          ${modelChoices
+            .map((m) => `<option value="${esc(m.id)}"${m.id === c.model ? ' selected' : ''}>${esc(m.label)} (${esc(m.id)})</option>`)
+            .join('')}
+        </select>
+      </label>
+      <div class="stack xs">
+        <span class="sm bold">Use Claude Code directly for</span>
+        <label class="toggle-chip" style="width:fit-content">
+          <input type="checkbox" name="use_memory" id="claudeFnMemoryChk" ${memChecked} />
+          <span><b>Memory improver</b> — sharpen, merge, link, and clean up project memories</span>
         </label>
-        <label class="toggle-chip" style="width:fit-content;margin-top:18px">
-          <input type="checkbox" name="enabled" id="claudeGatewayEnabledChk" ${checked} />
-          <span>Use it for AI-vall</span>
+        <label class="toggle-chip" style="width:fit-content">
+          <input type="checkbox" name="use_github" id="claudeFnGithubChk" ${ghChecked} />
+          <span><b>GitHub issue creator &amp; reviewer</b> — sweep repos for bugs &amp; cleanup issues, review PRs, open fix PRs, handle @AI-vall</span>
+        </label>
+        <label class="toggle-chip" style="width:fit-content">
+          <input type="checkbox" name="use_gateway" id="claudeFnGatewayChk" ${gwChecked} />
+          <span><b>AI Gateway (<code>/api/llm/v1</code>)</b> — serve <code>trail build --deep</code> and gateway API calls</span>
         </label>
       </div>
       <div class="row gap-xs" style="flex-wrap:wrap">
@@ -2914,15 +2936,20 @@ function renderClaudeGateway() {
     e.preventDefault();
     const token = box.querySelector('#claudeGatewayTokenInp').value.trim();
     const model = box.querySelector('#claudeGatewayModelSel').value;
-    const enabled = box.querySelector('#claudeGatewayEnabledChk').checked;
+    const functions = {
+      memory: box.querySelector('#claudeFnMemoryChk').checked,
+      github: box.querySelector('#claudeFnGithubChk').checked,
+      gateway: box.querySelector('#claudeFnGatewayChk').checked,
+    };
+    const enabled = functions.memory || functions.github || functions.gateway;
     try {
-      const payload = { model, enabled };
+      const payload = { model, enabled, functions };
       if (token) payload.token = token;
       const { claude } = await api('/api/v1/ai-gateway/claude', { method: 'PUT', body: payload });
       state.claudeGateway = claude;
       renderClaudeGateway();
       refreshAiSwitch(true);
-      toast(claude.enabled ? 'Claude Code setup token active in AI gateway' : 'Claude Code gateway settings saved');
+      toast(claude.enabled ? 'Claude Code setup token active' : 'Claude Code settings saved (paused)');
     } catch (err) {
       setTestStatus(err.message || 'Could not save Claude Code setup token', true);
     }

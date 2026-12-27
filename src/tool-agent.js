@@ -140,6 +140,7 @@ export async function runToolAgent({
   tools = [],
   maxSteps = 6,
   task = '',
+  purpose = 'github',
   llmContext = {},
   timeoutMs = 240_000,
   fetchImpl = fetch,
@@ -186,6 +187,7 @@ export async function runToolAgent({
         callLocalChat({
           messages,
           tools: last ? null : spec,
+          purpose,
           config,
           fetchImpl,
           timeoutMs: Math.max(30_000, Math.min(config?.ai?.localChat?.timeoutMs || 120_000, deadline - Date.now())),
