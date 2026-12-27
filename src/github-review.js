@@ -1479,7 +1479,14 @@ export function createGitHubReviewer(
       const open = fixOn ? (await solvableIssues(repoRow, scope).catch(() => [])).length : 0;
       out.push({
         repo: repoRow.full_name,
-        fix: { enabled: fixOn, open, today: fixOn ? fixesToday(repoRow.full_name) : 0, base: gh.maxFixesPerDay ?? 1 },
+        fix: {
+          enabled: fixOn,
+          open,
+          today: fixOn ? fixesToday(repoRow.full_name) : 0,
+          base: gh.maxFixesPerDay ?? 1,
+          handoffs: fixOn ? handoffsToday(repoRow.full_name) : 0,
+          handoffLimit: MAX_HANDOFFS_PER_DAY,
+        },
         sweep: { enabled: Boolean(repoRow.sweep) && (gh.sweepFilesPerPass ?? 5) > 0, lastSweepAt: repoRow.last_sweep_at || null, intervalMs },
         research: { enabled: webOn && Boolean(repoRow.sweep), lastAt: repoRow.last_research_at || null, intervalMs: config.web?.researchIntervalMs ?? 86_400_000 },
       });
