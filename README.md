@@ -143,6 +143,26 @@ or both:
 The default model id is `qwen4-35b-a3b-balanced`. If the gateway lists another id at `/v1/models`,
 set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
 
+### Claude Code Setup Token inside the app
+
+Admins can also power Trail Hub's AI gateway directly with a Claude subscription
+— no `.env` edit or container restart needed:
+
+1. On a machine signed in to Claude Code, run `claude setup-token` and copy the
+   token (`sk-ant-oat01-...`).
+2. In Trail Hub, open **AI providers → AI Gateway — Claude Code Setup Token**.
+3. Paste the token, pick a model (`sonnet`, `haiku`, or `opus`), leave **Use
+   Claude Code in the AI gateway** checked, and click **Save Setup Token**.
+4. Click **Test Connection** to run a quick `claude -p` check.
+
+The token is encrypted at rest with AES-256-GCM in SQLite and immediately powers
+the background AI pool (memory curation, GitHub PR reviews/sweeps/fixes,
+`@AI-vall` requests), `/api/llm/v1`, and Slide Studio **Claude Code CLI**
+providers that leave their own key blank. Use **Remove Token** to delete it or
+uncheck the toggle to pause it without deleting the token. You can also supply
+`CLAUDE_CODE_OAUTH_TOKEN` (with `LOCAL_LLM_CLAUDE_ENABLED=1` and optional
+`LOCAL_LLM_CLAUDE_MODEL=sonnet`) via `.env`.
+
 ---
 
 ## Local AI effort

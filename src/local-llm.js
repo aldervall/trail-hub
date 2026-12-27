@@ -5,8 +5,53 @@
  */
 
 import { traceCall } from './llm-trace.js';
+import { runLocalClaude } from './ai.js';
 
-const DEFAULT_CHAT = { primary: null, peers: [], gateway: null, timeoutMs: 120_000 };
+const DEFAULT_CHAT = { primary: null, peers: [], gateway: null, claude: null, timeoutMs: 120_000 };
+
+const TOOL_STEP_SCHEMA = {
+  type: 'object',
+  properties: {
+    tool_calls: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          arguments: { type: 'object' },
+        },
+        required: ['name', 'arguments'],
+      },
+    },
+    final_answer: { type: 'string' },
+  },
+};
+
+/** OpenAI-style messages → system prompt + one flattened prompt for `claude -p`. */
+export function flattenMessagesForClaude(messages = []) {
+  const system = [];
+  const turns = [];
+  for (const m of messages) {
+    const text = messageText(m?.content);
+    if (m?.role === 'system' || m?.role === 'developer') {
+      system.push(text);
+    } else if (m?.role === 'assistant') {
+      const calls = (m.tool_calls || [])
+        .map((c) => `[TOOL CALL ${c.function?.name}] ${c.function?.arguments || ''}`)
+        .join('\n');
+      turns.push(`[PREVIOUS ASSISTANT REPLY]\n${[text, calls].filter(Boolean).join('\n')}`);
+    } else if (m?.role === 'tool') {
+      turns.push(`[TOOL RESULT]\n${text}`);
+    } else {
+      turns.push({ user: text });
+    }
+  }
+  const onlyUser = turns.length === 1 && typeof turns[0] === 'object';
+  const prompt = onlyUser
+    ? turns[0].user
+    : turns.map((t) => (typeof t === 'object' ? `[USER]\n${t.user}` : t)).join('\n\n');
+  return { systemPrompt: system.join('\n\n'), prompt };
+}
 
 /**
  * Small models sometimes cut a JSON answer off mid-list or close a bracket with
@@ -174,9 +219,9 @@ function messageText(content) {
 let turn = 0;
 
 const chatConfig = (config) => config?.ai?.localChat || DEFAULT_CHAT;
-const isTarget = (t) => Boolean(t?.baseUrl && t?.model);
+const isTarget = (t) => Boolean(t?.model && (t?.baseUrl || t?.kind === 'claude-code'));
 
-/** The primary, its peers and the optional gateway, each with a stable id: `primary`, `peer-1`, …, `gateway`. */
+/** The primary, its peers, the optional gateway, and optional Claude Code CLI: `primary`, `peer-1`, …, `gateway`, `claude-code`. */
 function poolOf(config) {
   const cfg = chatConfig(config);
   const peers = Array.isArray(cfg.peers) ? cfg.peers : [];
@@ -184,6 +229,9 @@ function poolOf(config) {
     { ...cfg.primary, id: 'primary', role: 'primary' },
     ...peers.map((p, i) => ({ ...p, id: `peer-${i + 1}`, role: 'peer' })),
     { ...cfg.gateway, id: 'gateway', role: 'gateway' },
+    ...(cfg.claude?.token
+      ? [{ ...cfg.claude, id: 'claude-code', role: 'claude-code', kind: 'claude-code', baseUrl: cfg.claude.baseUrl || 'claude-code (local)' }]
+      : []),
   ].filter(isTarget);
 }
 
@@ -232,9 +280,15 @@ export function allTargetsOff(config) {
   return targets.length > 0 && targets.every((t) => !t.enabled);
 }
 
+/** Aborts any in-flight requests currently running on one pool target. */
+export function abortLocalTarget(config, id) {
+  const state = switchesFor(config);
+  for (const controller of state.inflight.get(id) || []) controller.abort(new Error('switched off by an admin'));
+}
+
 /**
- * Switch one model (`primary`, `peer-1`, …) or `all` on or off. Switching off also
- * aborts the requests that model is answering right now. Returns the new states.
+ * Switch one model (`primary`, `peer-1`, …, `gateway`, `claude-code`) or `all` on or off.
+ * Switching off also aborts the requests that model is answering right now. Returns the new states.
  */
 export function setTargetEnabled(config, id, enabled) {
   const state = switchesFor(config);
@@ -248,7 +302,7 @@ export function setTargetEnabled(config, id, enabled) {
       state.off.delete(one);
     } else {
       state.off.add(one);
-      for (const controller of state.inflight.get(one) || []) controller.abort(new Error('switched off by an admin'));
+      abortLocalTarget(config, one);
     }
   }
   return localTargets(config);
@@ -275,6 +329,7 @@ export async function callLocalChat({
   tools = null,
   config,
   fetchImpl = fetch,
+  claudeRunner = null,
 } = {}) {
   const targets = targetsFor(config);
   if (!targets.length) {
@@ -286,6 +341,7 @@ export async function callLocalChat({
     Number.parseInt(maxTimeoutMs || config?.ai?.localChat?.maxTimeoutMs || 0, 10) ||
     Math.max(limit * 6, 15 * 60_000);
   const failed = [];
+  const activeClaudeRunner = claudeRunner || config?.ai?.localChat?.claudeRunner || runLocalClaude;
 
   const switches = switchesFor(config);
   for (const target of targets) {
@@ -311,6 +367,138 @@ export async function callLocalChat({
     let seenText = '';
     let seenThinking = '';
     try {
+      if (target.kind === 'claude-code') {
+        const { systemPrompt: claudeSystem, prompt: claudePrompt } =
+          Array.isArray(conversation) && conversation.length
+            ? flattenMessagesForClaude(conversation)
+            : { systemPrompt, prompt };
+        trace = traceCall({
+          kind: 'chat',
+          model: target.model,
+          endpoint: 'claude-code://local',
+          effort: '',
+          prompt: claudePrompt,
+          attempt: failed.length + 1,
+          fallback: failed.length > 0,
+        });
+        const usageOf = (raw) => {
+          const u = raw?.usage || {};
+          return {
+            input_tokens:
+              Number(u.input_tokens || 0) +
+              Number(u.cache_read_input_tokens || 0) +
+              Number(u.cache_creation_input_tokens || 0),
+            output_tokens: Number(u.output_tokens || 0),
+          };
+        };
+
+        if (tools?.length) {
+          const toolSpecs = tools.map((t) => ({
+            name: t.function?.name,
+            description: t.function?.description,
+            parameters: t.function?.parameters,
+          }));
+          const augmentedSystem = [
+            claudeSystem,
+            `You have these tools available:\n${JSON.stringify(toolSpecs)}`,
+            'When you want to call tools, respond with {"tool_calls":[{"name":"<tool_name>","arguments":{...}}]} and omit final_answer.',
+            'When you are ready to give your final answer, respond with {"tool_calls":[],"final_answer":"<complete final JSON answer string>"}.',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+          const raw = await activeClaudeRunner({
+            systemPrompt: augmentedSystem,
+            prompt: claudePrompt,
+            model: target.model,
+            token: target.token,
+            timeoutMs: limit,
+            json: true,
+            jsonSchema: TOOL_STEP_SCHEMA,
+            signal: controller.signal,
+          });
+          const usage = usageOf(raw);
+          const out = raw?.structured_output || null;
+          if (Array.isArray(out?.tool_calls) && out.tool_calls.length) {
+            const now = Date.now();
+            const toolCalls = out.tool_calls.map((c, idx) => ({
+              id: `call_claude_${idx}_${now}`,
+              type: 'function',
+              function: {
+                name: String(c?.name || ''),
+                arguments: typeof c?.arguments === 'string' ? c.arguments : JSON.stringify(c?.arguments || {}),
+              },
+            }));
+            trace.end({
+              promptTokens: usage.input_tokens,
+              outputTokens: usage.output_tokens,
+              finish: 'tool_calls',
+              response: `calls ${toolCalls.map((c) => c.function?.name).filter(Boolean).join(', ')}`,
+            });
+            return {
+              result: '',
+              tool_calls: toolCalls,
+              structured_output: null,
+              usage,
+              provider: { name: 'claude-code', baseUrl: target.baseUrl, model: target.model },
+            };
+          }
+          const finalText =
+            typeof out?.final_answer === 'string'
+              ? out.final_answer
+              : out?.final_answer != null
+                ? JSON.stringify(out.final_answer)
+                : String(raw?.result || '');
+          seenText = finalText;
+          if (!finalText) throw new Error('Empty response from Claude Code CLI');
+          trace.end({
+            promptTokens: usage.input_tokens,
+            outputTokens: usage.output_tokens,
+            finish: 'stop',
+            response: finalText,
+          });
+          return {
+            result: finalText,
+            structured_output: null,
+            usage,
+            provider: { name: 'claude-code', baseUrl: target.baseUrl, model: target.model },
+          };
+        }
+
+        const raw = await activeClaudeRunner({
+          systemPrompt: claudeSystem,
+          prompt: claudePrompt,
+          model: target.model,
+          token: target.token,
+          timeoutMs: limit,
+          json: true,
+          jsonSchema: jsonSchema || null,
+          signal: controller.signal,
+        });
+        const usage = usageOf(raw);
+        let structured_output = null;
+        let result;
+        if (jsonSchema) {
+          structured_output = raw?.structured_output ?? parseJsonObject(String(raw?.result || ''));
+          result = typeof raw?.result === 'string' && raw.result.trim() ? raw.result : JSON.stringify(structured_output);
+        } else {
+          result = String(raw?.result || '');
+          if (!result) throw new Error('Empty response from Claude Code CLI');
+        }
+        seenText = result;
+        trace.end({
+          promptTokens: usage.input_tokens,
+          outputTokens: usage.output_tokens,
+          finish: 'stop',
+          response: result,
+        });
+        return {
+          result,
+          structured_output,
+          usage,
+          provider: { name: 'claude-code', baseUrl: target.baseUrl, model: target.model },
+        };
+      }
+
       const endpoint = target.baseUrl.endsWith('/chat/completions')
         ? target.baseUrl
         : `${target.baseUrl}/chat/completions`;

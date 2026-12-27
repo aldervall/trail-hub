@@ -529,6 +529,17 @@ export function openDatabase(dbPath) {
       updated_by TEXT,
       updated_at TEXT NOT NULL
     );
+
+    -- Claude Code setup-token saved in the hub for the AI gateway / background pool.
+    CREATE TABLE IF NOT EXISTS local_ai_claude (
+      id TEXT PRIMARY KEY DEFAULT 'default',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      model TEXT NOT NULL DEFAULT 'sonnet',
+      token_enc TEXT NOT NULL DEFAULT '',
+      token_hint TEXT NOT NULL DEFAULT '',
+      updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Existing installs keep working: an empty command_json falls back to the
