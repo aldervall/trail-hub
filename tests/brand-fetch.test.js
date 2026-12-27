@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
+import { downloadLogoToUploads, fetchBrandFromWebsite } from '../src/brand-fetch.js';
 
 describe('Brand auto-fetch & always-prepared presentation', () => {
   let app;
@@ -60,6 +61,7 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
       publicUrl: 'https://trail.aldervall.se',
       cookieSecure: false,
       fetchImpl: mockFetch,
+      lookup: async () => [{ address: '93.184.216.34' }],
     });
     await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
     baseUrl = `http://127.0.0.1:${app.server.address().port}`;
@@ -144,5 +146,33 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
       body: JSON.stringify({ url: 'http://169.254.169.254/latest/meta-data/' }),
     });
     assert.equal(res.status, 400);
+  });
+
+  it('never fetches an internal address, whether typed, looked up or redirected to', async () => {
+    const lookup = async (host) => [{ address: host === 'intranet.example' ? '192.168.1.5' : '93.184.216.34' }];
+    const never = async (url) => assert.fail(`fetched ${url}`);
+    for (const url of ['127.0.0.2', '127.1', '0177.0.0.1', '10.0.0.1', '192.168.1.1', '172.16.0.1', 'http://[::1]/', 'http://[fc00::1]/', 'http://[fe80::1]/', 'localhost', 'intranet.example']) {
+      await assert.rejects(fetchBrandFromWebsite(url, tempDir, never, { lookup }), /Only public pages/, url);
+      await assert.rejects(downloadLogoToUploads(url, tempDir, never, { lookup }), /Only public pages/, url);
+    }
+    const fetched = [];
+    const redirecting = async (url) => {
+      fetched.push(url);
+      return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+    };
+    await assert.rejects(fetchBrandFromWebsite('site.example', tempDir, redirecting, { lookup }), /Only public pages/);
+    assert.deepEqual(fetched, ['https://site.example/'], 'the internal hop is never fetched');
+  });
+
+  it('follows a public redirect and reports the address it ended on', async () => {
+    const lookup = async () => [{ address: '93.184.216.34' }];
+    const site = async (url) =>
+      url === 'https://site.example/'
+        ? new Response(null, { status: 301, headers: { location: 'https://www.site.example/' } })
+        : url === 'https://www.site.example/'
+          ? new Response('<title>Site</title>', { headers: { 'content-type': 'text/html' } })
+          : new Response('', { status: 404 });
+    const brand = await fetchBrandFromWebsite('site.example', tempDir, site, { lookup });
+    assert.deepEqual([brand.website, brand.siteName], ['https://www.site.example/', 'Site']);
   });
 });

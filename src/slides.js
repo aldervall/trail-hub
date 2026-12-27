@@ -1,3 +1,4 @@
+import { safeSvg } from '../public/js/svg-safe.js';
 import { randomUUID } from 'node:crypto';
 import { defaultBrand, nowIso, serializeBrand, serializeDeck, slugify } from './db.js';
 import { logActivity } from './auth.js';
@@ -158,25 +159,6 @@ export function starterSlides(title, subtitle = '') {
   ];
 }
 
-/**
- * Safely sanitizes inline SVG markup for diagrams/flowcharts on slides.
- * Strips scripts, event handlers, foreignObject, iframes, and javascript: URIs.
- */
-export function sanitizeSvg(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  const match = s.match(/<svg\b[\s\S]*?<\/svg>/i);
-  if (!match) return '';
-  let svg = match[0];
-  svg = svg.replace(/<script\b[\s\S]*?<\/script>/gi, '');
-  svg = svg.replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '');
-  svg = svg.replace(/<(?:iframe|object|embed|link|meta)\b[^>]*>[\s\S]*?<\/(?:iframe|object|embed|link|meta)>/gi, '');
-  svg = svg.replace(/<(?:iframe|object|embed|link|meta)\b[^>]*\/?>/gi, '');
-  svg = svg.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  svg = svg.replace(/(?:href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
-  return svg.slice(0, 60_000);
-}
-
 function sanitizeImageUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
@@ -213,7 +195,7 @@ function sanitizeSlide(s) {
     imageUrl: sanitizeImageUrl(s?.imageUrl),
     imageCaption: String(s?.imageCaption || '').trim(),
     imageFit: s?.imageFit === 'cover' ? 'cover' : 'contain',
-    diagramSvg: sanitizeSvg(s?.diagramSvg),
+    diagramSvg: safeSvg(s?.diagramSvg),
     speakerNotes: String(s?.speakerNotes || '').trim(),
   };
 }
@@ -594,7 +576,7 @@ export function renderDeckHtml(deck, brand, workspaceName = '') {
       } else if (s.layout === 'image-split') {
         const list = (s.bullets || []).map((b) => `<li>${esc(b)}</li>`).join('');
         const visual = s.diagramSvg
-          ? `<div class="visual-box svg-box">${sanitizeSvg(s.diagramSvg)}</div>`
+          ? `<div class="visual-box svg-box">${safeSvg(s.diagramSvg)}</div>`
           : s.imageUrl
             ? `<div class="visual-box"><img src="${esc(s.imageUrl)}" alt="${esc(s.imageCaption || s.title)}" style="object-fit:${s.imageFit === 'cover' ? 'cover' : 'contain'}"/></div>`
             : `<div class="visual-box empty-visual">${esc(s.imageCaption || 'Lägg till bild eller SVG-diagram')}</div>`;
@@ -611,7 +593,7 @@ export function renderDeckHtml(deck, brand, workspaceName = '') {
           </div>`;
       } else if (s.layout === 'image-full') {
         const visual = s.diagramSvg
-          ? `<div class="visual-box full-visual svg-box">${sanitizeSvg(s.diagramSvg)}</div>`
+          ? `<div class="visual-box full-visual svg-box">${safeSvg(s.diagramSvg)}</div>`
           : s.imageUrl
             ? `<div class="visual-box full-visual"><img src="${esc(s.imageUrl)}" alt="${esc(s.imageCaption || s.title)}" style="object-fit:${s.imageFit === 'cover' ? 'cover' : 'contain'}"/></div>`
             : `<div class="visual-box full-visual empty-visual">${esc(s.imageCaption || 'Lägg till bild eller SVG-diagram')}</div>`;

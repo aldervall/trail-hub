@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fetchPublic } from './web-search.js';
 
+const MAX_REDIRECTS = 5;
 const MIME_TO_EXT = {
   'image/svg+xml': '.svg',
   'image/png': '.png',
@@ -13,6 +15,7 @@ const MIME_TO_EXT = {
   'image/vnd.microsoft.icon': '.ico',
 };
 
+/** Adds https:// when it is missing. Which hosts may be reached is checked by fetchPublic, on every hop. */
 function validateUrl(raw) {
   let str = String(raw || '').trim();
   if (!str) throw new Error('Website URL is required');
@@ -20,16 +23,6 @@ function validateUrl(raw) {
   const u = new URL(str);
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new Error('Only http and https URLs are supported');
-  }
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    host === '169.254.169.254'
-  ) {
-    throw new Error('Loopback and metadata addresses are not allowed');
   }
   return u;
 }
@@ -282,16 +275,16 @@ function extractLogoCandidates(html, baseUrl) {
   return candidates.sort((a, b) => b.priority - a.priority);
 }
 
-export async function downloadLogoToUploads(imageUrl, uploadsDir, fetchImpl = fetch, maxBytes = 4 * 1024 * 1024) {
+export async function downloadLogoToUploads(imageUrl, uploadsDir, fetchImpl = fetch, { lookup, maxBytes = 4 * 1024 * 1024 } = {}) {
   const u = validateUrl(imageUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetchImpl(u.toString(), {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'TrailHub-BrandFetcher/1.0' },
-      redirect: 'follow',
-    });
+    const { res } = await fetchPublic(
+      u.href,
+      { signal: controller.signal, headers: { 'User-Agent': 'TrailHub-BrandFetcher/1.0' } },
+      { fetchImpl, lookup, maxRedirects: MAX_REDIRECTS },
+    );
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     let ext = MIME_TO_EXT[contentType];
@@ -322,7 +315,7 @@ export async function downloadLogoToUploads(imageUrl, uploadsDir, fetchImpl = fe
   }
 }
 
-export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetch) {
+export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetch, { lookup } = {}) {
   const targetUrl = validateUrl(rawUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000);
@@ -330,16 +323,19 @@ export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetc
   let html = '';
   let finalUrl = targetUrl.toString();
   try {
-    const res = await fetchImpl(targetUrl.toString(), {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'TrailHub-BrandFetcher/1.0',
-        Accept: 'text/html,application/xhtml+xml',
+    const { res, url } = await fetchPublic(
+      targetUrl.href,
+      {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'TrailHub-BrandFetcher/1.0',
+          Accept: 'text/html,application/xhtml+xml',
+        },
       },
-      redirect: 'follow',
-    });
+      { fetchImpl, lookup, maxRedirects: MAX_REDIRECTS },
+    );
     if (!res.ok) throw new Error(`Site returned HTTP ${res.status}`);
-    finalUrl = res.url || finalUrl;
+    finalUrl = url;
     html = (await res.text()).slice(0, 1_500_000);
   } finally {
     clearTimeout(timer);
@@ -391,9 +387,11 @@ export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetc
 
   for (const cssUrl of cssLinks.slice(0, 3)) {
     try {
-      const cRes = await fetchImpl(cssUrl, {
-        headers: { 'User-Agent': 'TrailHub-BrandFetcher/1.0' },
-      });
+      const { res: cRes } = await fetchPublic(
+        cssUrl,
+        { headers: { 'User-Agent': 'TrailHub-BrandFetcher/1.0' }, signal: AbortSignal.timeout(8000) },
+        { fetchImpl, lookup, maxRedirects: MAX_REDIRECTS },
+      );
       if (cRes.ok) {
         cssText += `\n${(await cRes.text()).slice(0, 250_000)}`;
       }
@@ -406,7 +404,7 @@ export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetc
   let downloadedLogo = '';
   for (const cand of logoCandidates.slice(0, 5)) {
     try {
-      downloadedLogo = await downloadLogoToUploads(cand.url, uploadsDir, fetchImpl);
+      downloadedLogo = await downloadLogoToUploads(cand.url, uploadsDir, fetchImpl, { lookup });
       if (downloadedLogo) break;
     } catch {
       /* try next candidate */

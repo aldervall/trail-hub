@@ -88,6 +88,24 @@ async function assertPublic(url, lookup) {
   return parsed;
 }
 
+/**
+ * Fetches a public address, checking every redirect hop before it is followed.
+ * Returns the response and the address it came from.
+ */
+export async function fetchPublic(url, init = {}, { fetchImpl = fetch, lookup = dnsLookup, maxRedirects = MAX_REDIRECTS } = {}) {
+  let current = String(url || '').trim();
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const parsed = await assertPublic(current, lookup);
+    const res = await fetchImpl(parsed.href, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      current = new URL(res.headers.get('location'), parsed).href;
+      continue;
+    }
+    return { res, url: parsed.href };
+  }
+  throw new Error('Too many redirects');
+}
+
 /** HTML to plain text: drops scripts, styles and page chrome, keeps the words. */
 export function htmlToText(html) {
   return String(html || '')
@@ -110,26 +128,20 @@ export function htmlToText(html) {
 /** Reads a public page as text, at most MAX_PAGE_CHARS. */
 export async function readWebPage(config, url, { fetchImpl = fetch, lookup = dnsLookup } = {}) {
   if (!config?.web?.enabled) throw new Error('Web search is not set up');
-  let current = String(url || '').trim();
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const parsed = await assertPublic(current, lookup);
-    const res = await fetchImpl(parsed.href, {
-      redirect: 'manual',
+  const { res, url: finalUrl } = await fetchPublic(
+    url,
+    {
       headers: { accept: 'text/html,text/plain;q=0.9,*/*;q=0.1', 'user-agent': 'TrailHub-LocalAI/1.0' },
       signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
-    });
-    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-      current = new URL(res.headers.get('location'), parsed).href;
-      continue;
-    }
-    if (!res.ok) throw new Error(`Page answered ${res.status}`);
-    const type = String(res.headers.get('content-type') || '');
-    if (type && !/text\/|json|xml/i.test(type)) throw new Error(`Not a text page (${type.split(';')[0]})`);
-    const text = await readCapped(res, MAX_PAGE_BYTES);
-    const plain = /html/i.test(type) || /<html|<body/i.test(text.slice(0, 2000)) ? htmlToText(text) : text;
-    return { url: parsed.href, text: plain.length > MAX_PAGE_CHARS ? `${plain.slice(0, MAX_PAGE_CHARS)} …(truncated)` : plain };
-  }
-  throw new Error('Too many redirects');
+    },
+    { fetchImpl, lookup },
+  );
+  if (!res.ok) throw new Error(`Page answered ${res.status}`);
+  const type = String(res.headers.get('content-type') || '');
+  if (type && !/text\/|json|xml/i.test(type)) throw new Error(`Not a text page (${type.split(';')[0]})`);
+  const text = await readCapped(res, MAX_PAGE_BYTES);
+  const plain = /html/i.test(type) || /<html|<body/i.test(text.slice(0, 2000)) ? htmlToText(text) : text;
+  return { url: finalUrl, text: plain.length > MAX_PAGE_CHARS ? `${plain.slice(0, MAX_PAGE_CHARS)} …(truncated)` : plain };
 }
 
 async function readCapped(res, max) {

@@ -1321,7 +1321,7 @@ export async function handleApiRequest(
 
       if (sub === '/brand/logo-url' && method === 'POST') {
         const body = await readJsonBody(req, config.maxBodyBytes);
-        const logoUrl = await downloadLogoToUploads(body.url, config.uploadsDir, fetchImpl);
+        const logoUrl = await downloadLogoToUploads(body.url, config.uploadsDir, fetchImpl, { lookup: config.lookup });
         const brand = upsertBrand(db, ws.id, user, { logo_url: logoUrl });
         return sendJson(res, 200, { logo_url: logoUrl, brand });
       }
@@ -1331,7 +1331,7 @@ export async function handleApiRequest(
         const current = getBrand(db, ws.id);
         const targetUrl = String(body.url || current.website || '').trim();
         if (!targetUrl) return sendJson(res, 400, { error: 'Enter a website URL to fetch brand assets from' });
-        const extracted = await fetchBrandFromWebsite(targetUrl, config.uploadsDir, fetchImpl);
+        const extracted = await fetchBrandFromWebsite(targetUrl, config.uploadsDir, fetchImpl, { lookup: config.lookup });
         const brand = upsertBrand(db, ws.id, user, {
           website: extracted.website,
           tagline: extracted.tagline || current.tagline,

@@ -16,7 +16,7 @@ const BUSY_FIX_LIMIT = 3;
 /** Issue fixes a repo may get in a day: more when its backlog is long. */
 export const fixLimit = (open, base = 1) => (open >= BUSY_REPO_ISSUES ? Math.max(base, BUSY_FIX_LIMIT) : base);
 
-const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 const ago = (ms) => (ms < HOUR_MS ? 'just now' : ms < DAY_MS ? `${Math.round(ms / HOUR_MS)} h ago` : `${Math.round(ms / DAY_MS)} d ago`);
 const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
 
