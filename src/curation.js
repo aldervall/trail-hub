@@ -99,13 +99,20 @@ function buildPrompt(workspace, learnings, { mergeHints = [], avoid = [], bodyCh
       const body = String(item.body);
       const limit = bodyChars(item);
       const excerpt = body.length > limit ? `${body.slice(0, limit)} …(truncated)` : body;
-      return `${index + 1}. id=${item.id}\n   title: ${item.title}\n   body: ${excerpt}`;
+      const meta =
+        item.kind === 'skill'
+          ? ` [skill${item.description ? ` — when to use: ${item.description}` : ''}]`
+          : item.always_follow || item.kind === 'rule'
+            ? ' [rule]'
+            : '';
+      return `${index + 1}. id=${item.id}${meta}\n   title: ${item.title}\n   body: ${excerpt}`;
     })
     .join('\n');
   const systemPrompt = curationSystem({ project: workspace.name });
   const prompt = [
     'Review these learnings for: sharper title/body wording, near-duplicates to merge, and clearly stale notes.',
     'For "sharpen", include the complete replacement title and body. Keep every fact, command and path.',
+    'For a [skill], sharpen its steps so they are concrete, ordered, and self-contained (keep every command, path, and flag). Skill edits always wait for a person to review.',
     'Never "sharpen" a note whose body is marked …(truncated): you have not seen all of it.',
     'For "merge", include duplicate_of with the id of the canonical note to keep.',
     'For "stale", give a rationale; do not include new text.',

@@ -14,17 +14,23 @@ const TOOL_STEP_SCHEMA = {
   properties: {
     tool_calls: {
       type: 'array',
+      description:
+        'Host-executed tool calls to run now. Non-empty whenever you need data from a host tool before answering; empty array [] only when returning final_answer.',
       items: {
         type: 'object',
         properties: {
-          name: { type: 'string' },
-          arguments: { type: 'object' },
+          name: { type: 'string', description: 'Exact host tool name from the list in the system prompt' },
+          arguments: { type: 'object', description: 'JSON arguments object for the host tool' },
         },
         required: ['name', 'arguments'],
       },
     },
-    final_answer: { type: 'string' },
+    final_answer: {
+      type: 'string',
+      description: 'Your complete final JSON answer as a string. Omit or leave empty whenever tool_calls is non-empty.',
+    },
   },
+  required: ['tool_calls'],
 };
 
 /** OpenAI-style messages → system prompt + one flattened prompt for `claude -p`. */
@@ -428,9 +434,10 @@ export async function callLocalChat({
           }));
           const augmentedSystem = [
             claudeSystem,
-            `You have these tools available:\n${JSON.stringify(toolSpecs)}`,
-            'When you want to call tools, respond with {"tool_calls":[{"name":"<tool_name>","arguments":{...}}]} and omit final_answer.',
-            'When you are ready to give your final answer, respond with {"tool_calls":[],"final_answer":"<complete final JSON answer string>"}.',
+            'HOST TOOL BRIDGE (IMPORTANT): Native CLI tools are intentionally disabled here. Instead, the Trail Hub host executes the tools listed below whenever you output them in StructuredOutput under tool_calls. Do NOT say a tool is unavailable — request it in tool_calls and the host will execute it and return the [TOOL RESULT] on the next turn.',
+            `Host tools:\n${JSON.stringify(toolSpecs)}`,
+            'To call host tools now: respond with {"tool_calls":[{"name":"<tool_name>","arguments":{...}}]} and omit final_answer.',
+            'Only after you have the information you need: respond with {"tool_calls":[],"final_answer":"<complete final JSON answer string>"}.',
           ]
             .filter(Boolean)
             .join('\n\n');

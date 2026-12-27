@@ -17,7 +17,7 @@ import {
 } from '../src/local-ai-claude.js';
 import { runToolAgent } from '../src/tool-agent.js';
 import { createDeck } from '../src/slides.js';
-import { createImprovementWorker } from '../src/curation.js';
+import { applyLearningSuggestion, createImprovementWorker, listSuggestions, runCurationForWorkspace } from '../src/curation.js';
 import { createLearning } from '../src/memory.js';
 
 describe('Claude Code setup-token in the AI gateway', () => {
@@ -190,7 +190,9 @@ process.stdin.on('end', () => {
       config.ai.localChat.claudeRunner = async (opts) => {
         step += 1;
         if (step === 1) {
+          assert.match(opts.systemPrompt, /HOST TOOL BRIDGE/);
           assert.match(opts.systemPrompt, /lookup_value/);
+          assert.deepEqual(opts.jsonSchema?.required, ['tool_calls']);
           return {
             structured_output: { tool_calls: [{ name: 'lookup_value', arguments: { key: 'answer' } }] },
             usage: { input_tokens: 20, output_tokens: 5 },
@@ -683,6 +685,77 @@ process.stdin.on('end', () => {
         db.close();
       } finally {
         rmSync(wDir, { recursive: true, force: true });
+      }
+    });
+
+    it('labels skills in curation prompts, holds skill sharpenings for review, and applies them cleanly', async () => {
+      const sDir = mkdtempSync(join(tmpdir(), 'trail-claude-skill-'));
+      try {
+        const cfg = loadConfig({ DATA_DIR: sDir });
+        cfg.sessionSecret = 'skill-test-secret-0123456789abcdef';
+        cfg.ai.embeddings.enabled = false;
+        cfg.ai.curation.enabled = true;
+        cfg.ai.curation.autoApply = true;
+
+        const db = openDatabase(cfg.dbPath);
+        const now = new Date().toISOString();
+        db.prepare("INSERT INTO teams (id, slug, name, created_at) VALUES ('t1', 'team', 'Team', ?)").run(now);
+        db.prepare("INSERT INTO workspaces (id, team_id, slug, name, description, created_at, updated_at) VALUES ('w1', 't1', 'ws', 'WS', '', ?, ?)").run(now, now);
+        const skill = createLearning(db, 'w1', null, {
+          kind: 'skill',
+          title: 'Deploy prod',
+          description: 'When deploying prod',
+          body: 'pull main then run docker compose up -d --build',
+        });
+
+        let seenPrompt = '';
+        cfg.ai.localChat.claudeRunner = async (opts) => {
+          seenPrompt = opts.prompt;
+          return {
+            structured_output: {
+              suggestions: [
+                {
+                  kind: 'sharpen',
+                  learning_id: skill.id,
+                  title: 'Deploy trail-hub to production',
+                  body: '1. Run `git pull --ff-only origin main`.\n2. Run `docker compose up -d --build`.',
+                  rationale: 'Ordered concrete steps while keeping exact commands.',
+                  confidence: 0.95,
+                },
+              ],
+            },
+            result: '',
+            usage: { input_tokens: 40, output_tokens: 20 },
+          };
+        };
+
+        saveClaudeGateway(db, cfg, {
+          token: 'sk-ant-oat01-skill-test-1234',
+          model: 'sonnet',
+          functions: { memory: true, github: false, gateway: false },
+        });
+
+        const res = await runCurationForWorkspace(db, cfg, { id: 'w1', slug: 'ws', name: 'WS' });
+        assert.match(seenPrompt, /\[skill — when to use: When deploying prod\]/);
+        assert.match(seenPrompt, /Skill edits always wait for a person to review/);
+        assert.equal(res.suggested, 1);
+        assert.equal(res.autoApplied.length, 0);
+
+        const pending = listSuggestions(db, 'w1', { status: 'pending' });
+        assert.equal(pending.length, 1);
+        assert.equal(pending[0].kind, 'sharpen');
+
+        const applied = applyLearningSuggestion(db, 'w1', pending[0].id, null);
+        assert.equal(applied.status, 'applied');
+
+        const after = db.prepare('SELECT kind, description, title, body FROM learnings WHERE id = ?').get(skill.id);
+        assert.equal(after.kind, 'skill');
+        assert.equal(after.description, 'When deploying prod');
+        assert.equal(after.title, 'Deploy trail-hub to production');
+        assert.match(after.body, /docker compose up -d --build/);
+        db.close();
+      } finally {
+        rmSync(sDir, { recursive: true, force: true });
       }
     });
 
