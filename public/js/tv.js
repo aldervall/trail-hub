@@ -1,4 +1,5 @@
-import { MemoryGraphView, modelName } from './graph.js?v=20261215w';
+import { MemoryGraphView, modelName } from './graph.js?v=20261227a';
+import { retryDelay } from './retry.js?v=20261227a';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
@@ -20,6 +21,8 @@ const state = {
   pairCode: '',
   pairSecret: '',
   reconnectAttempt: 0,
+  reconnectTimer: null,
+  bootTimer: null,
   verbose: false,
   llm: new Map(), // model calls running right now (llm id -> llm_start)
   llmLog: [], // finished chat calls, newest first, for the log
@@ -236,9 +239,19 @@ async function startPairingFlow(oidc = null) {
       }
     }, 2500);
   } catch (err) {
-    $('tvPairCode').textContent = 'OFFLINE';
-    $('tvPairStatus').textContent = err.message || 'Could not reach server';
+    waitForHub(err);
   }
+}
+
+/** The hub did not answer. Nobody may be near the TV, so keep trying instead of asking for a new pairing. */
+function waitForHub(err) {
+  stopPairingPoll();
+  $('tvMapScreen').hidden = true;
+  $('tvAuthScreen').hidden = false;
+  $('tvPairCode').textContent = 'OFFLINE';
+  $('tvPairStatus').textContent = `The hub is not answering (${err?.message || 'no connection'}). Trying again…`;
+  clearTimeout(state.bootTimer);
+  state.bootTimer = setTimeout(start, 5000);
 }
 
 $('tvNewCodeBtn').addEventListener('click', () => startPairingFlow());
@@ -1128,7 +1141,29 @@ function seedActivity(events) {
   if (g.cellMode) g.computeCells();
 }
 
+/**
+ * After a dropped connection the browser reconnects by itself, but any answer other than 200 (a proxy's
+ * 502 during a deploy, a 401 once the session has expired) closes the stream for good. Then this takes over.
+ */
+function reconnectLater() {
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = setTimeout(async () => {
+    try {
+      const status = await api('/api/v1/auth/status');
+      if (status.authenticated) return connectStream();
+      state.liveSource?.close();
+      state.liveSource = null;
+      if (EMBED) return tellHub({ type: 'trail-signed-out' });
+      await startPairingFlow(status.oidc);
+    } catch {
+      state.reconnectAttempt++;
+      reconnectLater();
+    }
+  }, retryDelay(state.reconnectAttempt));
+}
+
 function connectStream() {
+  clearTimeout(state.reconnectTimer);
   if (state.liveSource) {
     state.liveSource.close();
     state.liveSource = null;
@@ -1160,6 +1195,7 @@ function connectStream() {
   es.addEventListener('error', () => {
     state.reconnectAttempt++;
     setLiveStatus(false, 'RECONNECTING');
+    if (es === state.liveSource && es.readyState === EventSource.CLOSED) reconnectLater();
   });
 
   es.addEventListener('hello', (msg) => {
@@ -1436,8 +1472,12 @@ async function boot() {
   await startLiveMap();
 }
 
-boot().catch((err) => {
-  console.error(err);
-  if (EMBED) return tellHub({ type: 'trail-failed' });
-  startPairingFlow();
-});
+function start() {
+  return boot().catch((err) => {
+    console.error(err);
+    if (EMBED) return tellHub({ type: 'trail-failed' });
+    waitForHub(err);
+  });
+}
+
+start();

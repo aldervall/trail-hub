@@ -189,7 +189,14 @@ export function updateAiProvider(db, config, teamId, id, payload) {
 
   let apiKeyEnc = row.api_key_enc;
   let apiKeyHint = row.api_key_hint;
-  if (payload.api_key !== undefined && String(payload.api_key).trim() !== '') {
+  const newKey = payload.api_key !== undefined && String(payload.api_key).trim() !== '';
+  // A saved key only ever goes to the server it was entered for.
+  if (row.api_key_enc && !newKey && (baseUrl !== row.base_url || providerType !== row.provider_type)) {
+    const err = new Error('Enter the API key again to change the provider type or base URL');
+    err.status = 400;
+    throw err;
+  }
+  if (newKey) {
     const rawKey = String(payload.api_key).trim();
     apiKeyEnc = encryptSecret(rawKey, config.sessionSecret);
     apiKeyHint = maskApiKey(rawKey);

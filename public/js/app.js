@@ -1,4 +1,4 @@
-import { MemoryGraphView } from './graph.js?v=20261215w';
+import { MemoryGraphView } from './graph.js?v=20261227a';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -11,7 +11,13 @@ const state = {
   activeTab: 'graph',
   graphData: { nodes: [], edges: [] },
   learnings: [],
-  brand: null,
+  brand: null, // what the form shows; brandSaved is the copy on the server
+  brandSaved: null,
+  brandSlug: '', // the project the brand form was loaded from
+  briefShown: null, // { base, values } the AI brief form was filled with
+  switchSeq: 0,
+  memoriesSeq: 0,
+  chatPending: null, // the slide chat request that is running: { slug, deckId, … }
   preparedDeck: null,
   brandPrepIndex: 0,
   logoCandidates: [],
@@ -223,20 +229,73 @@ function syncTvWorkspaceSelect() {
   tvSel.value = $('graphAllWs')?.checked ? 'all' : state.activeWorkspace?.slug || 'all';
 }
 
+const isActiveProject = (slug) => state.activeWorkspace?.slug === slug;
+const projectBase = () => `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace?.slug || '')}`;
+
+// ---------------- UNSAVED EDITS ----------------
+
+const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const brandUnsaved = () => Boolean(state.brand && state.brandSaved) && !sameData(state.brand, state.brandSaved);
+/** state.decks holds the saved copies; activeDeck is the one being edited. */
+const deckUnsaved = () => {
+  const saved = state.activeDeck && state.decks.find((d) => d.id === state.activeDeck.id);
+  return Boolean(saved) && !sameData(state.activeDeck, saved);
+};
+const BRIEF_FIELDS = { aiBriefUrl: 'prod_url', aiBriefHost: 'prod_host', aiBriefDir: 'prod_dir', aiBriefInstructions: 'instructions' };
+const briefValues = () => Object.fromEntries(Object.entries(BRIEF_FIELDS).map(([id, key]) => [key, $(id).value]));
+const briefUnsaved = () => Boolean(state.briefShown) && !sameData(briefValues(), state.briefShown.values);
+
+const unsavedNames = () => [brandUnsaved() && 'the brand kit', deckUnsaved() && `the deck "${state.activeDeck.title}"`, briefUnsaved() && 'the AI brief'].filter(Boolean);
+
+/** True when it is fine to replace the open deck: nothing unsaved, or the person said to discard it. */
+const mayReplaceDeck = () => !deckUnsaved() || confirm(`"${state.activeDeck.title}" has unsaved changes. Discard them?`);
+
+window.addEventListener('beforeunload', (e) => {
+  if (unsavedNames().length) e.preventDefault();
+});
+
+/** Empties every page, so one project's content is never shown, or saved, under another's name. */
+function clearProjectContent() {
+  Object.assign(state, {
+    learnings: [], decks: [], activeDeck: null, activeSlideIndex: 0, deckUndoSlides: null, deckChatMessages: [], chatNotes: [],
+    preparedDeck: null, brandPrepIndex: 0, logoCandidates: [], brandSaved: null, brandSlug: '', briefShown: null,
+  });
+  $('memoriesList').innerHTML = '<div class="card muted">Loading…</div>';
+  state.brand = {};
+  renderBrandForm();
+  state.brand = null;
+  renderSlideStudio();
+  renderDeckChat();
+  for (const id of ['ghActions', 'ghRepos', 'ghFindings', 'mcpServers']) $(id).innerHTML = '';
+  for (const id of Object.keys(BRIEF_FIELDS)) $(id).value = '';
+  $('aiBriefForm').onsubmit = (e) => e.preventDefault();
+}
+
 async function switchProject(slug) {
+  const other = !isActiveProject(slug);
+  const unsaved = other ? unsavedNames() : [];
+  if (unsaved.length && !confirm(`You have unsaved changes in ${unsaved.join(' and ')}. Switch project and discard them?`)) return;
+  const seq = ++state.switchSeq;
   state.activeWorkspace = state.workspaces.find((w) => w.slug === slug) || null;
   $('graphAllWs').checked = false;
-  state.activeDeck = null;
-  state.activeSlideIndex = 0;
+  if (other) {
+    clearProjectContent();
+    // Nothing on the page can be used until it shows the new project.
+    $(`tab-${state.activeTab}`).inert = true;
+  }
   renderShell();
   renderGraphMode();
   syncTvWorkspaceSelect();
   rememberPlace();
   connectLiveStream();
-  await refreshActiveTab();
+  try {
+    await refreshActiveTab();
+  } finally {
+    if (seq === state.switchSeq) document.querySelectorAll('.tab-panel').forEach((p) => (p.inert = false));
+  }
 }
 
-$('ghFindingFilter')?.addEventListener('change', () => loadIntegrationsTab());
+$('ghFindingFilter')?.addEventListener('change', () => loadFindings(projectBase()));
 
 function showPanel(tab) {
   state.activeTab = tab;
@@ -556,6 +615,7 @@ async function loadIntegrationsTab() {
     api(`${base}/github`).catch((err) => ({ error: err.message })),
     api(`${base}/mcp-servers`).catch((err) => ({ error: err.message, servers: [] })),
   ]);
+  if (!isActiveProject(slug)) return;
   renderGitHub(base, gh);
   renderAiBrief(base);
   renderMcp(base, mcp);
@@ -565,14 +625,19 @@ async function loadIntegrationsTab() {
 /** The project's standing brief for the local AI (stored on the workspace). */
 function renderAiBrief(base) {
   const b = state.activeWorkspace?.ai_brief || {};
-  const fields = { aiBriefUrl: 'prod_url', aiBriefHost: 'prod_host', aiBriefDir: 'prod_dir', aiBriefInstructions: 'instructions' };
-  for (const [id, key] of Object.entries(fields)) $(id).value = b[key] || '';
+  // The page is drawn again after every change on it: keep what is being typed.
+  if (state.briefShown?.base !== base || !briefUnsaved()) {
+    for (const [id, key] of Object.entries(BRIEF_FIELDS)) $(id).value = b[key] || '';
+    state.briefShown = { base, values: briefValues() };
+  }
   $('aiBriefForm').onsubmit = async (e) => {
     e.preventDefault();
-    const ai_brief = Object.fromEntries(Object.entries(fields).map(([id, key]) => [key, $(id).value.trim()]));
+    const values = briefValues();
+    const ai_brief = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()]));
     try {
       const { workspace } = await api(base, { method: 'PATCH', body: { ai_brief } });
-      Object.assign(state.activeWorkspace, workspace);
+      if (state.briefShown?.base === base) state.briefShown.values = values;
+      if (state.activeWorkspace?.id === workspace.id) Object.assign(state.activeWorkspace, workspace);
       const listed = state.workspaces.find((w) => w.id === workspace.id);
       if (listed && listed !== state.activeWorkspace) Object.assign(listed, workspace);
       toast('AI brief saved');
@@ -702,6 +767,7 @@ async function loadFindings(base) {
   const el = $('ghFindings');
   const status = $('ghFindingFilter').value || 'pending';
   const { findings = [] } = await api(`${base}/github/findings?status=${encodeURIComponent(status)}`).catch(() => ({}));
+  if (base !== projectBase() || status !== ($('ghFindingFilter').value || 'pending')) return;
   if (!findings.length) {
     el.innerHTML = '<div class="muted sm">Nothing here yet.</div>';
     return;
@@ -1079,8 +1145,7 @@ function openDeleteWorkspaceModal(ws) {
         try {
           await api(`/api/v1/workspaces/${encodeURIComponent(ws.slug)}`, { method: 'DELETE' });
           closeModal();
-          state.activeDeck = null;
-          state.activeSlideIndex = 0;
+          clearProjectContent();
           await loadWorkspaces();
           connectLiveStream();
           await refreshActiveTab();
@@ -1710,6 +1775,7 @@ function renderInspector(node, neighbors) {
 
   el.querySelector('#inspOpenBrand')?.addEventListener('click', () => switchTab('brand'));
   el.querySelector('#inspOpenDeck')?.addEventListener('click', () => {
+    if (!mayReplaceDeck()) return;
     state.activeDeck = null;
     switchTab('slides');
   });
@@ -1783,9 +1849,11 @@ async function loadMemories() {
   const params = new URLSearchParams();
   if (q) params.set('q', q);
   if (kind && kind !== 'all') params.set('kind', kind);
-  const { learnings } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/learnings?${params}`,
-  );
+  // Only the newest request may fill the list, whatever order the answers arrive in.
+  const seq = ++state.memoriesSeq;
+  const { slug } = state.activeWorkspace;
+  const { learnings } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/learnings?${params}`);
+  if (seq !== state.memoriesSeq || !isActiveProject(slug)) return;
   state.learnings = learnings;
 
   const list = $('memoriesList');
@@ -2381,12 +2449,27 @@ function openMemoryModal(existing = null) {
 
 // ---------------- TAB 3: BRAND KIT ----------------
 
+/** Shows the server's copy of a project's brand. */
+function setBrand(brand, slug) {
+  state.brand = brand;
+  state.brandSaved = structuredClone(brand);
+  state.brandSlug = slug;
+}
+
+/** A new logo is saved at once; every other field keeps what is being typed. */
+function setBrandLogo(brand, slug) {
+  if (state.brandSlug !== slug || !state.brand) return;
+  state.brand.logo_url = brand.logo_url;
+  state.brandSaved.logo_url = brand.logo_url;
+  renderBrandForm();
+}
+
 async function loadBrand() {
   if (!state.activeWorkspace) return;
-  const { brand, prepared_deck } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`,
-  );
-  state.brand = brand;
+  const { slug } = state.activeWorkspace;
+  const { brand, prepared_deck } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/brand`);
+  if (!isActiveProject(slug)) return;
+  if (state.brandSlug !== slug || !brandUnsaved()) setBrand(brand, slug);
   state.preparedDeck = prepared_deck || null;
   state.brandPrepIndex = 0;
   state.logoCandidates = [];
@@ -2436,13 +2519,10 @@ function renderLogoCandidates() {
       const cand = state.logoCandidates[Number(b.dataset.cand)];
       if (!cand || !state.activeWorkspace) return;
       b.disabled = true;
+      const { slug } = state.activeWorkspace;
       try {
-        const { brand } = await api(
-          `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand/logo-url`,
-          { method: 'POST', body: { url: cand.url } },
-        );
-        state.brand = brand;
-        renderBrandForm();
+        const { brand } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/brand/logo-url`, { method: 'POST', body: { url: cand.url } });
+        setBrandLogo(brand, slug);
         toast('Logo downloaded & saved');
       } catch (err) {
         toast(`Could not use logo: ${err.message}`);
@@ -2450,6 +2530,25 @@ function renderLogoCandidates() {
         b.disabled = false;
       }
     });
+  });
+}
+
+function renderPaletteBar() {
+  const colors = state.brand?.colors || [];
+  const totalShare = Math.max(1, colors.reduce((acc, c) => acc + (Number(c.share) || 0), 0));
+  $('brandPaletteBar').innerHTML = colors
+    .map(
+      (c) =>
+        `<div style="background:${esc(c.hex)};width:${((Number(c.share) || 10) / totalShare) * 100}%" title="${esc(c.name)} ${esc(c.hex)}"></div>`,
+    )
+    .join('');
+}
+
+const lines = (text) => text.split('\n').map((s) => s.trim()).filter(Boolean);
+// Kept in state as they are typed: the form is drawn again whenever a row changes.
+for (const [id, key] of Object.entries({ brandWebsite: 'website', brandTagline: 'tagline', brandLogoUrl: 'logo_url', brandOffBrand: 'off_brand' })) {
+  $(id).addEventListener('input', (e) => {
+    if (state.brand) state.brand[key] = key === 'off_brand' ? lines(e.target.value) : e.target.value;
   });
 }
 
@@ -2464,13 +2563,7 @@ function renderBrandForm() {
     : 'No logo';
   $('brandOffBrand').value = (b.off_brand || []).join('\n');
 
-  const totalShare = Math.max(1, (b.colors || []).reduce((acc, c) => acc + (Number(c.share) || 0), 0));
-  $('brandPaletteBar').innerHTML = (b.colors || [])
-    .map(
-      (c) =>
-        `<div style="background:${esc(c.hex)};width:${((Number(c.share) || 10) / totalShare) * 100}%" title="${esc(c.name)} ${esc(c.hex)}"></div>`,
-    )
-    .join('');
+  renderPaletteBar();
 
   $('brandColorsList').innerHTML = (b.colors || [])
     .map(
@@ -2492,7 +2585,9 @@ function renderBrandForm() {
     row.querySelector('[data-cf="hex"]').addEventListener('input', (e) => {
       b.colors[idx].hex = e.target.value.toUpperCase();
       row.querySelector('[data-cf="hexText"]').value = b.colors[idx].hex;
-      renderBrandForm();
+      // Not the whole form: that would remove the color picker while it is in use.
+      renderPaletteBar();
+      renderBrandPreparedPreview();
     });
     row.querySelector('[data-cf="hexText"]').addEventListener('change', (e) => {
       b.colors[idx].hex = e.target.value.trim().toUpperCase();
@@ -2561,14 +2656,17 @@ function renderBrandForm() {
 }
 
 $('addColorBtn').addEventListener('click', () => {
+  if (!state.brand) return;
   state.brand.colors.push({ name: 'New Color', hex: '#38BDF8', role: 'accent', share: 10 });
   renderBrandForm();
 });
 $('addFontBtn').addEventListener('click', () => {
+  if (!state.brand) return;
   state.brand.fonts.push({ name: 'Inter', role: 'body', fallback: 'system-ui, sans-serif' });
   renderBrandForm();
 });
 $('addVoiceBtn').addEventListener('click', () => {
+  if (!state.brand) return;
   state.brand.voice.push({ trait: '', not_opposite: '', quote: '' });
   renderBrandForm();
 });
@@ -2576,15 +2674,12 @@ $('addVoiceBtn').addEventListener('click', () => {
 $('brandLogoFile').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file || !state.activeWorkspace) return;
+  const { slug } = state.activeWorkspace;
   const reader = new FileReader();
   reader.onload = async () => {
     try {
-      const { brand } = await api(
-        `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand/logo`,
-        { method: 'POST', body: { data_url: reader.result } },
-      );
-      state.brand = brand;
-      renderBrandForm();
+      const { brand } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/brand/logo`, { method: 'POST', body: { data_url: reader.result } });
+      setBrandLogo(brand, slug);
       toast('Logo uploaded');
     } catch (err) {
       toast(err.message);
@@ -2594,7 +2689,9 @@ $('brandLogoFile').addEventListener('change', async (e) => {
 });
 
 async function saveBrand() {
-  if (!state.activeWorkspace || !state.brand) return;
+  // Saved to the project the form was loaded from, never just the one picked in the menu.
+  const slug = state.brandSlug;
+  if (!state.brand || !isActiveProject(slug)) return toast('The brand kit has not loaded yet');
   const payload = {
     website: $('brandWebsite').value,
     tagline: $('brandTagline').value,
@@ -2602,16 +2699,11 @@ async function saveBrand() {
     colors: state.brand.colors,
     fonts: state.brand.fonts,
     voice: state.brand.voice,
-    off_brand: $('brandOffBrand')
-      .value.split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    off_brand: lines($('brandOffBrand').value),
   };
-  const { brand, prepared_deck } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`,
-    { method: 'PUT', body: payload },
-  );
-  state.brand = brand;
+  const { brand, prepared_deck } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/brand`, { method: 'PUT', body: payload });
+  if (!isActiveProject(slug)) return toast('Brand kit saved');
+  setBrand(brand, slug);
   if (prepared_deck) state.preparedDeck = prepared_deck;
   renderBrandForm();
   toast('Brand kit saved');
@@ -2624,6 +2716,12 @@ $('fetchBrandBtn').addEventListener('click', async () => {
     toast('Enter a website URL first');
     return;
   }
+  const { slug } = state.activeWorkspace;
+  if (
+    (state.brandSaved?.website || brandUnsaved()) &&
+    !confirm('Fetching replaces the saved brand kit and rebuilds the prepared presentation. Unsaved changes here and edits to that deck are lost. Continue?')
+  )
+    return;
   const btn = $('fetchBrandBtn');
   const statusEl = $('brandFetchStatus');
   btn.disabled = true;
@@ -2631,11 +2729,9 @@ $('fetchBrandBtn').addEventListener('click', async () => {
   statusEl.hidden = false;
   statusEl.textContent = `Scanning ${url} for logos, palette, fonts, and metadata…`;
   try {
-    const res = await api(
-      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand/fetch`,
-      { method: 'POST', body: { url } },
-    );
-    state.brand = res.brand;
+    const res = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/brand/fetch`, { method: 'POST', body: { url } });
+    if (!isActiveProject(slug)) return;
+    setBrand(res.brand, slug);
     state.preparedDeck = res.prepared_deck;
     state.logoCandidates = res.logo_candidates || [];
     state.brandPrepIndex = 0;
@@ -2663,24 +2759,30 @@ $('brandPrepNext').addEventListener('click', () => {
     renderBrandPreparedPreview();
   }
 });
+/** Rebuilds the prepared deck on the server. Null when the person keeps the one they have. */
+async function rebuildPreparedDeck() {
+  if (!state.activeWorkspace) return null;
+  if (!confirm('Rebuild the prepared presentation? This replaces all its slides, including edits made to them.')) return null;
+  const { slug } = state.activeWorkspace;
+  const { deck } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/decks/prepared`, { method: 'POST' });
+  return isActiveProject(slug) ? deck : null;
+}
 async function syncBrandPresentation() {
-  if (!state.activeWorkspace) return;
-  const { deck } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/prepared`,
-    { method: 'POST' },
-  );
+  const deck = await rebuildPreparedDeck();
+  if (!deck) return;
   state.preparedDeck = deck;
   state.brandPrepIndex = 0;
   renderBrandPreparedPreview();
   toast('Prepared presentation refreshed from Brand Kit & memories');
 }
 function presentBrandDeck() {
-  if (!state.preparedDeck) return;
+  if (!state.preparedDeck || !mayReplaceDeck()) return;
   state.activeDeck = structuredClone(state.preparedDeck);
   state.activeSlideIndex = state.brandPrepIndex;
   openPresent();
 }
 function editBrandDeck() {
+  if (!mayReplaceDeck()) return;
   if (state.preparedDeck) {
     state.activeDeck = structuredClone(state.preparedDeck);
     state.activeSlideIndex = state.brandPrepIndex;
@@ -2688,11 +2790,9 @@ function editBrandDeck() {
   switchTab('slides');
 }
 async function syncPreparedDeck() {
-  if (!state.activeWorkspace) return;
-  const { deck } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/prepared`,
-    { method: 'POST' },
-  );
+  if (state.activeDeck?.id !== state.preparedDeck?.id && !mayReplaceDeck()) return;
+  const deck = await rebuildPreparedDeck();
+  if (!deck) return;
   state.preparedDeck = deck;
   state.activeDeck = structuredClone(deck);
   state.activeSlideIndex = 0;
@@ -2704,9 +2804,9 @@ async function syncPreparedDeck() {
 
 async function loadAiProviders() {
   if (!state.activeWorkspace) return;
-  const { providers, presets } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers`,
-  );
+  const { slug } = state.activeWorkspace;
+  const { providers, presets } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/ai/providers`);
+  if (!isActiveProject(slug)) return;
   state.aiProviders = providers || [];
   state.aiPresets = presets || {};
   renderAiProviderControls();
@@ -2840,19 +2940,21 @@ function openAiProviderModal() {
 
 async function loadSlidesTab() {
   if (!state.activeWorkspace) return;
-  const [brandRes, decksRes, mediaRes] = await Promise.all([
-    api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/brand`),
-    api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks`),
-    api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/media`),
-    loadAiProviders(),
-  ]);
-  state.brand = brandRes.brand;
+  const { slug } = state.activeWorkspace;
+  const base = projectBase();
+  const [brandRes, decksRes, mediaRes] = await Promise.all([api(`${base}/brand`), api(`${base}/decks`), api(`${base}/media`), loadAiProviders()]);
+  if (!isActiveProject(slug)) return;
+  if (state.brandSlug !== slug || !brandUnsaved()) setBrand(brandRes.brand, slug);
+  const editing = deckUnsaved();
   state.decks = decksRes.decks;
   state.workspaceMedia = mediaRes.media || [];
-  if (!state.activeDeck || !state.decks.some((d) => d.id === state.activeDeck.id)) {
+  const fresh = state.decks.find((d) => d.id === state.activeDeck?.id);
+  if (!fresh) {
     state.activeDeck = state.decks[0] ? structuredClone(state.decks[0]) : null;
     state.activeSlideIndex = 0;
     state.deckUndoSlides = null;
+  } else if (!editing) {
+    state.activeDeck = structuredClone(fresh);
   }
   await loadDeckChat();
   renderSlideStudio();
@@ -2865,14 +2967,10 @@ async function loadDeckChat() {
     renderDeckChat();
     return;
   }
-  try {
-    const { messages } = await api(
-      `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
-    );
-    state.deckChatMessages = messages || [];
-  } catch {
-    state.deckChatMessages = [];
-  }
+  const { id } = state.activeDeck;
+  const { messages = [] } = await api(`${projectBase()}/decks/${encodeURIComponent(id)}/chat`).catch(() => ({}));
+  if (state.activeDeck?.id !== id) return;
+  state.deckChatMessages = messages;
   renderDeckChat();
 }
 
@@ -2884,9 +2982,16 @@ function setSlideRightTab(tab) {
   $('slideEditPane').hidden = state.slideRightTab !== 'edit';
 }
 
-function renderDeckChat(pendingState = null) {
+/** The running chat request, if it belongs to the deck on screen. */
+const openDeckPending = () => {
+  const p = state.chatPending;
+  return p && isActiveProject(p.slug) && state.activeDeck?.id === p.deckId ? p : null;
+};
+
+function renderDeckChat() {
   const el = $('slideChatMessages');
   if (!el) return;
+  const pendingState = openDeckPending();
   $('slideChatUndoBtn').hidden = !state.deckUndoSlides;
 
   const msgs = state.deckChatMessages || [];
@@ -3005,7 +3110,7 @@ function renderSlideStudio() {
   dl.querySelectorAll('[data-deck-id]').forEach((b) => {
     b.addEventListener('click', async () => {
       const found = state.decks.find((x) => x.id === b.dataset.deckId);
-      if (found) {
+      if (found && found.id !== state.activeDeck?.id && mayReplaceDeck()) {
         state.activeDeck = structuredClone(found);
         state.activeSlideIndex = 0;
         state.deckUndoSlides = null;
@@ -3271,7 +3376,7 @@ $('addFeedbackBtn').addEventListener('click', () => {
 });
 
 function openNewDeckModal() {
-  if (!state.activeWorkspace) return;
+  if (!state.activeWorkspace || !mayReplaceDeck()) return;
   openModal(
     'New Marketing Slide Deck',
     `<form id="deckForm" class="stack sm">
@@ -3729,6 +3834,19 @@ $('slideAiProviderSelect').addEventListener('change', () => {
   refreshQuotaPill();
 });
 
+/** Saves a deck and remembers the saved copy. The caller decides what to show. */
+async function putDeck(slug, deck) {
+  const res = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/decks/${encodeURIComponent(deck.id)}`, { method: 'PUT', body: deck });
+  if (isActiveProject(slug)) rememberSavedDeck(res.deck);
+  return res.deck;
+}
+
+function rememberSavedDeck(deck) {
+  const idx = state.decks.findIndex((d) => d.id === deck.id);
+  if (idx !== -1) state.decks[idx] = deck;
+  if (deck.slug === 'prepared-overview') state.preparedDeck = deck;
+}
+
 async function sendSlideChat() {
   if (!state.activeWorkspace || !state.activeDeck) return;
   const message = $('slideAiPrompt').value.trim();
@@ -3753,27 +3871,42 @@ async function sendSlideChat() {
   const provObj = state.aiProviders.find((p) => p.id === providerId) || state.aiProviders[0];
   const providerLabel = provObj ? `${provObj.name} (${provObj.model})` : 'AI';
   const startedAt = Date.now();
-  const pendingState = { message, scope, providerLabel, elapsed: 0 };
+  const { slug } = state.activeWorkspace;
+  const { id: deckId, title: deckTitle } = state.activeDeck;
+  const slideIndex = state.activeSlideIndex;
+  // The person may open another deck or project before the answer comes.
+  const stillOpen = () => isActiveProject(slug) && state.activeDeck?.id === deckId;
+  const pendingState = { slug, deckId, message, scope, providerLabel, elapsed: 0 };
+  state.chatPending = pendingState;
 
   $('slideAiPrompt').value = '';
   btn.disabled = true;
   btn.textContent = '…';
-  renderDeckChat(pendingState);
+  renderDeckChat();
 
   const timer = setInterval(() => {
     pendingState.elapsed = Math.floor((Date.now() - startedAt) / 1000);
-    renderDeckChat(pendingState);
+    if (openDeckPending()) renderDeckChat();
   }, 1000);
 
   try {
-    const baseChatUrl = `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`;
+    // The AI works on the saved deck: save first, so it sees these edits and cannot replace them.
+    if (deckUnsaved()) {
+      const sent = JSON.stringify(state.activeDeck);
+      const saved = await putDeck(slug, state.activeDeck);
+      if (stillOpen() && JSON.stringify(state.activeDeck) === sent) {
+        state.activeDeck = structuredClone(saved);
+        renderSlideStudio();
+      }
+    }
+    const baseChatUrl = `/api/v1/workspaces/${encodeURIComponent(slug)}/decks/${encodeURIComponent(deckId)}/chat`;
     const started = await api(`${baseChatUrl}?async=1`, {
       method: 'POST',
       body: {
         providerId,
         message,
         scope,
-        slideIndex: state.activeSlideIndex,
+        slideIndex,
       },
     });
 
@@ -3793,13 +3926,20 @@ async function sendSlideChat() {
     }
 
     clearInterval(timer);
+    state.chatPending = null;
+    const editedMeanwhile = stillOpen() && deckUnsaved();
+    if (res.slides_updated > 0 && isActiveProject(slug)) rememberSavedDeck(res.deck);
+    if (!stillOpen()) {
+      toast(`AI finished with "${deckTitle}"`);
+      return;
+    }
     state.deckChatMessages = res.messages || [];
-    if (res.slides_updated > 0) {
+    if (
+      res.slides_updated > 0 &&
+      (!editedMeanwhile || confirm(`AI changed "${deckTitle}" while you were editing it. Show the AI's version and discard your edits since you sent the message?`))
+    ) {
       state.deckUndoSlides = prevSlides;
       state.activeDeck = structuredClone(res.deck);
-      if (res.deck.slug === 'prepared-overview') state.preparedDeck = res.deck;
-      const idx = state.decks.findIndex((d) => d.id === res.deck.id);
-      if (idx !== -1) state.decks[idx] = res.deck;
       // Auto-jump preview to the first added/edited slide so the change is immediately visible
       const firstJump = (res.changes || []).find(
         (c) => (c.action === 'added' || c.action === 'edited') && Number.isInteger(c.slideIndex),
@@ -3811,6 +3951,13 @@ async function sendSlideChat() {
     renderDeckChat();
   } catch (err) {
     clearInterval(timer);
+    state.chatPending = null;
+    if (!stillOpen()) {
+      toast(`"${deckTitle}": ${err.message}`);
+      return;
+    }
+    // Give the message back, unless a new one is being written.
+    if (!$('slideAiPrompt').value) $('slideAiPrompt').value = message;
     state.deckChatMessages.push({
       role: 'error',
       content: `Fel: ${err.message}`,
@@ -3820,9 +3967,10 @@ async function sendSlideChat() {
     toast(err.message);
   } finally {
     clearInterval(timer);
+    state.chatPending = null;
     btn.disabled = false;
     btn.textContent = 'Send';
-    $('slideAiPrompt').focus();
+    if (stillOpen() && state.activeTab === 'slides' && !$('slideEditPane').contains(document.activeElement)) $('slideAiPrompt').focus();
     refreshQuotaPill();
   }
 }
@@ -3946,12 +4094,13 @@ $('slideCliHandoffBtn').addEventListener('click', async () => {
 
 async function saveDeck() {
   if (!state.activeWorkspace || !state.activeDeck) return;
-  const { deck } = await api(
-    `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}`,
-    { method: 'PUT', body: state.activeDeck },
-  );
-  state.activeDeck = structuredClone(deck);
-  await loadSlidesTab();
+  const { slug } = state.activeWorkspace;
+  const { id } = state.activeDeck;
+  const deck = await putDeck(slug, state.activeDeck);
+  if (isActiveProject(slug) && state.activeDeck?.id === id) {
+    state.activeDeck = structuredClone(deck);
+    await loadSlidesTab();
+  }
   toast('Slide deck saved');
 }
 
