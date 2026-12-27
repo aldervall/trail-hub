@@ -1416,13 +1416,18 @@ export async function handleApiRequest(
       const aiProvMatch = sub.match(/^\/ai\/providers\/([^/]+)$/);
       if (aiProvMatch) {
         const pid = decodeURIComponent(aiProvMatch[1]);
+        const manage = canManage(db, user, wsRow);
+        const denied = { error: 'Only an admin or team owner can change or remove an AI provider' };
         if (method === 'PATCH' || method === 'PUT') {
           const body = await readJsonBody(req, config.maxBodyBytes);
+          // Members may still pick another model (/model in the slide chat).
+          if (!manage && Object.keys(body).some((key) => key !== 'model')) return sendJson(res, 403, denied);
           const provider = updateAiProvider(db, config, ws.team_id, pid, body);
           if (!provider) return sendJson(res, 404, { error: 'AI provider not found' });
           return sendJson(res, 200, { provider });
         }
         if (method === 'DELETE') {
+          if (!manage) return sendJson(res, 403, denied);
           const ok = deleteAiProvider(db, ws.team_id, pid);
           if (!ok) return sendJson(res, 404, { error: 'AI provider not found' });
           return sendJson(res, 200, { ok: true });

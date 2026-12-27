@@ -1,3 +1,6 @@
+/** A node with more links than this pulls on each of them less. See stepPhysics. */
+const MAX_FULL_SPRINGS = 40;
+
 const NODE_COLORS = {
   workspace: '#e5534b',
   repo: '#06b6d4',
@@ -1104,10 +1107,19 @@ export class MemoryGraphView {
       }
     }
 
-    for (const e of this.edges) {
+    const springs = this.edges.filter((e) => this.isVisible(e.sourceNode) && this.isVisible(e.targetNode));
+    const degree = new Map();
+    for (const e of springs) {
+      degree.set(e.sourceNode, (degree.get(e.sourceNode) || 0) + 1);
+      degree.set(e.targetNode, (degree.get(e.targetNode) || 0) + 1);
+    }
+    // Past about 100 springs at full strength a node overshoots further every step, until
+    // every position is infinite and the graph goes blank. Busy hubs share the pull instead.
+    const share = (n) => Math.min(1, MAX_FULL_SPRINGS / degree.get(n));
+
+    for (const e of springs) {
       const a = e.sourceNode;
       const b = e.targetNode;
-      if (!this.isVisible(a) || !this.isVisible(b)) continue;
       const idealScale = this.compactClusters ? 0.74 : 1;
       const ideal =
         (e.type === 'contains'
@@ -1123,10 +1135,12 @@ export class MemoryGraphView {
       const pull = (dist - ideal) * 0.036 * this.energy;
       const fx = (dx / dist) * pull;
       const fy = (dy / dist) * pull;
-      a.vx += fx;
-      a.vy += fy;
-      b.vx -= fx;
-      b.vy -= fy;
+      const sa = share(a);
+      const sb = share(b);
+      a.vx += fx * sa;
+      a.vy += fy * sa;
+      b.vx -= fx * sb;
+      b.vy -= fy * sb;
     }
 
     // Per-workspace constellation gravity well

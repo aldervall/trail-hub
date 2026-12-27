@@ -245,7 +245,7 @@ GITHUB_AUTO_FIX=1                 # set to 0 to turn off fix attempts
 GITHUB_FIX_CONFIDENCE=0.9         # only PRs at or above this confidence
 GITHUB_MAX_FIXES_PER_PASS=3       # issues attempted per worker pass
 GITHUB_MAX_FIXES_PER_DAY=1        # cap PRs per repo per day
-GITHUB_AUTO_MERGE=1               # squash-merge its own fix PRs once every CI check passes
+GITHUB_AUTO_MERGE=1               # squash-merge its own fix PRs once CI and its own review pass
 GITHUB_CLEANUP_CONFIDENCE=0.9     # unused-code findings at or above this become issues
 GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
 ```
@@ -303,6 +303,9 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   checks is never merged automatically. When CI fails, the PR conflicts, or
   there is no CI, the AI comments once and leaves the PR to a person. It never
   merges a PR it did not open.
+  With PR reviews on, it first waits for its own review of the last commit. A
+  confident high-severity finding there, or no review within a day, leaves the PR
+  to a person.
 - **Which issues.** In **AI suggestions → Solve GitHub issues**, an admin picks off,
   issues the AI opened (default), or also unassigned issues from people with access
   to the repo. Issues from strangers are never attempted.

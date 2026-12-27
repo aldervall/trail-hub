@@ -415,4 +415,32 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
     const outRow = after.local.last_24h.by_model.find((m) => m.model === 'quota-out-model');
     assert.equal(outRow.failed, 1);
   });
+
+  it('keeps a shared provider key away from members and from any server it was not entered for', async () => {
+    const auth = { Cookie: cookie, 'Content-Type': 'application/json' };
+    const base = `${baseUrl}/api/v1/workspaces/${wsSlug}`;
+    const send = (path, method, headers, body) => fetch(path, { method, headers, body: body && JSON.stringify(body) });
+    const { teams } = await (await fetch(`${baseUrl}/api/v1/teams`, { headers: auth })).json();
+    const added = await send(`${baseUrl}/api/v1/users`, 'POST', auth, { username: 'plainmember', password: 'memberpassword123', team_id: teams[0].id });
+    assert.equal(added.status, 201);
+    const login = await send(`${baseUrl}/api/v1/auth/login`, 'POST', { 'Content-Type': 'application/json' }, { username: 'plainmember', password: 'memberpassword123' });
+    const member = { Cookie: login.headers.get('set-cookie').split(';')[0], 'Content-Type': 'application/json' };
+    const { provider } = await (
+      await send(`${base}/ai/providers`, 'POST', auth, { name: 'Team key', provider_type: 'openai-compatible', base_url: 'https://good.example/v1', model: 'm1', api_key: 'sk-team-secret' })
+    ).json();
+    const url = `${base}/ai/providers/${provider.id}`;
+
+    assert.equal((await send(url, 'PATCH', member, { base_url: 'https://evil.example/v1' })).status, 403);
+    assert.equal((await send(url, 'PATCH', member, { model: 'm2', base_url: 'https://evil.example/v1' })).status, 403);
+    assert.equal((await send(url, 'DELETE', member)).status, 403);
+    assert.equal((await send(url, 'PATCH', member, { model: 'm2' })).status, 200, 'members still switch model with /model');
+
+    const moved = await send(url, 'PATCH', auth, { base_url: 'https://other.example/v1' });
+    assert.equal(moved.status, 400, 'even an admin must enter the key again for a new server');
+    assert.match((await moved.json()).error, /API key again/);
+    assert.equal((await send(url, 'PATCH', auth, { name: 'Renamed', base_url: 'https://good.example/v1/' })).status, 200);
+    const withKey = await send(url, 'PATCH', auth, { base_url: 'https://other.example/v1', api_key: 'sk-new' });
+    assert.equal((await withKey.json()).provider.base_url, 'https://other.example/v1');
+    assert.equal((await send(url, 'DELETE', auth)).status, 200);
+  });
 });

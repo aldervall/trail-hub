@@ -479,6 +479,18 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(comments.length, 2);
   });
 
+  /** Records the AI's own review of a commit, as reviewPull would. */
+  const reviewed = (number, headSha, finding = null) => {
+    const add = app.db.prepare(
+      `INSERT INTO github_findings (id, workspace_id, repo, kind, ref, severity, title, confidence, status, source_hash, created_at, updated_at)
+       VALUES (?, ?, 'acme/widget', ?, ?, ?, ?, ?, 'posted', ?, ?, ?)`,
+    );
+    const ts = new Date().toISOString();
+    const ref = `pr#${number}@${headSha}`;
+    add.run(`sum-${ref}`, ws.id, 'pr_summary', ref, 'low', 's', null, `sum-${ref}`, ts, ts);
+    if (finding) add.run(`rev-${ref}`, ws.id, 'pr_review', ref, finding.severity, finding.title, finding.confidence, `rev-${ref}`, ts, ts);
+  };
+
   it('merges its own fix PR only once every CI check passed', async () => {
     const old = new Date(Date.now() - 3_600_000).toISOString();
     const head = prs[0].head;
@@ -508,6 +520,11 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       headers: { cookie, 'content-type': 'application/json' },
       body: JSON.stringify({ full_name: 'acme/widget', auto_merge: true }),
     });
+    await runGithubPass();
+    assert.equal(merges.length, 0, 'green, but the AI has not reviewed this commit yet');
+    assert.equal(status(), 'posted');
+
+    reviewed(8, 'fixsha', { severity: 'medium', title: 'Unclear name', confidence: 0.95 });
     await runGithubPass();
     assert.deepEqual(merges, [{ number: 8, sha: 'fixsha', merge_method: 'squash', commit_title: '[local AI] Fix #12 (#8)' }]);
     assert.deepEqual(deletedRefs, [head]);
@@ -555,6 +572,40 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     // These fake PRs would count toward today's fix cap in later tests.
     app.db.prepare("DELETE FROM github_findings WHERE id IN ('f20', 'f21', 'f22', 'f23', 'f24', 'f25')").run();
     for (const n of [20, 21, 22, 23, 24, 25]) pulls.delete(n);
+  });
+
+  it('leaves a green fix PR to a person when its own review found a serious problem', async () => {
+    const ts = new Date().toISOString();
+    const add = (number, createdAt) => {
+      const sha = `r${number}`;
+      pulls.set(number, { number, state: 'open', title: `PR ${number}`, mergeable: true, created_at: createdAt, html_url: `https://github.test/acme/widget/pull/${number}`, head: { ref: `trail-local-ai/issue-${number}-aaaaaaa`, sha } });
+      ci.set(sha, { runs: [{ status: 'completed', conclusion: 'success' }], statuses: [] });
+      app.db
+        .prepare(
+          `INSERT INTO github_findings (id, workspace_id, repo, kind, ref, title, status, github_url, source_hash, created_at, updated_at)
+           VALUES (?, ?, 'acme/widget', 'issue_fix', ?, 't', 'posted', ?, ?, ?, ?)`,
+        )
+        .run(`f${number}`, ws.id, `issue#${number}`, `https://github.test/acme/widget/pull/${number}`, `h${number}`, ts, ts);
+    };
+    const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
+    add(30, hoursAgo(1));
+    reviewed(30, 'r30', { severity: 'high', title: 'Drops the users table', confidence: 0.95 });
+    add(31, hoursAgo(1));
+    reviewed(31, 'r31', { severity: 'high', title: 'Just a hunch', confidence: 0.3 });
+    add(32, hoursAgo(30)); // never reviewed, for over a day
+
+    const before = merges.length;
+    const commentsBefore = prComments.length;
+    await runGithubPass();
+    assert.deepEqual(merges.slice(before).map((m) => m.number), [31], 'an unsure finding does not block');
+    const st = (n) => app.db.prepare('SELECT status FROM github_findings WHERE id = ?').get(`f${n}`).status;
+    assert.deepEqual([30, 31, 32].map(st), ['review_flagged', 'merged', 'needs_merge']);
+    const said = prComments.slice(commentsBefore);
+    assert.deepEqual(said.map((c) => c.number).sort(), [30, 32]);
+    assert.match(said.find((c) => c.number === 30).body, /serious problem: Drops the users table/);
+
+    app.db.prepare("DELETE FROM github_findings WHERE id IN ('f30', 'f31', 'f32') OR ref LIKE 'pr#3_@%'").run();
+    for (const n of [30, 31, 32]) pulls.delete(n);
   });
 
   it('turns unused code into cleanup issues, capped per day, wide ones for a person', async () => {
@@ -1061,6 +1112,8 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.ok(result, 'worker stayed busy');
     assert.deepEqual(result.ranked.ran, [{ workspace: ws.slug, task: 'sweep', repo: 'acme/widget' }]);
     assert.equal(result.ranked.issuesLeft, false, 'no issues: the normal interval holds');
+    const sweepPrompt = chats.map((c) => c.messages[0].content).findLast((t) => t.includes('You audit files'));
+    assert.match(sweepPrompt, /Team instructions: Keep the public API stable\./, 'a scheduled sweep gets the AI brief');
     assert.ok(app.db.prepare("SELECT 1 FROM project_ai_tasks WHERE workspace_id = ? AND task = 'sweep'").get(ws.id));
     const plan = app.db.prepare("SELECT summary FROM memory_events WHERE workspace_id = ? AND tool = 'ai_plan' ORDER BY rowid DESC").get(ws.id);
     assert.equal(plan.summary, 'Improving GitHub code in acme/widget — never swept');
@@ -1138,7 +1191,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       assert.ok(reactions.some((r) => r.commentId === '601' && r.content === 'eyes'));
       assert.equal(prs.length, prsBefore + 1);
       assert.match(prs.at(-1).body, /Fixes #12/);
-      assert.ok(chats.some((c) => c.messages.some((m) => String(m.content).includes('Request from @niklas: @AI-vall please bind the id'))));
+      const asked = chats.find((c) => c.messages.some((m) => String(m.content).includes('Request from @niklas: @AI-vall please bind the id')));
+      assert.ok(asked);
+      assert.match(asked.messages[0].content, /Team instructions: Keep the public API stable\./, 'a request gets the AI brief');
     });
 
     it('pushes a requested change to its own PR, and only suggests it on a person\'s PR', async () => {
