@@ -310,8 +310,18 @@ function flattenTurns(turns) {
  * `json: true` resolves with Claude Code's JSON result (`result`, `usage`, and
  * `structured_output` when `jsonSchema` is given) instead of plain text.
  */
-export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, bin, json = false, jsonSchema = null }) {
+export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, bin, json = false, jsonSchema = null, signal = null }) {
   return new Promise((resolve, reject) => {
+    const abortError = () => {
+      const e = new Error('aborted');
+      e.name = 'AbortError';
+      return e;
+    };
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+
     const args = [
       '-p',
       '--output-format', json || jsonSchema ? 'json' : 'text',
@@ -324,7 +334,11 @@ export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, 
     if (systemPrompt) args.push('--system-prompt', systemPrompt);
     if (model && model !== 'default') args.push('--model', model);
     const env = { ...process.env, DISABLE_AUTOUPDATER: '1' };
-    if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
+    if (token) {
+      env.CLAUDE_CODE_OAUTH_TOKEN = token;
+      // Ensure a stale ANTHROPIC_API_KEY in the container cannot override the setup token.
+      delete env.ANTHROPIC_API_KEY;
+    }
     if (!env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
       reject(new Error('Claude Code is not signed in: run `claude setup-token` and save the token as this provider\'s key (or CLAUDE_CODE_OAUTH_TOKEN in the hub\'s .env)'));
       return;
@@ -333,11 +347,21 @@ export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, 
     let out = '';
     let err = '';
     let timedOut = false;
+    let aborted = false;
     const child = spawn(bin || process.env.CLAUDE_BIN || 'claude', args, {
       cwd: tmpdir(),
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    const onAbort = () => {
+      aborted = true;
+      child.kill('SIGTERM');
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGTERM');
@@ -345,15 +369,13 @@ export function runLocalClaude({ systemPrompt, prompt, model, token, timeoutMs, 
     child.stdout.on('data', (c) => { out += c; });
     child.stderr.on('data', (c) => { err += c; });
     child.on('error', (e) => {
-      clearTimeout(timer);
+      cleanup();
       reject(new Error(e.code === 'ENOENT' ? 'The claude CLI is not installed in this container' : e.message));
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        const e = new Error('aborted');
-        e.name = 'AbortError';
-        reject(e);
+      cleanup();
+      if (timedOut || aborted) {
+        reject(abortError());
       } else if (json || jsonSchema) {
         let parsed = null;
         try {
@@ -657,7 +679,14 @@ export async function iterateDeckWithAi(
     throw new Error('No AI provider configured yet. Add an API key (Claude, Gemini, OpenAI, or local GPUStack/Ollama) first.');
   }
 
-  const apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
+  let apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
+  if (!apiKey && isLocalClaude(provider)) {
+    apiKey =
+      config?.ai?.localChat?.claude?.token ||
+      config?.ai?.localChat?.claudeSavedToken ||
+      config?.ai?.localChat?.claudeEnvToken ||
+      '';
+  }
   const brand = getBrand(db, workspace.id);
   const learnings = listLearnings(db, workspace.id, { status: 'active' });
   const rules = learnings.filter((l) => l.always_follow);
@@ -911,7 +940,14 @@ export async function chatWithDeckAi(
     );
   }
 
-  const apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
+  let apiKey = decryptSecret(provider.api_key_enc, config.sessionSecret);
+  if (!apiKey && isLocalClaude(provider)) {
+    apiKey =
+      config?.ai?.localChat?.claude?.token ||
+      config?.ai?.localChat?.claudeSavedToken ||
+      config?.ai?.localChat?.claudeEnvToken ||
+      '';
+  }
   const brand = getBrand(db, workspace.id);
   const mediaAssets = listMediaAssets(db, workspace.id);
   const learnings = listLearnings(db, workspace.id, { status: 'active', viewerUserId: user?.id || null });

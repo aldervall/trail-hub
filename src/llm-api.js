@@ -127,7 +127,17 @@ export function createLlmHandler(
 ) {
   const limit = createLimiter(settings.concurrency);
   const localRunner = (opts) => callLocalChat({ ...opts, config, fetchImpl });
-  const activeRunner = runner || (settings.backend === 'local' ? localRunner : runLocalClaude);
+  const claudeRunner = (opts) => {
+    const runnerFn = config?.ai?.localChat?.claudeRunner || runLocalClaude;
+    const token =
+      opts.token ||
+      config?.ai?.localChat?.claude?.token ||
+      config?.ai?.localChat?.claudeSavedToken ||
+      config?.ai?.localChat?.claudeEnvToken ||
+      '';
+    return runnerFn({ ...opts, token });
+  };
+  const activeRunner = runner || (settings.backend === 'local' ? localRunner : claudeRunner);
 
   return async function handleLlm(req, res, url) {
     const path = url.pathname.replace(/\/+$/, '');

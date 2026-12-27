@@ -494,6 +494,17 @@
           <div class="card stack span-2">
             <div class="row between">
               <div>
+                <h3>AI Gateway — Claude Code Setup Token</h3>
+                <p class="muted sm">Power Trail Hub's AI gateway (memory curation, GitHub reviews &amp; fixes, <code>/api/llm/v1</code>, and Slide Studio fallback) with your Claude subscription. Run <code>claude setup-token</code> on a signed-in machine and paste the token below — stored encrypted with AES-256-GCM.</p>
+              </div>
+              <span id="claudeGatewayPill" class="pill">Checking…</span>
+            </div>
+            <div id="claudeGatewayBox" class="stack sm"></div>
+          </div>
+
+          <div class="card stack span-2">
+            <div class="row between">
+              <div>
                 <h3>Keys for the slide studio</h3>
                 <p class="muted sm">Connect Anthropic (Claude), Google Gemini, OpenAI, OpenRouter, or your own local GPUStack/Ollama server. Keys are encrypted at rest with AES-256-GCM and scoped to your team or active project.</p>
               </div>
@@ -573,6 +584,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261216a"></script>
+  <script type="module" src="/js/app.js?v=20261227b"></script>
 </body>
 </html>

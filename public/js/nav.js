@@ -7,7 +7,7 @@ export const PAGES = [
   { id: 'slides', group: 'Create', label: 'Slide studio', icon: 'slides', hint: 'Make and present decks in your brand.', primary: 'deck.save', more: ['deck.present', 'deck.export', 'deck.new', 'deck.sync', 'divider', 'slide.add', 'slide.up', 'slide.down', 'slide.copy', 'slide.delete', 'divider', 'deck.delete'] },
   { id: 'integrations', group: 'Connect', label: 'GitHub & tools', icon: 'tools', hint: 'Code reviews and tools for the local AI.', more: [] },
   { id: 'connect', group: 'Connect', label: 'Devices', icon: 'device', hint: 'Connect machines and manage their access.', primary: 'device.connect', more: ['tv.pair'] },
-  { id: 'ai', group: 'Connect', label: 'AI providers', icon: 'ai', hint: 'Keys and models used by the slide studio.', primary: 'ai.add', more: [] },
+  { id: 'ai', group: 'Connect', label: 'AI providers', icon: 'ai', hint: 'AI gateway, Claude Code setup token, and slide studio keys.', primary: 'ai.add', more: [] },
   { id: 'team', group: 'Connect', label: 'Teams', icon: 'team', hint: 'Who can see your projects.', more: [] },
 ];
 

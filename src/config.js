@@ -34,6 +34,9 @@ export function loadConfig(env = process.env) {
     return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback;
   };
   const gatewayKey = (env.LOCAL_LLM_GATEWAY_API_KEY || '').trim();
+  const claudeToken = (env.CLAUDE_CODE_OAUTH_TOKEN || '').trim();
+  const claudeEnabled = env.LOCAL_LLM_CLAUDE_ENABLED === '1' || env.LOCAL_LLM_CLAUDE_ENABLED === 'true';
+  const claudeModel = (env.LOCAL_LLM_CLAUDE_MODEL || 'sonnet').trim();
   const localChat = {
     // Optional self-hosted servers (no key). Nothing is built in: a server joins
     // the pool only when its URL and model are set in the environment.
@@ -57,6 +60,18 @@ export function loadConfig(env = process.env) {
           baseUrl: trimUrl(env.LOCAL_LLM_GATEWAY_URL || 'https://ai.aldervall.se/v1'),
           model: (env.LOCAL_LLM_GATEWAY_MODEL || 'qwen4-35b-a3b-balanced').trim(),
           apiKey: gatewayKey,
+        }
+      : null,
+    claudeEnvToken: claudeToken,
+    claudeEnvEnabled: claudeEnabled,
+    claudeEnvModel: claudeModel,
+    claudeSavedToken: '',
+    claude: claudeToken && claudeEnabled
+      ? {
+          kind: 'claude-code',
+          baseUrl: 'claude-code (local)',
+          model: claudeModel,
+          token: claudeToken,
         }
       : null,
     timeoutMs: Number.parseInt(env.LOCAL_LLM_TIMEOUT_MS || '120000', 10),
