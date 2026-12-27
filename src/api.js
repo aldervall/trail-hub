@@ -84,6 +84,7 @@ import {
   listDeckChat,
   providerSecret,
   updateAiProvider,
+  testAiProvider,
 } from './ai.js';
 import { makeCookieHeader, readJsonBody, saveBase64Image, sendJson, sendText } from './http-utils.js';
 
@@ -1399,10 +1400,18 @@ export async function handleApiRequest(
       // AI Providers (Bring-Your-Own API Keys: Anthropic, Gemini, OpenAI, GPUStack/Ollama)
       if (sub === '/ai/providers' && method === 'GET') {
         const providers = listAiProviders(db, { teamId: ws.team_id, workspaceId: ws.id });
-        return sendJson(res, 200, { providers, presets: PROVIDER_PRESETS });
+        return sendJson(res, 200, { providers, presets: PROVIDER_PRESETS, can_manage: canManage(db, user, wsRow) });
+      }
+
+      if (sub === '/ai/providers/test' && method === 'POST') {
+        if (!canManage(db, user, wsRow)) return sendJson(res, 403, { error: 'Only an admin or team owner can test an AI provider' });
+        const body = await readJsonBody(req, config.maxBodyBytes);
+        return sendJson(res, 200, await testAiProvider(db, config, { workspace: ws, id: body.id, payload: body }, fetchImpl));
       }
 
       if (sub === '/ai/providers' && method === 'POST') {
+        // A provider gets the project's slides and rules, so members can't point the team at one.
+        if (!canManage(db, user, wsRow)) return sendJson(res, 403, { error: 'Only an admin or team owner can add an AI provider' });
         const body = await readJsonBody(req, config.maxBodyBytes);
         const scopeWorkspaceId = body.scope === 'workspace' ? ws.id : null;
         const provider = createAiProvider(db, config, user, {

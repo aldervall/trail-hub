@@ -1,12 +1,5 @@
+import { esc } from './esc.js';
 import { safeSvg } from './svg-safe.js';
-
-function esc(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function brandColor(brand, role, fallback) {
   return (brand?.colors || []).find((c) => c.role?.toLowerCase() === role)?.hex || fallback;
@@ -27,7 +20,7 @@ function renderVisualBlock(slide, surface, text, full = false) {
     const fit = slide.imageFit === 'cover' ? 'cover' : 'contain';
     return `<div class="${cls}" style="background:${surface};border:1px solid ${text}22"><img src="${esc(slide.imageUrl)}" alt="${esc(slide.imageCaption || slide.title)}" style="object-fit:${fit}" /></div>`;
   }
-  return `<div class="${cls} sp-visual-empty" style="background:${surface};border:1px dashed ${text}33">${esc(slide.imageCaption || 'Ladda upp skärmdump (📷 / Ctrl+V) eller be AI rita ett SVG-diagram')}</div>`;
+  return `<div class="${cls} sp-visual-empty" style="background:${surface};border:1px dashed ${text}33">${esc(slide.imageCaption || 'Upload a screenshot (📷 / Ctrl+V) or ask the AI to draw an SVG diagram')}</div>`;
 }
 
 export function renderSlideCanvas(container, slide, brand, { workspaceName = '', index = 0, total = 1 } = {}) {

@@ -1,5 +1,7 @@
 // Shared menu building blocks. Nothing here knows about Trail Hub data.
 
+import { esc } from './esc.js';
+
 const PATHS = {
   graph: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="10" cy="18" r="2.5"/><path d="M8.4 6.5l7.1 1.1M6.8 8.4l2.4 7.2M16.6 10l-5 6"/>',
   memory: '<path d="M6 4h12v16l-6-4-6 4z"/>',
@@ -29,9 +31,6 @@ const PATHS = {
   repo: '<path d="M6 4h12v16H8a2 2 0 0 1-2-2zM6 16h12"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
 };
-
-const esc = (s) =>
-  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 export const icon = (name) =>
   `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${PATHS[name] || ''}</svg>`;

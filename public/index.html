@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Trail Hub — Team Memory, Graph, Brand & Slides</title>
-  <link rel="stylesheet" href="/style.css?v=20261227a" />
+  <link rel="stylesheet" href="/style.css?v=20261227d" />
 </head>
 <body>
   <!-- Auth / First-Run Gate -->
@@ -51,7 +51,7 @@
   <div id="appShell" class="app-shell" hidden>
     <aside class="sidebar" id="sidebar" aria-label="Main menu">
       <div class="brand-title"><span class="dot"></span><span>Trail Hub</span></div>
-      <div id="aiSwitchBar" class="side-ai" role="group" aria-label="Local AI" hidden></div>
+      <div id="aiSwitchBar" class="side-ai" role="group" aria-label="AI-vall" hidden></div>
       <button id="projectBtn" class="side-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Switch or manage project"></button>
       <button id="findBtn" class="side-btn find" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span class="grow">Find anything</span><kbd>Ctrl K</kbd></button>
       <nav id="navPages" class="nav-pages" aria-label="Pages"></nav>
@@ -330,11 +330,11 @@
               <div class="chat-controls stack xs">
                 <div class="row gap-xs">
                   <select id="slideAiProviderSelect" class="input sm flex-1" aria-label="AI provider"></select>
-                  <button id="slideAddAiKeyBtn" class="btn ghost xs" type="button" title="Add AI API key">+ Key</button>
+                  <button id="slideAddAiKeyBtn" class="btn ghost xs" type="button" title="Add an AI provider">+ Provider</button>
                 </div>
                 <div class="row gap-xs">
-                  <button id="slideModelPill" class="model-pill flex-1" type="button" title="Klicka för /model — byt modell"></button>
-                  <button id="slideUsagePill" class="usage-pill" type="button" title="Klicka för /usage — kvot och förbrukning">/usage</button>
+                  <button id="slideModelPill" class="model-pill flex-1" type="button" title="Show and switch model (/model)"></button>
+                  <button id="slideUsagePill" class="usage-pill" type="button" title="Quota and usage (/usage)">/usage</button>
                 </div>
                 <div class="row between gap-xs">
                   <select id="slideAiScope" class="input sm" aria-label="AI edit scope">
@@ -353,11 +353,11 @@
 
               <div id="slashHint" class="slash-hint" hidden></div>
               <div class="chat-composer">
-                <label class="btn ghost sm file-btn" title="Ladda upp skärmdump/bild till projektets bildbank (eller klistra in med Ctrl+V)">
+                <label class="btn ghost sm file-btn" title="Upload a screenshot or image to the project's image library (or paste with Ctrl+V)">
                   📷
                   <input id="chatMediaFile" type="file" accept="image/*" hidden />
                 </label>
-                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Skriv vad du vill ändra… (/model, /usage, /help)"></textarea>
+                <textarea id="slideAiPrompt" class="input" rows="2" placeholder="Say what you want to change… (/model, /usage, /help)"></textarea>
                 <button id="slideAiRunBtn" class="btn primary sm" type="button">Send</button>
               </div>
             </div>
@@ -492,24 +492,27 @@
       <section id="tab-ai" class="tab-panel">
         <div class="connect-grid">
           <div class="card stack span-2">
-            <div class="row between">
-              <div>
-                <h3>AI Gateway — Claude Code Setup Token</h3>
-                <p class="muted sm">Power Trail Hub's AI gateway (memory curation, GitHub reviews &amp; fixes, <code>/api/llm/v1</code>, and Slide Studio fallback) with your Claude subscription. Run <code>claude setup-token</code> on a signed-in machine and paste the token below — stored encrypted with AES-256-GCM.</p>
-              </div>
-              <span id="claudeGatewayPill" class="pill">Checking…</span>
-            </div>
-            <div id="claudeGatewayBox" class="stack sm"></div>
+            <h3>Trail has two AIs</h3>
+            <p class="muted sm"><b>Slide AI</b> writes and edits slides when you ask. It uses the providers below.</p>
+            <p class="muted sm"><b>AI-vall</b> works by itself in the background: memory checks, and GitHub reviews, fixes and @AI-vall requests. It uses the hub's own AI servers, set up by an admin. You turn it on and off with the switch in the sidebar. Adding a provider below does not change AI-vall.</p>
+          </div>
+
+          <div class="card stack span-2">
+            <h3>Slide AI: providers</h3>
+            <p class="muted sm">Use Claude, Gemini, OpenAI, OpenRouter, or your own server (Ollama, GPUStack). Keys are stored encrypted. Everyone in the project can use a provider added here.</p>
+            <div id="aiProvidersList" class="stack xs"></div>
           </div>
 
           <div class="card stack span-2">
             <div class="row between">
               <div>
-                <h3>Keys for the slide studio</h3>
-                <p class="muted sm">Connect Anthropic (Claude), Google Gemini, OpenAI, OpenRouter, or your own local GPUStack/Ollama server. Keys are encrypted at rest with AES-256-GCM and scoped to your team or active project.</p>
+                <h3>Claude Code for the whole hub</h3>
+                <p class="muted sm">Runs AI-vall, the shared AI address for the Trail CLI, and Claude Code slide providers without their own token on one Claude subscription.</p>
+                <p class="muted sm"><b>Only for a hub you use alone.</b> Anthropic does not allow one person's subscription to serve other people. For a team, add an Anthropic API key above instead. <a href="https://code.claude.com/docs/en/legal-and-compliance" target="_blank" rel="noopener">Anthropic's rules</a></p>
               </div>
+              <span id="claudeGatewayPill" class="pill" style="white-space:nowrap;flex-shrink:0">Checking…</span>
             </div>
-            <div id="aiProvidersList" class="stack xs"></div>
+            <div id="claudeGatewayBox" class="stack sm"></div>
           </div>
 
         </div>
@@ -584,6 +587,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261227c"></script>
+  <script type="module" src="/js/app.js?v=20261227d"></script>
 </body>
 </html>

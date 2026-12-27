@@ -109,6 +109,24 @@ function githubStatus(db, config, ws) {
   };
 }
 
+/**
+ * The installation id arrives in the address bar, so anyone could type another team's. Admins may
+ * connect any; others only one they installed or changed on GitHub since they pressed Connect, or
+ * one that is already on a project they manage.
+ */
+function mayConnect(db, user, installationId, install, since) {
+  if (user.role === 'admin') return true;
+  const changed = Math.max(Date.parse(install?.created_at) || 0, Date.parse(install?.updated_at) || 0);
+  if (changed >= since - 60_000) return true; // GitHub's clock may differ a little
+  return db
+    .prepare('SELECT workspace_id FROM github_installations WHERE installation_id = ?')
+    .all(installationId)
+    .some((row) => {
+      const ws = findAccessibleWorkspace(db, user, row.workspace_id);
+      return ws && canManage(db, user, ws);
+    });
+}
+
 /** GET /api/v1/github/setup: GitHub sends the browser back here after an install. */
 export async function handleGitHubSetup(db, config, res, url, user, { fetchImpl = fetch, client = null } = {}) {
   const fail = (msg) => {
@@ -124,6 +142,9 @@ export async function handleGitHubSetup(db, config, res, url, user, { fetchImpl 
   const gh = client || createGitHubClient(config.github, { fetchImpl });
   try {
     const install = await gh.getInstallation(installationId);
+    if (!mayConnect(db, user, installationId, install, state.issuedAt)) {
+      return fail('That GitHub installation was not set up just now and is not on a project you manage; ask a hub admin to connect it');
+    }
     const repos = await gh.listInstallationRepos(installationId);
     db.prepare(
       'INSERT OR REPLACE INTO github_installations (workspace_id, installation_id, account_login, created_by, created_at) VALUES (?, ?, ?, ?, ?)',

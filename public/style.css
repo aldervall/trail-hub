@@ -68,6 +68,7 @@ button { font-family: inherit; }
   justify-content: center; gap: 6px; transition: background 0.15s, border-color 0.15s;
 }
 .btn:hover { background: #1d3249; border-color: rgba(148, 179, 214, 0.35); }
+p a { color: inherit; text-decoration: underline; }
 .btn.primary { background: var(--accent-fill); border-color: transparent; color: #fff; }
 .btn.primary:hover { background: var(--accent-fill-hover); border-color: transparent; }
 .btn.ghost { background: transparent; }

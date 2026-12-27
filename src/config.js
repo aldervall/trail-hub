@@ -10,6 +10,7 @@ export function loadConfig(env = process.env) {
   const host = env.HOST || '0.0.0.0';
   const publicUrl = (env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/+$/, '');
   const trustProxy = env.TRUST_PROXY === '1' || env.TRUST_PROXY === 'true';
+  const trustProxyHops = Math.max(1, Number.parseInt(env.TRUST_PROXY_HOPS || '1', 10) || 1);
   const trustProxyUserHeader = (env.TRUST_PROXY_USER_HEADER || '').trim().toLowerCase();
   const cookieSecure =
     env.COOKIE_SECURE === '1' ||
@@ -184,6 +185,7 @@ export function loadConfig(env = process.env) {
     dbPath,
     publicUrl,
     trustProxy,
+    trustProxyHops,
     trustProxyUserHeader,
     cookieSecure,
     sessionSecret: (env.SESSION_SECRET || '').trim(),

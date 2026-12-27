@@ -1,3 +1,4 @@
+import { esc } from './esc.js';
 import { MemoryGraphView } from './graph.js?v=20261227a';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
@@ -32,6 +33,7 @@ const state = {
   aiQuota: null,
   aiProviders: [],
   aiPresets: {},
+  aiCanManage: false,
   claudeGateway: null,
   tokens: [],
   teams: [],
@@ -45,14 +47,6 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
-
-function esc(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function toast(msg) {
   const el = $('toast');
@@ -543,15 +537,15 @@ async function refreshAiSwitch(force = false) {
   bar.hidden = false;
   bar.classList.toggle('on', on.length > 0);
   bar.innerHTML = `<i class="ai-dot" aria-hidden="true"></i>
-    <span class="grow"><b>Local AI ${on.length ? (working ? 'working' : 'on') : 'off'}</b><small title="${esc(models)}">${esc(models)}</small></span>
-    ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${on.length > 0}" aria-label="Local AI for every project"></button>` : ''}`;
+    <span class="grow"><b>AI-vall ${on.length ? (working ? 'working' : 'on') : 'off'}</b><small title="${esc(models)}">${esc(models)}</small></span>
+    ${isAdmin ? `<button class="switch" type="button" role="switch" aria-checked="${on.length > 0}" aria-label="AI-vall for every project"></button>` : ''}`;
   bar.querySelector('.switch')?.addEventListener('click', async (e) => {
     const enable = on.length === 0;
     e.currentTarget.disabled = true;
     aiSwitch.busy = true;
     try {
       await api(`${base}/switch`, { method: 'POST', body: { target: 'all', enabled: enable } });
-      toast(enable ? 'Local AI turned on' : 'Local AI turned off');
+      toast(enable ? 'AI-vall turned on' : 'AI-vall turned off');
     } catch (err) {
       toast(err.message);
     }
@@ -866,7 +860,7 @@ function renderMcp(base, data) {
       try {
         await api(`${base}/mcp-servers/${encodeURIComponent(s.id)}`, { method: 'PATCH', body: { allowed_tools: [...next] } });
         s.allowed_tools = [...next];
-        toast(box.checked ? `Local AI may use ${box.dataset.tool}` : `${box.dataset.tool} blocked`);
+        toast(box.checked ? `AI-vall may use ${box.dataset.tool}` : `${box.dataset.tool} blocked`);
       } catch (err) {
         box.checked = !box.checked;
         toast(err.message);
@@ -2814,7 +2808,7 @@ async function loadClaudeGateway() {
   } catch (err) {
     pill.textContent = 'Unavailable';
     pill.className = 'pill';
-    box.innerHTML = `<p class="muted sm">${esc(err.message || 'Could not load Claude Code gateway status')}</p>`;
+    box.innerHTML = `<p class="muted sm">${esc(err.message || 'Could not load the Claude Code status')}</p>`;
   }
 }
 
@@ -2848,15 +2842,15 @@ function renderClaudeGateway() {
     ? poolTargets
         .map((t) => `${esc(t.model)} (${esc(t.role)}${t.enabled ? '' : ', off'})`)
         .join(' · ')
-    : 'No active pool targets';
+    : 'none';
 
   const statusRow = `<div class="token-row">
     <div>
       <b>Claude Code CLI</b>
       <span class="pill ${c.source === 'app' ? 'workspace' : 'learning'}">${esc(sourceLabel)}</span>
-      <div class="muted xs">Model <code>${esc(c.model)}</code>${c.token_hint ? ` · token <code>${esc(c.token_hint)}</code>` : ' · no token saved'} · Pool: ${poolLine}</div>
+      <div class="muted xs">Model <code>${esc(c.model)}</code>${c.token_hint ? ` · token <code>${esc(c.token_hint)}</code>` : ' · no token saved'} · AI-vall's servers: ${poolLine}</div>
     </div>
-    <span class="muted xs">${c.enabled ? 'In gateway pool' : c.configured ? 'Disabled' : 'Off'}</span>
+    <span class="muted xs">${c.enabled ? 'Used by AI-vall' : c.configured ? 'Disabled' : 'Off'}</span>
   </div>`;
 
   if (!c.can_manage) {
@@ -2888,7 +2882,7 @@ function renderClaudeGateway() {
         </label>
         <label class="toggle-chip" style="width:fit-content;margin-top:18px">
           <input type="checkbox" name="enabled" id="claudeGatewayEnabledChk" ${checked} />
-          <span>Use Claude Code in the AI gateway</span>
+          <span>Use it for AI-vall</span>
         </label>
       </div>
       <div class="row gap-xs" style="flex-wrap:wrap">
@@ -2972,10 +2966,11 @@ function renderClaudeGateway() {
 async function loadAiProviders() {
   if (!state.activeWorkspace) return;
   const { slug } = state.activeWorkspace;
-  const { providers, presets } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/ai/providers`);
+  const { providers, presets, can_manage } = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/ai/providers`);
   if (!isActiveProject(slug)) return;
   state.aiProviders = providers || [];
   state.aiPresets = presets || {};
+  state.aiCanManage = Boolean(can_manage);
   renderAiProviderControls();
   refreshQuotaPill();
 }
@@ -2984,7 +2979,7 @@ function renderAiProviderControls() {
   const sel = $('slideAiProviderSelect');
   if (sel) {
     if (!state.aiProviders.length) {
-      sel.innerHTML = '<option value="">No AI key yet — click + AI Key</option>';
+      sel.innerHTML = '<option value="">No AI provider yet: click + Provider</option>';
     } else {
       sel.innerHTML = state.aiProviders
         .map(
@@ -3009,12 +3004,21 @@ function renderAiProviderControls() {
                 ${p.is_default ? '<span class="pill skill">Default</span>' : ''}
                 <div class="muted xs">${esc(p.provider_type)} · <code>${esc(p.model)}</code> · ${esc(p.base_url)}${p.api_key_hint ? ` · key <code>${esc(p.api_key_hint)}</code>` : ' · no key'}</div>
               </div>
-              <button class="btn danger xs" data-del-ai="${esc(p.id)}">Remove</button>
+              ${state.aiCanManage ? `<div class="row gap-xs"><button class="btn ghost xs" data-test-ai="${esc(p.id)}">Test</button><button class="btn danger xs" data-del-ai="${esc(p.id)}">Remove</button></div>` : ''}
             </div>`,
           )
           .join('')
-      : '<p class="muted sm">No AI providers configured yet. Add your Anthropic, Gemini, OpenAI, OpenRouter, or local GPUStack/Ollama endpoint — or use Claude Code / Antigravity CLI via MCP.</p>';
+      : `<p class="muted sm">No provider yet, so the slide AI is off. ${state.aiCanManage ? 'Choose Add AI provider to start.' : 'Ask an admin or team owner to add one.'}</p>`;
 
+    list.querySelectorAll('[data-test-ai]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        b.textContent = 'Testing…';
+        toast(aiTestText(await testAiProvider({ id: b.dataset.testAi })));
+        b.disabled = false;
+        b.textContent = 'Test';
+      });
+    });
     list.querySelectorAll('[data-del-ai]').forEach((b) => {
       b.addEventListener('click', async () => {
         if (!confirm('Remove this AI provider?')) return;
@@ -3029,93 +3033,105 @@ function renderAiProviderControls() {
   }
 }
 
+/** What each provider needs, in the words shown in the form. No `url`: the address is fixed, so it stays under Advanced. */
+const AI_PROVIDER_HELP = {
+  anthropic: { label: 'Claude (Anthropic API key)', key: 'API key', hint: 'sk-ant-api…', steps: 'Create a key in the Claude Console under API keys, and paste it here. Use is billed to that account. Best choice for a team.' },
+  openai: { label: 'OpenAI', key: 'API key', hint: 'sk-…', steps: 'Create a key at platform.openai.com under API keys, and paste it here.' },
+  gemini: { label: 'Google Gemini', key: 'API key', hint: 'AIza…', steps: 'Create a key in Google AI Studio, and paste it here.' },
+  'openai-compatible': { label: 'Your own server or OpenRouter', key: 'API key (leave empty if your server has none)', hint: '', url: true, steps: 'Enter the address of a server that speaks the OpenAI format, usually ending in /v1, and the exact model ID it lists. Ollama: http://<server>:11434/v1.' },
+  'aldervall-gateway': { label: 'Aldervall AI Gateway', key: 'Gateway key', hint: '', steps: 'Paste a key for ai.aldervall.se.' },
+  'claude-code': { label: 'Claude Code (your subscription)', key: 'Setup token', hint: 'sk-ant-oat01-…', steps: 'Run "claude setup-token" on a computer signed in to Claude Code, and paste the token here. Only for a hub you use alone: Anthropic does not allow one subscription to serve other people. For a team, choose Claude (Anthropic API key).' },
+  'antigravity-cli': { label: 'Antigravity CLI', key: 'Bridge token', hint: '', url: true, steps: 'Start scripts/cli-bridge.js on the server with a CLI_BRIDGE_TOKEN, and paste that token here.' },
+};
+
+/** Runs the hub's connection test; never throws, so callers can show the outcome either way. */
+async function testAiProvider(body) {
+  try {
+    return await api(`/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers/test`, { method: 'POST', body });
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+const aiTestText = (r) => (r.ok ? `It works: ${r.model} answered in ${(r.ms / 1000).toFixed(1)} s` : `It did not work: ${r.error}`);
+
 function openAiProviderModal() {
   if (!state.activeWorkspace) return;
+  if (!state.aiCanManage) return toast('Only an admin or team owner can add an AI provider');
   const presets = state.aiPresets || {};
+  const slug = state.activeWorkspace.slug;
   openModal(
-    'Add AI Provider / API Key',
+    'Add a provider for the slide AI',
     `<form id="aiProvForm" class="stack sm">
-      <label><span>Provider Type</span>
+      <label><span>Provider</span>
         <select name="provider_type" id="aiTypeSel">
-          <option value="antigravity-cli">Antigravity CLI (agy via host bridge)</option>
-          <option value="claude-code">Claude Code CLI (claude in the hub, setup-token)</option>
-          <option value="anthropic">Anthropic (Claude API)</option>
-          <option value="gemini">Google Gemini API</option>
-          <option value="openai">OpenAI API</option>
-          <option value="aldervall-gateway">Aldervall AI Gateway (ai.aldervall.se)</option>
-          <option value="openai-compatible">OpenAI-Compatible (OpenRouter / GPUStack / Ollama)</option>
+          ${Object.entries(AI_PROVIDER_HELP).map(([id, h]) => `<option value="${id}">${esc(h.label)}</option>`).join('')}
         </select>
       </label>
-      <label><span>Label</span><input name="name" id="aiNameInp" required value="Antigravity CLI (agy)" placeholder="e.g. Antigravity CLI / Claude Sonnet" /></label>
-      <label><span>Base URL</span><input name="base_url" id="aiBaseInp" value="http://host.docker.internal:3411/agy/v1" placeholder="http://host.docker.internal:3411/agy/v1" /></label>
-      <label><span>Model ID</span><input name="model" id="aiModelInp" required value="gemini-4-neon-medium" placeholder="gemini-4-neon-medium / sonnet / claude-sonnet-4-5" /></label>
-      <label><span>API Key or Bridge Token (encrypted at rest)</span><input name="api_key" id="aiKeyInp" type="password" placeholder="sk-ant-... / AIza... / bridge token / claude setup-token" /></label>
-      <div id="aiKeyHint" class="muted xs" hidden></div>
-      <label><span>Scope</span>
+      <p id="aiSteps" class="muted sm"></p>
+      <div id="aiUrlHome"></div>
+      <label><span id="aiKeyLabel"></span><input name="api_key" id="aiKeyInp" type="password" autocomplete="off" /></label>
+      <label><span>Model ID</span><input name="model" id="aiModelInp" required /></label>
+      <label><span>Who can use it</span>
         <select name="scope">
-          <option value="team">Team-wide (available across all projects)</option>
-          <option value="workspace">This project only (${esc(state.activeWorkspace.name)})</option>
+          <option value="team">All projects in the team</option>
+          <option value="workspace">Everyone in this project only (${esc(state.activeWorkspace.name)})</option>
         </select>
       </label>
-      <label class="toggle-chip" style="width:fit-content">
-        <input type="checkbox" name="is_default" checked />
-        <span>Set as default provider</span>
-      </label>
-      <button type="submit" class="btn primary">Save Encrypted Provider</button>
+      <details id="aiAdvanced"><summary>Advanced</summary>
+        <div class="stack sm">
+          <label><span>Name in the list</span><input name="name" id="aiNameInp" required /></label>
+          <label id="aiUrlRow"><span>Address (base URL)</span><input name="base_url" id="aiBaseInp" /></label>
+          <label class="toggle-chip" style="width:fit-content"><input type="checkbox" name="is_default" checked /><span>Use it by default</span></label>
+        </div>
+      </details>
+      <p id="aiTestStatus" class="muted sm" role="status" hidden></p>
+      <div class="row gap-xs">
+        <button type="submit" class="btn primary">Save provider</button>
+        <button type="button" id="aiTestBtn" class="btn ghost">Test connection</button>
+      </div>
     </form>`,
     (body) => {
-      const defaults = {
-        'antigravity-cli': { name: 'Antigravity CLI (agy)', base: 'http://host.docker.internal:3411/agy/v1', model: 'gemini-4-neon-medium' },
-        'claude-code': { name: 'Claude Code CLI', base: 'local', model: 'haiku' },
-        anthropic: { name: 'Anthropic Claude', base: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
-        gemini: { name: 'Google Gemini', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
-        openai: { name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
-        'aldervall-gateway': { name: 'Aldervall AI Gateway', base: 'https://ai.aldervall.se/v1', model: 'qwen4-35b-a3b-balanced' },
-        'openai-compatible': { name: 'OpenRouter / Local LLM', base: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5' },
+      const q = (sel) => body.querySelector(sel);
+      const form = q('#aiProvForm');
+      const say = (text) => {
+        q('#aiTestStatus').hidden = !text;
+        q('#aiTestStatus').textContent = text;
       };
-      const syncKeyHint = (type) => {
-        const keyInp = body.querySelector('#aiKeyInp');
-        const keyHint = body.querySelector('#aiKeyHint');
-        if (!keyInp || !keyHint) return;
-        if (type === 'claude-code' && state.claudeGateway?.configured) {
-          keyInp.placeholder = 'Optional — leave blank to reuse hub Claude Code setup token';
-          keyHint.textContent = `Hub AI gateway has a Claude Code setup token (${state.claudeGateway.token_hint || state.claudeGateway.source}). Leave blank to reuse it.`;
-          keyHint.hidden = false;
-        } else {
-          keyInp.placeholder = 'sk-ant-... / AIza... / bridge token / claude setup-token';
-          keyHint.hidden = true;
-        }
+      const show = (type) => {
+        const help = AI_PROVIDER_HELP[type];
+        const preset = presets[type] || {};
+        const hubToken = type === 'claude-code' && state.claudeGateway?.configured;
+        q('#aiSteps').textContent = help.steps;
+        q('#aiKeyLabel').textContent = hubToken ? `${help.key} (leave empty to use the hub's own)` : help.key;
+        q('#aiKeyInp').placeholder = help.hint;
+        q('#aiNameInp').value = help.label;
+        q('#aiBaseInp').value = preset.defaultBaseUrl || '';
+        q('#aiModelInp').value = preset.defaultModel || '';
+        // The address matters for your own server; for the rest it is already right.
+        if (help.url) q('#aiUrlHome').append(q('#aiUrlRow'));
+        else q('#aiAdvanced .stack').append(q('#aiUrlRow'));
+        say('');
       };
-      body.querySelector('#aiTypeSel').addEventListener('change', (e) => {
-        const d = presets[e.target.value] || defaults[e.target.value];
-        syncKeyHint(e.target.value);
-        if (!d) return;
-        body.querySelector('#aiNameInp').value = d.label || d.name;
-        body.querySelector('#aiBaseInp').value = d.defaultBaseUrl || d.base;
-        body.querySelector('#aiModelInp').value = d.defaultModel || d.model;
+      q('#aiTypeSel').addEventListener('change', (e) => show(e.target.value));
+      show(q('#aiTypeSel').value);
+      const values = () => ({ ...Object.fromEntries(new FormData(form)), is_default: form.elements.is_default.checked });
+      q('#aiTestBtn').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        say('Testing…');
+        say(aiTestText(await testAiProvider(values())));
+        btn.disabled = false;
       });
-      syncKeyHint(body.querySelector('#aiTypeSel').value);
-      body.querySelector('#aiProvForm').addEventListener('submit', async (e) => {
+      form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const fd = new FormData(e.currentTarget);
-        await api(
-          `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers`,
-          {
-            method: 'POST',
-            body: {
-              provider_type: fd.get('provider_type'),
-              name: fd.get('name'),
-              base_url: fd.get('base_url'),
-              model: fd.get('model'),
-              api_key: fd.get('api_key'),
-              scope: fd.get('scope'),
-              is_default: fd.get('is_default') === 'on',
-            },
-          },
-        );
+        try {
+          await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/ai/providers`, { method: 'POST', body: values() });
+        } catch (err) {
+          return say(err.message);
+        }
         closeModal();
         await loadAiProviders();
-        toast('AI provider saved');
+        toast('Provider saved');
       });
     },
   );
@@ -3181,12 +3197,12 @@ function renderDeckChat() {
   if (!msgs.length && !pendingState && !state.chatNotes.length) {
     el.innerHTML = `<div class="chat-empty">
       <div class="bold sm">Chatta direkt med AI om denna presentation</div>
-      <p class="muted xs">Be AI:n ändra rubriker, skriva om på svenska/engelska, lägga till slides eller bolla upplägg — ditt Brand Kit och projektets regler följer alltid med.</p>
+      <p class="muted xs">Ask the AI to change headings, rewrite the text, translate it, add slides or talk through the structure. Your Brand Kit and the project rules always come along.</p>
       <div class="chat-suggestions">
-        <button type="button" class="chip" data-chat-suggest="Gör om detta till en vass 6-slide sälj- och lanseringspitch i vår brand voice.">6-slide pitch</button>
-        <button type="button" class="chip" data-chat-suggest="Skriv om hela presentationen på skarp, naturlig svenska utan floskler.">Skriv på svenska</button>
-        <button type="button" class="chip" data-chat-suggest="Förbättra bara den aktuella sliden med starkare rubrik och tydligare punkter.">Vässa denna slide</button>
-        <button type="button" class="chip" data-chat-suggest="Lägg till en ny slide som visar varför vi är bättre än alternativ.">Lägg till jämförelse</button>
+        <button type="button" class="chip" data-chat-suggest="Turn this into a sharp 6-slide sales and launch pitch in our brand voice.">6-slide pitch</button>
+        <button type="button" class="chip" data-chat-suggest="Rewrite the whole presentation in sharp, natural Swedish without buzzwords.">Write in Swedish</button>
+        <button type="button" class="chip" data-chat-suggest="Improve only the current slide, with a stronger heading and clearer points.">Sharpen this slide</button>
+        <button type="button" class="chip" data-chat-suggest="Add a new slide that shows why we are better than the alternatives.">Add a comparison</button>
       </div>
     </div>`;
     el.querySelectorAll('[data-chat-suggest]').forEach((b) => {
@@ -3206,7 +3222,7 @@ function renderDeckChat() {
 
     const thinkingHtml = m.thinking
       ? `<details class="chat-thinking" open>
-          <summary>Tankegång</summary>
+          <summary>Reasoning</summary>
           <div class="chat-thinking-body">${esc(m.thinking)}</div>
         </details>`
       : '';
@@ -3220,7 +3236,7 @@ function renderDeckChat() {
               const sym = symMap[act] || '•';
               const hasTarget = Number.isInteger(c.slideIndex);
               if (hasTarget) {
-                return `<button type="button" class="chat-change-item" data-jump-slide="${c.slideIndex}" title="Visa slide ${c.slideIndex + 1}">
+                return `<button type="button" class="chat-change-item" data-jump-slide="${c.slideIndex}" title="Show slide ${c.slideIndex + 1}">
                   <span class="chg-badge ${esc(act)}">${sym}</span>
                   <span class="flex-1">${esc(c.detail)}</span>
                   <span class="muted xs">↗</span>
@@ -3237,7 +3253,7 @@ function renderDeckChat() {
 
     const badge =
       m.slides_updated > 0
-        ? `<span class="pill skill">${m.slides_updated} ändring${m.slides_updated > 1 ? 'ar' : ''}</span>`
+        ? `<span class="pill skill">${m.slides_updated} change${m.slides_updated > 1 ? 's' : ''}</span>`
         : '';
 
     return `<div class="chat-msg assistant">
@@ -3255,9 +3271,9 @@ function renderDeckChat() {
       `<div class="chat-msg user"><div>${esc(pendingState.message)}</div></div>`,
       `<div class="chat-msg assistant">
         <div class="chat-live-steps">
-          <div class="chat-live-step done">✓ Läser Brand Kit, regler & projektminnen (${esc(state.activeWorkspace?.name || '')})</div>
+          <div class="chat-live-step done">✓ Reads the Brand Kit, rules and project memories (${esc(state.activeWorkspace?.name || '')})</div>
           <div class="chat-live-step ${pendingState.elapsed >= 1 ? 'done' : 'active'}">${pendingState.elapsed >= 1 ? '✓' : '<span class="pulse-dot"></span>'} Analyserar ${pendingState.scope === 'slide' ? `Slide ${state.activeSlideIndex + 1}` : `alla ${state.activeDeck?.slides?.length || 0} slides`}</div>
-          <div class="chat-live-step active"><span class="pulse-dot"></span> Kör ${esc(pendingState.providerLabel)}… (${pendingState.elapsed}s)</div>
+          <div class="chat-live-step active"><span class="pulse-dot"></span> Running ${esc(pendingState.providerLabel)}… (${pendingState.elapsed}s)</div>
         </div>
       </div>`,
     );
@@ -3359,7 +3375,7 @@ function renderSlideEditor(slide) {
   const isVisualLayout = slide.layout === 'image-split' || slide.layout === 'image-full';
   const mediaStripHtml = state.workspaceMedia.length
     ? `<div class="stack xs">
-        <span class="muted xs">Projektets bilder (klicka för att välja)</span>
+        <span class="muted xs">Project images (click to choose)</span>
         <div class="media-strip">
           ${state.workspaceMedia
             .map(
@@ -3394,19 +3410,19 @@ function renderSlideEditor(slide) {
       isVisualLayout
         ? `<div class="stack xs">
              <div class="row between">
-               <span class="muted xs bold">Bild / Skärmdump</span>
-               <label class="btn ghost xs file-btn">Ladda upp bild<input id="seImageFile" type="file" accept="image/*" hidden /></label>
+               <span class="muted xs bold">Image / screenshot</span>
+               <label class="btn ghost xs file-btn">Upload image<input id="seImageFile" type="file" accept="image/*" hidden /></label>
              </div>
              <input id="seImageUrl" class="input sm" value="${esc(slide.imageUrl || '')}" placeholder="/uploads/... eller https://..." />
              <div class="row gap-xs">
-               <input id="seImageCaption" class="input sm flex-1" value="${esc(slide.imageCaption || '')}" placeholder="Bildtext (valfri)" />
+               <input id="seImageCaption" class="input sm flex-1" value="${esc(slide.imageCaption || '')}" placeholder="Caption (optional)" />
                <select id="seImageFit" class="input sm">
                  <option value="contain" ${slide.imageFit !== 'cover' ? 'selected' : ''}>Contain</option>
                  <option value="cover" ${slide.imageFit === 'cover' ? 'selected' : ''}>Cover</option>
                </select>
              </div>
              ${mediaStripHtml}
-             <label><span>Inline SVG Diagram (valfri — eller låt AI rita)</span><textarea id="seDiagramSvg" rows="3" placeholder="<svg viewBox=&quot;0 0 640 360&quot;>...</svg>">${esc(slide.diagramSvg || '')}</textarea></label>
+             <label><span>Inline SVG diagram (optional, or let the AI draw it)</span><textarea id="seDiagramSvg" rows="3" placeholder="<svg viewBox=&quot;0 0 640 360&quot;>...</svg>">${esc(slide.diagramSvg || '')}</textarea></label>
            </div>`
         : ''
     }
@@ -3502,11 +3518,11 @@ function renderSlideEditor(slide) {
 
 async function uploadWorkspaceMediaFile(file, customLabel = '') {
   if (!state.activeWorkspace || !file) return null;
-  const label = customLabel || file.name?.replace(/\.[^.]+$/, '') || 'Skärmdump';
+  const label = customLabel || file.name?.replace(/\.[^.]+$/, '') || 'Screenshot';
   const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error('Kunde inte läsa filen'));
+    reader.onerror = () => reject(new Error('Could not read the file'));
     reader.readAsDataURL(file);
   });
   const { asset } = await api(
@@ -3661,10 +3677,10 @@ $('slideTabEditBtn').addEventListener('click', () => setSlideRightTab('edit'));
 // ---------------- SLASH COMMANDS (/model, /usage, /help, /clear) — mirrors the agy CLI ----------------
 
 const SLASH_COMMANDS = [
-  { cmd: '/model', hint: 'visa och byt modell' },
-  { cmd: '/usage', hint: 'kvot och förbrukning' },
-  { cmd: '/help', hint: 'alla kommandon' },
-  { cmd: '/clear', hint: 'rensa chatten' },
+  { cmd: '/model', hint: 'show and switch model' },
+  { cmd: '/usage', hint: 'quota and usage' },
+  { cmd: '/help', hint: 'all commands' },
+  { cmd: '/clear', hint: 'clear the chat' },
 ];
 
 function quotaGroupFor(modelId) {
@@ -3685,20 +3701,20 @@ function fmtReset(iso) {
   if (!iso) return '';
   const ms = Date.parse(iso) - Date.now();
   if (!Number.isFinite(ms)) return '';
-  if (ms <= 0) return 'återställs nu';
+  if (ms <= 0) return 'resets now';
   const m = Math.round(ms / 60000);
-  if (m < 90) return `återställs om ${m} min`;
+  if (m < 90) return `resets in ${m} min`;
   const h = Math.round(m / 60);
-  if (h < 48) return `återställs om ${h} h`;
-  return `återställs om ${Math.round(h / 24)} dygn`;
+  if (h < 48) return `resets in ${h} h`;
+  return `resets in ${Math.round(h / 24)} days`;
 }
 
 function renderModelPill() {
   const pill = $('slideModelPill');
   if (!pill) return;
   const p = selectedProvider();
-  pill.textContent = p ? `⚙ ${p.model}` : '⚙ ingen modell';
-  pill.title = p ? `${p.name} — klicka för /model` : 'Lägg till en AI-nyckel först';
+  pill.textContent = p ? `⚙ ${p.model}` : '⚙ no model';
+  pill.title = p ? `${p.name} · click for /model` : 'Add an AI provider first';
 }
 
 function renderUsagePill() {
@@ -3712,7 +3728,7 @@ function renderUsagePill() {
   if (typeof five !== 'number') return;
   pill.textContent = `5h ${Math.round(five)}%`;
   pill.classList.add(pctClass(five));
-  pill.title = `Kvot kvar (${g.group}): 5h ${Math.round(five)}%${g.weekly ? `, vecka ${Math.round(g.weekly.remaining_pct)}%` : ''} — klicka för /usage`;
+  pill.title = `Quota left (${g.group}): 5h ${Math.round(five)}%${g.weekly ? `, week ${Math.round(g.weekly.remaining_pct)}%` : ''} · click for /usage`;
 }
 
 async function refreshQuotaPill() {
@@ -3739,7 +3755,7 @@ function quotaBar(label, win) {
   const cls = pctClass(pct);
   const reset = fmtReset(win.resets_at);
   return `<div class="quota-row">
-    <div class="quota-head"><span>${esc(label)}</span><span>${pct}% kvar${reset ? ` · <span class="muted">${esc(reset)}</span>` : ''}</span></div>
+    <div class="quota-head"><span>${esc(label)}</span><span>${pct}% left${reset ? ` · <span class="muted">${esc(reset)}</span>` : ''}</span></div>
     <div class="quota-bar"><i class="${cls}" style="width:${pct}%"></i></div>
   </div>`;
 }
@@ -3756,25 +3772,25 @@ function renderChatNote(n) {
   }
   if (n.type === 'help') {
     return `<div class="chat-note">
-      <h5>Kommandon</h5>
+      <h5>Commands</h5>
       ${SLASH_COMMANDS.map(
         (c) => `<button type="button" class="model-option" data-run-slash="${esc(c.cmd)}"><span>${esc(c.cmd)}</span><span class="mo-label">${esc(c.hint)}</span></button>`,
       ).join('')}
-      <div class="note-sub">/model &lt;id eller nummer&gt; byter direkt. /usage visar riktig kvot från Antigravity CLI.</div>
+      <div class="note-sub">/model &lt;id or number&gt; switches at once. /usage shows the real quota from Antigravity CLI.</div>
     </div>`;
   }
   if (n.type === 'models') {
     const d = n.data;
     const groups = new Map();
     d.models.forEach((m, i) => {
-      const g = m.group || 'Modeller';
+      const g = m.group || 'Models';
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push({ ...m, num: i + 1 });
     });
     const body = [...groups.entries()]
       .map(([g, list]) => {
         const q = state.aiQuota?.groups?.find((x) => x.group === g)?.five_hour;
-        const quota = q ? ` · 5h ${Math.round(q.remaining_pct)}% kvar` : '';
+        const quota = q ? ` · 5h ${Math.round(q.remaining_pct)}% left` : '';
         return `<div class="model-group-title">${esc(g)}${esc(quota)}</div>${list
           .map(
             (m) => `<button type="button" class="model-option${m.id === d.current ? ' current' : ''}" data-set-model="${esc(m.id)}">
@@ -3787,9 +3803,9 @@ function renderChatNote(n) {
       .join('');
     return `<div class="chat-note">
       <h5>/model · ${esc(d.provider.name)}</h5>
-      <div class="note-sub">Nuvarande: <b>${esc(d.current)}</b>. Klicka för att byta, eller skriv /model &lt;nummer&gt;.</div>
+      <div class="note-sub">Current: <b>${esc(d.current)}</b>. Click to switch, or type /model &lt;number&gt;.</div>
       ${body}
-      ${d.warning ? `<div class="note-sub">Kunde inte läsa hela listan: ${esc(d.warning)}</div>` : ''}
+      ${d.warning ? `<div class="note-sub">Could not read the whole list: ${esc(d.warning)}</div>` : ''}
     </div>`;
   }
   if (n.type === 'usage') {
@@ -3807,9 +3823,9 @@ function renderChatNote(n) {
         )
         .join('');
     } else if (d.provider && d.provider.type !== 'antigravity-cli') {
-      quotaHtml = '<div class="note-sub">Live-kvot finns bara för Antigravity CLI. Nedan visas förbrukning via Trail Hub.</div>';
+      quotaHtml = '<div class="note-sub">Live quota is only available for Antigravity CLI. Usage through Trail Hub is shown below.</div>';
     } else if (d.quota_error) {
-      quotaHtml = `<div class="note-sub">Kunde inte läsa kvot: ${esc(d.quota_error)}</div>`;
+      quotaHtml = `<div class="note-sub">Could not read the quota: ${esc(d.quota_error)}</div>`;
     }
 
     const active = d.quota?.groups?.find((g) => g.group === activeGroup);
@@ -3817,9 +3833,9 @@ function renderChatNote(n) {
     if (active?.five_hour && active.five_hour.remaining_pct <= 0) {
       const alt = activeGroup === 'Gemini Models' ? 'claude-sonnet-5-5-medium' : 'gemini-4-neon-medium';
       warn = `<div class="chat-note" style="border-color:rgba(229,83,75,.5);background:rgba(229,83,75,.1)">
-        5-timmarskvoten är slut för ${esc(activeGroup)}${active.five_hour.resets_at ? ` (${esc(fmtReset(active.five_hour.resets_at))})` : ''}.
-        Byt modell med <b>/model ${esc(alt)}</b>.
-        <button type="button" class="model-option" data-set-model="${esc(alt)}"><span>Byt till ${esc(alt)}</span></button>
+        The 5-hour quota is used up for ${esc(activeGroup)}${active.five_hour.resets_at ? ` (${esc(fmtReset(active.five_hour.resets_at))})` : ''}.
+        Switch model with <b>/model ${esc(alt)}</b>.
+        <button type="button" class="model-option" data-set-model="${esc(alt)}"><span>Switch to ${esc(alt)}</span></button>
       </div>`;
     }
 
@@ -3831,13 +3847,13 @@ function renderChatNote(n) {
       <h5>/usage${d.provider ? ` · ${esc(d.provider.name)} · ${esc(d.provider.model)}` : ''}</h5>
       ${quotaHtml}
       ${warn}
-      <div class="model-group-title">Förbrukning via Trail Hub (detta projekt)</div>
+      <div class="model-group-title">Usage through Trail Hub (this project)</div>
       <table class="usage-table">
-        <tr><th></th><th>Anrop</th><th>Fel</th><th>Tokens in</th><th>Tokens ut</th></tr>
-        ${w('24 h', d.local.last_24h)}${w('7 dagar', d.local.last_7d)}
+        <tr><th></th><th>Calls</th><th>Failed</th><th>Tokens in</th><th>Tokens out</th></tr>
+        ${w('24 h', d.local.last_24h)}${w('7 days', d.local.last_7d)}
       </table>
-      ${byModel ? `<table class="usage-table"><tr><th>Modell (24 h)</th><th>Anrop</th><th>Fel</th><th>Tokens in</th><th>Snitt</th></tr>${byModel}</table>` : ''}
-      <div class="note-sub">Tokens är uppskattningar (≈4 tecken per token).</div>
+      ${byModel ? `<table class="usage-table"><tr><th>Model (24 h)</th><th>Calls</th><th>Failed</th><th>Tokens in</th><th>Average</th></tr>${byModel}</table>` : ''}
+      <div class="note-sub">Tokens are estimates (about 4 characters per token).</div>
     </div>`;
   }
   return '';
@@ -3871,7 +3887,7 @@ async function setProviderModel(modelId) {
   const p = selectedProvider();
   if (!p || !state.activeWorkspace) return;
   if (p.model === modelId) {
-    pushChatNote({ type: 'info', text: `${modelId} är redan aktiv.` });
+    pushChatNote({ type: 'info', text: `${modelId} is already active.` });
     return;
   }
   try {
@@ -3884,16 +3900,16 @@ async function setProviderModel(modelId) {
     renderAiProviderControls();
     $('slideAiProviderSelect').value = keep;
     renderModelPill();
-    pushChatNote({ type: 'info', text: `Bytte modell till ${modelId} (${p.name}). Nästa meddelande använder den.` });
+    pushChatNote({ type: 'info', text: `Switched model to ${modelId} (${p.name}). The next message uses it.` });
     refreshQuotaPill();
   } catch (err) {
-    pushChatNote({ type: 'info', text: `Kunde inte byta modell: ${err.message}` });
+    pushChatNote({ type: 'info', text: `Could not switch model: ${err.message}` });
   }
 }
 
 async function loadModelsNote(filterText = '') {
   const p = selectedProvider();
-  const id = pushChatNote({ type: 'loading', text: 'Hämtar modeller…' });
+  const id = pushChatNote({ type: 'loading', text: 'Getting models…' });
   try {
     const data = await api(
       `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/models?providerId=${encodeURIComponent(p.id)}`,
@@ -3902,12 +3918,12 @@ async function loadModelsNote(filterText = '') {
     if (filterText) {
       const q = filterText.toLowerCase();
       const hits = data.models.filter((m) => m.id.toLowerCase().includes(q) || String(m.label).toLowerCase().includes(q));
-      replaceChatNote(id, { type: 'models', data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? data.warning : `Ingen modell matchade "${filterText}"` } });
+      replaceChatNote(id, { type: 'models', data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? data.warning : `No model matched "${filterText}"` } });
       return;
     }
     replaceChatNote(id, { type: 'models', data });
   } catch (err) {
-    replaceChatNote(id, { type: 'info', text: `Kunde inte hämta modeller: ${err.message}` });
+    replaceChatNote(id, { type: 'info', text: `Could not get the models: ${err.message}` });
   }
 }
 
@@ -3928,13 +3944,13 @@ async function handleSlashCommand(raw) {
 
   const p = selectedProvider();
   if (!p) {
-    pushChatNote({ type: 'info', text: 'Ingen AI-leverantör ännu. Klicka på + Key först.' });
+    pushChatNote({ type: 'info', text: 'No AI provider yet. Click + Provider first.' });
     openAiProviderModal();
     return;
   }
 
   if (cmd === '/usage' || cmd === '/quota') {
-    const id = pushChatNote({ type: 'loading', text: 'Läser kvot och förbrukning…' });
+    const id = pushChatNote({ type: 'loading', text: 'Reading quota and usage…' });
     try {
       const data = await api(
         `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/usage?providerId=${encodeURIComponent(p.id)}${arg === 'refresh' ? '&refresh=1' : ''}`,
@@ -3943,7 +3959,7 @@ async function handleSlashCommand(raw) {
       renderUsagePill();
       replaceChatNote(id, { type: 'usage', data });
     } catch (err) {
-      replaceChatNote(id, { type: 'info', text: `Kunde inte läsa usage: ${err.message}` });
+      replaceChatNote(id, { type: 'info', text: `Could not read the usage: ${err.message}` });
     }
     return;
   }
@@ -3953,7 +3969,7 @@ async function handleSlashCommand(raw) {
       await loadModelsNote();
       return;
     }
-    const id = pushChatNote({ type: 'loading', text: 'Slår upp modell…' });
+    const id = pushChatNote({ type: 'loading', text: 'Looking up the model…' });
     try {
       const data = await api(
         `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/models?providerId=${encodeURIComponent(p.id)}`,
@@ -3969,19 +3985,19 @@ async function handleSlashCommand(raw) {
         else {
           pushChatNote({
             type: 'models',
-            data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? `${hits.length} modeller matchar "${arg}" — välj en.` : `Ingen modell matchade "${arg}".` },
+            data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? `${hits.length} models match "${arg}". Choose one.` : `No model matched "${arg}".` },
           });
           return;
         }
       }
       await setProviderModel(target.id);
     } catch (err) {
-      replaceChatNote(id, { type: 'info', text: `Kunde inte byta modell: ${err.message}` });
+      replaceChatNote(id, { type: 'info', text: `Could not switch model: ${err.message}` });
     }
     return;
   }
 
-  pushChatNote({ type: 'info', text: `Okänt kommando ${cmd}. Skriv /help för alla kommandon.` });
+  pushChatNote({ type: 'info', text: `Unknown command ${cmd}. Type /help for all commands.` });
 }
 
 function updateSlashHint() {
@@ -4129,7 +4145,7 @@ async function sendSlideChat() {
       );
       if (firstJump) state.activeSlideIndex = firstJump.slideIndex;
       renderSlideStudio();
-      toast(`AI gjorde ${res.slides_updated} ändring${res.slides_updated > 1 ? 'ar' : ''}`);
+      toast(`The AI made ${res.slides_updated} change${res.slides_updated > 1 ? 's' : ''}`);
     }
     renderDeckChat();
   } catch (err) {
@@ -4143,7 +4159,7 @@ async function sendSlideChat() {
     if (!$('slideAiPrompt').value) $('slideAiPrompt').value = message;
     state.deckChatMessages.push({
       role: 'error',
-      content: `Fel: ${err.message}`,
+      content: `Error: ${err.message}`,
       created_at: new Date().toISOString(),
     });
     renderDeckChat();
@@ -4166,7 +4182,7 @@ $('chatMediaFile').addEventListener('change', async (e) => {
     const asset = await uploadWorkspaceMediaFile(file);
     if (asset) {
       const box = $('slideAiPrompt');
-      const note = `Använd uppladdad bild "${asset.label}" (${asset.url}) `;
+      const note = `Use the uploaded image "${asset.label}" (${asset.url}) `;
       box.value = box.value ? `${box.value}\n${note}` : note;
       box.focus();
     }
@@ -4183,13 +4199,13 @@ $('slideAiPrompt').addEventListener('paste', async (e) => {
   e.preventDefault();
   const file = imgItem.getAsFile();
   if (!file) return;
-  const label = prompt('Namn på inklistrad skärmdump (t.ex. "Sidopanel bredvid SD+"):', 'Skärmdump');
+  const label = prompt('Name for the pasted screenshot (for example "Side panel"):', 'Screenshot');
   if (label === null) return;
   try {
-    const asset = await uploadWorkspaceMediaFile(file, label.trim() || 'Skärmdump');
+    const asset = await uploadWorkspaceMediaFile(file, label.trim() || 'Screenshot');
     if (asset) {
       const box = $('slideAiPrompt');
-      const note = `Lägg in skärmdumpen "${asset.label}" (${asset.url}) `;
+      const note = `Insert the screenshot "${asset.label}" (${asset.url}) `;
       box.value = box.value ? `${box.value}\n${note}` : note;
       box.focus();
     }
@@ -4218,7 +4234,7 @@ $('slideChatUndoBtn').addEventListener('click', async () => {
   if (idx !== -1) state.decks[idx] = deck;
   renderSlideStudio();
   renderDeckChat();
-  toast('Ångrade senaste AI-ändringen');
+  toast('Undid the latest AI change');
 });
 
 $('slideChatClearBtn').addEventListener('click', async () => {
@@ -4229,7 +4245,7 @@ $('slideChatClearBtn').addEventListener('click', async () => {
     renderDeckChat();
     return;
   }
-  if (!confirm('Rensa chatthistoriken för denna presentation?')) return;
+  if (!confirm('Clear the chat history for this presentation?')) return;
   await api(
     `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/decks/${encodeURIComponent(state.activeDeck.id)}/chat`,
     { method: 'DELETE' },

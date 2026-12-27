@@ -6,11 +6,18 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import { reverse } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { defaultBrand, nowIso, slugify } from './db.js';
 
-/** The caller's IP: the first X-Forwarded-For hop behind a trusted proxy, else the socket. */
+/**
+ * The caller's IP. Behind a trusted proxy it is the last X-Forwarded-For entry, the one our own
+ * proxy added: whatever stands before it is sent by the caller and can be made up. With more
+ * proxies in a row, TRUST_PROXY_HOPS says how many of the last entries are ours.
+ */
 export function clientIp(req, config) {
-  const fwd = config?.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
+  const hops = config?.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',').map((h) => h.trim()).filter(Boolean) : [];
+  const candidate = hops[Math.max(0, hops.length - (config?.trustProxyHops || 1))] || '';
+  const fwd = isIP(candidate) ? candidate : '';
   return (fwd || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
 }
 

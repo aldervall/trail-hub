@@ -1,3 +1,4 @@
+import { esc } from './esc.js';
 import { MemoryGraphView, modelName } from './graph.js?v=20261227a';
 import { retryDelay } from './retry.js?v=20261227a';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
@@ -37,14 +38,6 @@ try {
 }
 
 const $ = (id) => document.getElementById(id);
-
-function esc(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function toolLabel(ev) {
   if (ev.tool === 'check_diff' && Number(ev.meta?.conflicts || 0) > 0) return 'CONFLICT';

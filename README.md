@@ -137,8 +137,8 @@ or both:
   `docker compose up -d --force-recreate trail-hub` (a plain restart keeps the old
   values). It is the only built-in chat server; self-hosted servers join it only
   when `LOCAL_LLM_PRIMARY_URL` / `LOCAL_LLM_PEER_URLS` are set. Each has its own
-  Stop/Start button in **Local AI**.
-- **Slide studio**: **+ AI Key** → **Aldervall AI Gateway**, and paste the key.
+  Stop/Start button in **AI-vall**.
+- **Slide studio**: **AI providers → Add AI provider** → **Aldervall AI Gateway**, and paste the key.
 
 The default model id is `qwen4-35b-a3b-balanced`. If the gateway lists another id at `/v1/models`,
 set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
@@ -146,13 +146,19 @@ set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
 ### Claude Code Setup Token inside the app
 
 Admins can also power Trail Hub's AI gateway directly with a Claude subscription
-— no `.env` edit or container restart needed:
+— no `.env` edit or container restart needed.
+
+**Only for a hub you use alone.** Anthropic does not allow one person's
+subscription to serve other people ([rules](https://code.claude.com/docs/en/legal-and-compliance)).
+For a team, add an Anthropic API key under **AI providers** for the slides, and
+run the background AI on your own server or gateway.
+
 
 1. On a machine signed in to Claude Code, run `claude setup-token` and copy the
    token (`sk-ant-oat01-...`).
-2. In Trail Hub, open **AI providers → AI Gateway — Claude Code Setup Token**.
+2. In Trail Hub, open **AI providers → Claude Code for the whole hub**.
 3. Paste the token, pick a model (`sonnet`, `haiku`, or `opus`), leave **Use
-   Claude Code in the AI gateway** checked, and click **Save Setup Token**.
+   it for AI-vall** checked, and click **Save Setup Token**.
 4. Click **Test Connection** to run a quick `claude -p` check.
 
 The token is encrypted at rest with AES-256-GCM in SQLite and immediately powers
