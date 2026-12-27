@@ -169,7 +169,7 @@ export function loadConfig(env = process.env) {
   // Web search for the local AI through a SearXNG instance. Off when no URL is set.
   const web = {
     searchUrl: trimUrl(env.WEB_SEARCH_URL || ''),
-    engines: String(env.WEB_SEARCH_ENGINES || 'duckduckgo,bing,stackoverflow,github,mdn')
+    engines: String(env.WEB_SEARCH_ENGINES || 'yahoo,mojeek,mdn,stackoverflow,github')
       .split(/[\s,]+/)
       .filter(Boolean)
       .join(','),
