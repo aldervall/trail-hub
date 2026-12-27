@@ -91,6 +91,29 @@ export function maskApiKey(key) {
   return `${s.slice(0, 6)}•••${s.slice(-4)}`;
 }
 
+export const HUB_CLAUDE_PROVIDER_ID = 'hub-claude-code';
+
+export function getHubClaudeSlideProvider(config, { teamId = null, isDefault = false } = {}) {
+  const slides = config?.ai?.localChat?.claudeSlides;
+  if (!slides?.token) return null;
+  return {
+    id: HUB_CLAUDE_PROVIDER_ID,
+    team_id: teamId,
+    workspace_id: null,
+    name: 'Claude Code (hub setup-token)',
+    provider_type: 'claude-code',
+    base_url: 'local',
+    model: slides.model || 'sonnet',
+    api_key_enc: '',
+    api_key_hint: slides.tokenHint || '',
+    has_api_key: true,
+    is_default: Boolean(isDefault),
+    is_hub_managed: true,
+    created_at: slides.updatedAt || '',
+    updated_at: slides.updatedAt || '',
+  };
+}
+
 function serializeProvider(row) {
   if (!row) return null;
   return {
@@ -101,15 +124,16 @@ function serializeProvider(row) {
     provider_type: row.provider_type,
     base_url: row.base_url,
     model: row.model,
-    has_api_key: Boolean(row.api_key_enc),
+    has_api_key: Boolean(row.api_key_enc || row.has_api_key),
     api_key_hint: row.api_key_hint || '',
     is_default: Boolean(row.is_default),
+    is_hub_managed: Boolean(row.is_hub_managed),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
 }
 
-export function listAiProviders(db, { teamId, workspaceId = null }) {
+export function listAiProviders(db, { teamId, workspaceId = null, config = null }) {
   const rows = db
     .prepare(
       `SELECT * FROM ai_providers
@@ -117,7 +141,10 @@ export function listAiProviders(db, { teamId, workspaceId = null }) {
        ORDER BY (workspace_id IS NOT NULL) DESC, is_default DESC, updated_at DESC`,
     )
     .all(teamId, workspaceId || '');
-  return rows.map(serializeProvider);
+  const list = rows.map(serializeProvider);
+  const hub = getHubClaudeSlideProvider(config, { teamId, isDefault: rows.length === 0 });
+  if (hub) list.push(serializeProvider(hub));
+  return list;
 }
 
 const SETUP_TOKEN_WRONG_PROVIDER =
@@ -483,8 +510,8 @@ export async function fetchProviderQuota(provider, apiKey, fetchImpl = fetch, { 
   }
 }
 
-export function getProviderForUser(db, workspace, providerId = null) {
-  return getRawProvider(db, workspace.team_id, workspace.id, providerId);
+export function getProviderForUser(db, workspace, providerId = null, config = null) {
+  return getRawProvider(db, workspace.team_id, workspace.id, providerId, config);
 }
 
 export function providerSecret(provider, config) {
@@ -496,7 +523,7 @@ function providerKey(provider, config) {
   const own = providerSecret(provider, config);
   if (own || !isLocalClaude(provider)) return own;
   const chat = config?.ai?.localChat;
-  return chat?.claude?.token || chat?.claudeSavedToken || chat?.claudeEnvToken || '';
+  return chat?.claudeSlides?.token || chat?.claude?.token || chat?.claudeSavedToken || chat?.claudeEnvToken || '';
 }
 
 /**
@@ -507,7 +534,7 @@ export async function testAiProvider(db, config, { workspace, id = '', payload =
   let row;
   let key;
   if (id) {
-    row = getRawProvider(db, workspace.team_id, workspace.id, id);
+    row = getRawProvider(db, workspace.team_id, workspace.id, id, config);
     if (!row) throw Object.assign(new Error('AI provider not found'), { status: 404 });
     key = providerKey(row, config);
   } else {
@@ -526,7 +553,12 @@ export async function testAiProvider(db, config, { workspace, id = '', payload =
     const reply = await callAiModel(
       row,
       key,
-      { systemPrompt: 'This is a connection test. Reply with JSON only.', userPrompt: 'Reply with {"ok":true}', timeoutMs: 45_000 },
+      {
+        systemPrompt: 'This is a connection test. Reply with JSON only.',
+        userPrompt: 'Reply with {"ok":true}',
+        timeoutMs: 45_000,
+        claudeRunner: config?.ai?.localChat?.claudeRunner || runLocalClaude,
+      },
       fetchImpl,
     );
     if (!String(reply || '').trim()) throw new Error('It answered, but the reply was empty. Check the model ID.');
@@ -546,7 +578,10 @@ function decorateQuotaError(err) {
   return err;
 }
 
-function getRawProvider(db, teamId, workspaceId, providerId = null) {
+function getRawProvider(db, teamId, workspaceId, providerId = null, config = null) {
+  if (providerId === HUB_CLAUDE_PROVIDER_ID) {
+    return getHubClaudeSlideProvider(config, { teamId });
+  }
   if (providerId) {
     return (
       db
@@ -564,7 +599,9 @@ function getRawProvider(db, teamId, workspaceId, providerId = null) {
          ORDER BY (workspace_id = ?) DESC, is_default DESC, updated_at DESC
          LIMIT 1`,
       )
-      .get(teamId, workspaceId || '', workspaceId || '') || null
+      .get(teamId, workspaceId || '', workspaceId || '') ||
+    getHubClaudeSlideProvider(config, { teamId, isDefault: true }) ||
+    null
   );
 }
 
@@ -612,13 +649,14 @@ export async function callAiModel(
 
   try {
     if (isLocalClaude(providerRow)) {
-      return await claudeRunner({
+      const out = await claudeRunner({
         systemPrompt,
         prompt: flattenTurns(turns),
         model,
         token: apiKey,
         timeoutMs,
       });
+      return typeof out === 'string' ? out : String(out?.result || '');
     }
 
     if (type === 'anthropic') {
@@ -741,7 +779,7 @@ export async function iterateDeckWithAi(
   const deck = getDeck(db, workspace.id, deckIdOrSlug);
   if (!deck) throw new Error('Deck not found');
 
-  const provider = getRawProvider(db, workspace.team_id, workspace.id, providerId);
+  const provider = getRawProvider(db, workspace.team_id, workspace.id, providerId, config);
   if (!provider) {
     throw new Error('No AI provider configured yet. Add an API key (Claude, Gemini, OpenAI, or local GPUStack/Ollama) first.');
   }
@@ -820,7 +858,7 @@ Strictly obey the project's brand voice, off-brand rules, and always-follow guar
     rawText = await callAiModel(
       provider,
       apiKey,
-      { systemPrompt, userPrompt: iterUserPrompt },
+      { systemPrompt, userPrompt: iterUserPrompt, claudeRunner: config?.ai?.localChat?.claudeRunner || runLocalClaude },
       fetchImpl,
     );
   } catch (err) {
@@ -1002,7 +1040,7 @@ export async function chatWithDeckAi(
   const deck = getDeck(db, workspace.id, deckIdOrSlug);
   if (!deck) throw new Error('Deck not found');
 
-  const provider = getRawProvider(db, workspace.team_id, workspace.id, providerId);
+  const provider = getRawProvider(db, workspace.team_id, workspace.id, providerId, config);
   if (!provider) {
     throw new Error(
       'No AI provider configured yet. Click "+ Key" to add Claude, Gemini, OpenAI, or Antigravity CLI.',
@@ -1078,7 +1116,12 @@ ${JSON.stringify({
   const chatStarted = Date.now();
   let rawText;
   try {
-    rawText = await callAiModel(provider, apiKey, { systemPrompt, messages }, fetchImpl);
+    rawText = await callAiModel(
+      provider,
+      apiKey,
+      { systemPrompt, messages, claudeRunner: config?.ai?.localChat?.claudeRunner || runLocalClaude },
+      fetchImpl,
+    );
   } catch (err) {
     recordAiUsage(db, {
       workspaceId: workspace.id,

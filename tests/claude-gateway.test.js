@@ -492,6 +492,7 @@ process.stdin.on('end', () => {
       assert.equal(app.config.ai.localChat.claude.token, secret);
       assert.equal(getClaudeGatewayStatus(app.db, app.config, user).enabled, true);
       // Verify iterateDeckWithAi invokes runLocalClaude using fallback token via fake CLAUDE_BIN
+      app.config.ai.localChat.claudeRunner = null;
       const binDir = mkdtempSync(join(tmpdir(), 'trail-slide-claude-'));
       const fakeBin = join(binDir, 'claude');
       writeFileSync(
@@ -540,32 +541,32 @@ process.stdin.on('end', () => {
         body: JSON.stringify({
           token: secret,
           model: 'sonnet',
-          functions: { memory: true, github: true, gateway: false },
+          functions: { memory: true, github: true, gateway: false, slides: true },
         }),
       });
       assert.equal(putRes.status, 200);
       const putJson = await putRes.json();
-      assert.deepEqual(putJson.claude.functions, { memory: true, github: true, gateway: false });
+      assert.deepEqual(putJson.claude.functions, { memory: true, github: true, gateway: false, slides: true });
       assert.equal(putJson.claude.enabled, true);
 
       const statusRes = await fetch(`${base}/api/v1/workspaces/${slug}/curation/status`, {
         headers: { cookie: adminCookie },
       });
       const statusJson = await statusRes.json();
-      assert.deepEqual(statusJson.chat.claude.functions, { memory: true, github: true, gateway: false });
+      assert.deepEqual(statusJson.chat.claude.functions, { memory: true, github: true, gateway: false, slides: true });
       assert.equal(statusJson.chat.claude.enabled, true);
 
       // Simulate restart and verify DB persisted the toggles
       const reloaded = loadConfig({ DATA_DIR: dir });
       reloaded.sessionSecret = app.config.sessionSecret;
       loadClaudeGateway(app.db, reloaded);
-      assert.deepEqual(reloaded.ai.localChat.claude.functions, { memory: true, github: true, gateway: false });
+      assert.deepEqual(reloaded.ai.localChat.claude.functions, { memory: true, github: true, gateway: false, slides: true });
 
       // Turning all functions off pauses Claude Code cleanly
       const pauseRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json', cookie: adminCookie },
-        body: JSON.stringify({ functions: { memory: false, github: false, gateway: false } }),
+        body: JSON.stringify({ functions: { memory: false, github: false, gateway: false, slides: false } }),
       });
       assert.equal(pauseRes.status, 200);
       const pauseJson = await pauseRes.json();
@@ -780,6 +781,196 @@ process.stdin.on('end', () => {
       assert.match(appJs, /claudeFnMemoryChk/);
       assert.match(appJs, /claudeFnGithubChk/);
       assert.match(appJs, /claudeFnGatewayChk/);
+      assert.match(appJs, /claudeFnSlidesChk/);
+    });
+
+    it('exposes the hub setup-token automatically in Slide Studio across teams with zero ai_providers rows', async () => {
+      const secret = 'sk-ant-oat01-slides-hub-auto-9999';
+      const prevBehavior = runnerBehavior;
+      app.db.prepare('DELETE FROM ai_providers').run();
+      try {
+        runnerBehavior = async (opts) => {
+          if (/connection test/i.test(opts.systemPrompt || '')) {
+            return '{"ok":true}';
+          }
+          if (/chatting live/i.test(opts.systemPrompt || '')) {
+            return JSON.stringify({
+              thinking: 'Updated cover via hub setup token.',
+              reply: 'Uppdaterade presentationen via hubbens Claude Code.',
+              changes: ['Uppdaterade titeln'],
+              slide_updates: [{ index: 0, slide: { layout: 'cover', title: 'Chatted via Hub' } }],
+            });
+          }
+          return JSON.stringify({
+            summary: 'Iterated via hub setup token',
+            slides: [{ layout: 'cover', title: 'Iterated via Hub' }],
+          });
+        };
+
+        // Enable hub Claude Code setup token (defaults all 4 functions including slides to true)
+        const putRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ token: secret, model: 'sonnet' }),
+        });
+        assert.equal(putRes.status, 200);
+        const putJson = await putRes.json();
+        assert.equal(putJson.claude.functions.slides, true);
+
+        // Create a second team and workspace with zero ai_providers rows
+        const teamRes = await fetch(`${base}/api/v1/teams`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ name: 'Second Team' }),
+        });
+        assert.equal(teamRes.status, 201);
+        const team2 = (await teamRes.json()).team;
+        const ws2Res = await fetch(`${base}/api/v1/workspaces`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ team_id: team2.id, name: 'Second WS' }),
+        });
+        assert.equal(ws2Res.status, 201);
+        const ws2 = (await ws2Res.json()).workspace;
+
+        // Both workspaces automatically see hub-claude-code as default without leaking raw token
+        for (const wsSlug of [slug, ws2.slug]) {
+          const provRes = await fetch(`${base}/api/v1/workspaces/${wsSlug}/ai/providers`, {
+            headers: { cookie: adminCookie },
+          });
+          assert.equal(provRes.status, 200);
+          const provText = await provRes.text();
+          assert.ok(!provText.includes(secret), 'must never leak raw token');
+          const { providers } = JSON.parse(provText);
+          assert.equal(providers.length, 1);
+          assert.equal(providers[0].id, 'hub-claude-code');
+          assert.equal(providers[0].is_hub_managed, true);
+          assert.equal(providers[0].is_default, true);
+          assert.equal(providers[0].has_api_key, true);
+          assert.equal(providers[0].model, 'sonnet');
+        }
+
+        // Test, models, usage, chat, and iterate all work on ws2 with zero ai_providers rows
+        const testRes = await fetch(`${base}/api/v1/workspaces/${ws2.slug}/ai/providers/test`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ id: 'hub-claude-code' }),
+        });
+        assert.equal(testRes.status, 200);
+        const testJson = await testRes.json();
+        assert.equal(testJson.ok, true);
+        assert.equal(calls.at(-1).token, secret);
+
+        const modelsRes = await fetch(`${base}/api/v1/workspaces/${ws2.slug}/ai/models`, {
+          headers: { cookie: adminCookie },
+        });
+        assert.equal(modelsRes.status, 200);
+        const modelsJson = await modelsRes.json();
+        assert.equal(modelsJson.provider.id, 'hub-claude-code');
+        assert.equal(modelsJson.current, 'sonnet');
+        assert.ok(modelsJson.models.some((m) => m.id === 'opus'));
+
+        const deckRes = await fetch(`${base}/api/v1/workspaces/${ws2.slug}/decks`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ title: 'Hub Deck', slides: [{ layout: 'cover', title: 'Start' }] }),
+        });
+        assert.equal(deckRes.status, 201);
+        const deckId = (await deckRes.json()).deck.id;
+
+        const chatRes = await fetch(`${base}/api/v1/workspaces/${ws2.slug}/decks/${deckId}/chat`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ message: 'Byt rubriken' }),
+        });
+        assert.equal(chatRes.status, 200);
+        const chatJson = await chatRes.json();
+        assert.equal(chatJson.provider.id, 'hub-claude-code');
+        assert.equal(chatJson.deck.slides[0].title, 'Chatted via Hub');
+        assert.equal(calls.at(-1).token, secret);
+
+        const iterRes = await fetch(`${base}/api/v1/workspaces/${ws2.slug}/decks/${deckId}/ai-iterate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ instruction: 'Polish it' }),
+        });
+        assert.equal(iterRes.status, 200);
+        const iterJson = await iterRes.json();
+        assert.equal(iterJson.provider.id, 'hub-claude-code');
+        assert.equal(iterJson.deck.slides[0].title, 'Iterated via Hub');
+        assert.equal(calls.at(-1).token, secret);
+
+        const usageRes = await fetch(`${base}/api/v1/workspaces/${ws2.slug}/ai/usage`, {
+          headers: { cookie: adminCookie },
+        });
+        assert.equal(usageRes.status, 200);
+        const usageJson = await usageRes.json();
+        assert.equal(usageJson.provider.id, 'hub-claude-code');
+        assert.equal(usageJson.local.last_24h.calls, 2);
+
+        // PATCH model works for admin, returns 403 for member, rejects non-model keys, DELETE returns 400
+        const memberPatch = await fetch(`${base}/api/v1/workspaces/${slug}/ai/providers/hub-claude-code`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json', cookie: memberCookie },
+          body: JSON.stringify({ model: 'opus' }),
+        });
+        assert.equal(memberPatch.status, 403);
+
+        const badPatch = await fetch(`${base}/api/v1/workspaces/${slug}/ai/providers/hub-claude-code`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ name: 'Rename' }),
+        });
+        assert.equal(badPatch.status, 400);
+
+        const adminPatch = await fetch(`${base}/api/v1/workspaces/${slug}/ai/providers/hub-claude-code`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ model: 'opus' }),
+        });
+        assert.equal(adminPatch.status, 200);
+        assert.equal((await adminPatch.json()).provider.model, 'opus');
+        assert.equal(app.config.ai.localChat.claudeSlides.model, 'opus');
+
+        const delHub = await fetch(`${base}/api/v1/workspaces/${slug}/ai/providers/hub-claude-code`, {
+          method: 'DELETE',
+          headers: { cookie: adminCookie },
+        });
+        assert.equal(delHub.status, 400);
+
+        // slides-only mode keeps localTargets empty while Slide Studio still works
+        const slidesOnlyRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ functions: { memory: false, github: false, gateway: false, slides: true } }),
+        });
+        assert.equal(slidesOnlyRes.status, 200);
+        assert.equal((await slidesOnlyRes.json()).claude.enabled, true);
+        assert.deepEqual(localTargets(app.config), []);
+        assert.equal((await (await fetch(`${base}/api/v1/workspaces/${ws2.slug}/ai/providers`, { headers: { cookie: adminCookie } })).json()).providers.length, 1);
+
+        // Restart simulation restores use_slides and claudeSlides
+        const restarted = loadConfig({ DATA_DIR: dir });
+        restarted.sessionSecret = app.config.sessionSecret;
+        loadClaudeGateway(app.db, restarted);
+        assert.equal(restarted.ai.localChat.claude, null);
+        assert.equal(restarted.ai.localChat.claudeSlides.model, 'opus');
+        assert.equal(restarted.ai.localChat.claudeSlides.token, secret);
+
+        // Disabling slides hides hub-claude-code from Slide Studio while keeping pool targets active
+        const noSlidesRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ functions: { memory: true, github: true, gateway: true, slides: false } }),
+        });
+        assert.equal(noSlidesRes.status, 200);
+        assert.equal(localTargets(app.config).length, 1);
+        const hiddenProv = await (await fetch(`${base}/api/v1/workspaces/${ws2.slug}/ai/providers`, { headers: { cookie: adminCookie } })).json();
+        assert.equal(hiddenProv.providers.length, 0);
+      } finally {
+        runnerBehavior = prevBehavior;
+        await fetch(`${base}/api/v1/ai-gateway/claude`, { method: 'DELETE', headers: { cookie: adminCookie } });
+      }
     });
 
     it('uses the app-saved setup token for /api/llm/v1 when HUB_LLM_BACKEND=claude', async () => {

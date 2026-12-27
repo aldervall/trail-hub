@@ -540,6 +540,7 @@ export function openDatabase(dbPath) {
       use_memory INTEGER NOT NULL DEFAULT 1,
       use_github INTEGER NOT NULL DEFAULT 1,
       use_gateway INTEGER NOT NULL DEFAULT 1,
+      use_slides INTEGER NOT NULL DEFAULT 1,
       updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       updated_at TEXT NOT NULL
     );
@@ -592,6 +593,9 @@ export function openDatabase(dbPath) {
   }
   if (!claudeCols.has('use_gateway')) {
     db.exec('ALTER TABLE local_ai_claude ADD COLUMN use_gateway INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!claudeCols.has('use_slides')) {
+    db.exec('ALTER TABLE local_ai_claude ADD COLUMN use_slides INTEGER NOT NULL DEFAULT 1;');
   }
 
   if (foldRepos) foldProjectRepos(db);

@@ -69,6 +69,7 @@ import {
 } from './slides.js';
 import { downloadLogoToUploads, fetchBrandFromWebsite } from './brand-fetch.js';
 import {
+  HUB_CLAUDE_PROVIDER_ID,
   PROVIDER_PRESETS,
   buildCliHandoffPrompt,
   chatWithDeckAi,
@@ -77,6 +78,7 @@ import {
   deleteAiProvider,
   fetchProviderModels,
   fetchProviderQuota,
+  getHubClaudeSlideProvider,
   getLocalUsage,
   getProviderForUser,
   iterateDeckWithAi,
@@ -1403,7 +1405,7 @@ export async function handleApiRequest(
 
       // AI Providers (Bring-Your-Own API Keys: Anthropic, Gemini, OpenAI, GPUStack/Ollama)
       if (sub === '/ai/providers' && method === 'GET') {
-        const providers = listAiProviders(db, { teamId: ws.team_id, workspaceId: ws.id });
+        const providers = listAiProviders(db, { teamId: ws.team_id, workspaceId: ws.id, config });
         return sendJson(res, 200, { providers, presets: PROVIDER_PRESETS, can_manage: canManage(db, user, wsRow) });
       }
 
@@ -1431,6 +1433,26 @@ export async function handleApiRequest(
         const pid = decodeURIComponent(aiProvMatch[1]);
         const manage = canManage(db, user, wsRow);
         const denied = { error: 'Only an admin or team owner can change or remove an AI provider' };
+        if (pid === HUB_CLAUDE_PROVIDER_ID) {
+          const hubMsg = { error: 'Manage the hub Claude Code setup token under "Claude Code for the whole hub"' };
+          if (method === 'DELETE') return sendJson(res, 400, hubMsg);
+          if (method === 'PATCH' || method === 'PUT') {
+            const body = await readJsonBody(req, config.maxBodyBytes);
+            if (Object.keys(body).some((key) => key !== 'model')) return sendJson(res, 400, hubMsg);
+            if (user.role !== 'admin') {
+              return sendJson(res, 403, { error: 'Only an admin can change the hub-wide Claude Code model' });
+            }
+            if (!getHubClaudeSlideProvider(config, { teamId: ws.team_id })) {
+              return sendJson(res, 404, { error: 'AI provider not found' });
+            }
+            try {
+              saveClaudeGateway(db, config, { model: body.model }, user);
+            } catch (err) {
+              return sendJson(res, err.status || 400, { error: err.message });
+            }
+            return sendJson(res, 200, { provider: getHubClaudeSlideProvider(config, { teamId: ws.team_id }) });
+          }
+        }
         if (method === 'PATCH' || method === 'PUT') {
           const body = await readJsonBody(req, config.maxBodyBytes);
           // Members may still pick another model (/model in the slide chat).
@@ -1471,7 +1493,7 @@ export async function handleApiRequest(
 
       // `/model` — models the provider offers (for the CLI bridge this is `agy models`)
       if (sub === '/ai/models' && method === 'GET') {
-        const provider = getProviderForUser(db, ws, url.searchParams.get('providerId') || null);
+        const provider = getProviderForUser(db, ws, url.searchParams.get('providerId') || null, config);
         if (!provider) return sendJson(res, 404, { error: 'No AI provider configured' });
         try {
           const models = await fetchProviderModels(provider, providerSecret(provider, config), fetchImpl);
@@ -1492,7 +1514,7 @@ export async function handleApiRequest(
 
       // `/usage` — live quota (agy only) plus what this workspace has used through Trail Hub
       if (sub === '/ai/usage' && method === 'GET') {
-        const provider = getProviderForUser(db, ws, url.searchParams.get('providerId') || null);
+        const provider = getProviderForUser(db, ws, url.searchParams.get('providerId') || null, config);
         const local = getLocalUsage(db, ws.id);
         if (!provider) return sendJson(res, 200, { provider: null, quota: null, local });
         let quota = null;

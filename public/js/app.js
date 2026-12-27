@@ -1,5 +1,5 @@
 import { esc } from './esc.js';
-import { MemoryGraphView } from './graph.js?v=20261227e';
+import { MemoryGraphView } from './graph.js?v=20261228a';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -2844,11 +2844,12 @@ function renderClaudeGateway() {
         { id: 'haiku', label: 'Claude Haiku' },
         { id: 'opus', label: 'Claude Opus' },
       ];
-  const fns = c.functions || { memory: true, github: true, gateway: true };
+  const fns = c.functions || { memory: true, github: true, gateway: true, slides: true };
   const activeFnLabels = [
     fns.memory ? 'Memory improver' : '',
     fns.github ? 'GitHub issues & reviews' : '',
     fns.gateway ? 'AI Gateway' : '',
+    fns.slides ? 'Slide Studio' : '',
   ].filter(Boolean);
   const fnBadges = activeFnLabels.length
     ? activeFnLabels.map((label) => `<span class="pill ${c.enabled ? 'skill' : ''}">${esc(label)}</span>`).join(' ')
@@ -2875,6 +2876,7 @@ function renderClaudeGateway() {
   const memChecked = fns.memory ? 'checked' : '';
   const ghChecked = fns.github ? 'checked' : '';
   const gwChecked = fns.gateway ? 'checked' : '';
+  const slidesChecked = fns.slides !== false ? 'checked' : '';
 
   box.innerHTML = `${statusRow}
     <div class="row between gap-xs">
@@ -2905,6 +2907,10 @@ function renderClaudeGateway() {
         <label class="toggle-chip" style="width:fit-content">
           <input type="checkbox" name="use_gateway" id="claudeFnGatewayChk" ${gwChecked} />
           <span><b>AI Gateway (<code>/api/llm/v1</code>)</b> — serve <code>trail build --deep</code> and gateway API calls</span>
+        </label>
+        <label class="toggle-chip" style="width:fit-content">
+          <input type="checkbox" name="use_slides" id="claudeFnSlidesChk" ${slidesChecked} />
+          <span><b>Slide Studio</b> — power slide chat and AI deck iteration across all workspaces automatically</span>
         </label>
       </div>
       <div class="row gap-xs" style="flex-wrap:wrap">
@@ -2940,14 +2946,16 @@ function renderClaudeGateway() {
       memory: box.querySelector('#claudeFnMemoryChk').checked,
       github: box.querySelector('#claudeFnGithubChk').checked,
       gateway: box.querySelector('#claudeFnGatewayChk').checked,
+      slides: box.querySelector('#claudeFnSlidesChk').checked,
     };
-    const enabled = functions.memory || functions.github || functions.gateway;
+    const enabled = functions.memory || functions.github || functions.gateway || functions.slides;
     try {
       const payload = { model, enabled, functions };
       if (token) payload.token = token;
       const { claude } = await api('/api/v1/ai-gateway/claude', { method: 'PUT', body: payload });
       state.claudeGateway = claude;
       renderClaudeGateway();
+      loadAiProviders();
       refreshAiSwitch(true);
       toast(claude.enabled ? 'Claude Code setup token active' : 'Claude Code settings saved (paused)');
     } catch (err) {
@@ -2982,6 +2990,7 @@ function renderClaudeGateway() {
       const { claude } = await api('/api/v1/ai-gateway/claude', { method: 'DELETE' });
       state.claudeGateway = claude;
       renderClaudeGateway();
+      loadAiProviders();
       refreshAiSwitch(true);
       toast('Claude Code setup token removed');
     } catch (err) {
@@ -3027,11 +3036,11 @@ function renderAiProviderControls() {
             (p) => `<div class="token-row">
               <div>
                 <b>${esc(p.name)}</b>
-                <span class="pill ${p.workspace_id ? 'workspace' : 'learning'}">${p.workspace_id ? 'This project' : 'Team shared'}</span>
+                <span class="pill ${p.is_hub_managed ? 'workspace' : p.workspace_id ? 'workspace' : 'learning'}">${p.is_hub_managed ? 'Hub setup-token' : p.workspace_id ? 'This project' : 'Team shared'}</span>
                 ${p.is_default ? '<span class="pill skill">Default</span>' : ''}
                 <div class="muted xs">${esc(p.provider_type)} · <code>${esc(p.model)}</code> · ${esc(p.base_url)}${p.api_key_hint ? ` · key <code>${esc(p.api_key_hint)}</code>` : ' · no key'}</div>
               </div>
-              ${state.aiCanManage ? `<div class="row gap-xs"><button class="btn ghost xs" data-test-ai="${esc(p.id)}">Test</button><button class="btn danger xs" data-del-ai="${esc(p.id)}">Remove</button></div>` : ''}
+              ${state.aiCanManage ? `<div class="row gap-xs"><button class="btn ghost xs" data-test-ai="${esc(p.id)}">Test</button>${p.is_hub_managed ? '' : `<button class="btn danger xs" data-del-ai="${esc(p.id)}">Remove</button>`}</div>` : ''}
             </div>`,
           )
           .join('')
@@ -3927,6 +3936,7 @@ async function setProviderModel(modelId) {
     renderAiProviderControls();
     $('slideAiProviderSelect').value = keep;
     renderModelPill();
+    if (p.is_hub_managed) loadClaudeGateway();
     pushChatNote({ type: 'info', text: `Switched model to ${modelId} (${p.name}). The next message uses it.` });
     refreshQuotaPill();
   } catch (err) {
