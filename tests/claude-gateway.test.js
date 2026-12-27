@@ -1,0 +1,603 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApp } from '../src/server.js';
+import { loadConfig } from '../src/config.js';
+import { openDatabase } from '../src/db.js';
+import { runLocalClaude, createAiProvider, iterateDeckWithAi } from '../src/ai.js';
+import { callLocalChat, localTargets, setTargetEnabled } from '../src/local-llm.js';
+import { loadLocalAiSwitches, saveLocalAiSwitch } from '../src/local-ai-switches.js';
+import {
+  clearClaudeGateway,
+  getClaudeGatewayStatus,
+  loadClaudeGateway,
+  saveClaudeGateway,
+} from '../src/local-ai-claude.js';
+import { runToolAgent } from '../src/tool-agent.js';
+import { createDeck } from '../src/slides.js';
+
+describe('Claude Code setup-token in the AI gateway', () => {
+  it('stores the token encrypted at rest, restores on reload, and preserves kill switches', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'trail-claude-gw-'));
+    const rawToken = 'sk-ant-oat01-super-secret-token-value-1234';
+    try {
+      const config = loadConfig({ DATA_DIR: dir });
+      config.sessionSecret = 'test-session-secret-0123456789abcdef';
+      const db = openDatabase(config.dbPath);
+
+      assert.deepEqual(localTargets(config), []);
+      const saved = saveClaudeGateway(db, config, { token: rawToken, model: 'opus', enabled: true }, null);
+      assert.equal(saved.configured, true);
+      assert.equal(saved.enabled, true);
+      assert.equal(saved.model, 'opus');
+      assert.equal(saved.source, 'app');
+      assert.ok(!JSON.stringify(saved).includes(rawToken));
+      assert.ok(!JSON.stringify(localTargets(config)).includes(rawToken));
+
+      // Verify SQLite holds encrypted ciphertext, never raw token.
+      const row = db.prepare("SELECT * FROM local_ai_claude WHERE id = 'default'").get();
+      assert.ok(row.token_enc.startsWith('v1:'));
+      assert.ok(!row.token_enc.includes(rawToken));
+      assert.ok(!row.token_hint.includes(rawToken));
+
+      // Flip kill switch off for claude-code and simulate a restart.
+      saveLocalAiSwitch(db, config, 'claude-code', false, null);
+
+      const restarted = loadConfig({ DATA_DIR: dir });
+      restarted.sessionSecret = config.sessionSecret;
+      assert.deepEqual(localTargets(restarted), []);
+      loadClaudeGateway(db, restarted);
+      assert.equal(localTargets(restarted).length, 1);
+      assert.equal(localTargets(restarted)[0].id, 'claude-code');
+      assert.equal(localTargets(restarted)[0].model, 'opus');
+      loadLocalAiSwitches(db, restarted);
+      assert.equal(localTargets(restarted)[0].enabled, false);
+
+      // Clearing removes DB row, switch row, and pool target.
+      const cleared = clearClaudeGateway(db, restarted, null);
+      assert.equal(cleared.configured, false);
+      assert.equal(cleared.enabled, false);
+      assert.deepEqual(localTargets(restarted), []);
+      assert.equal(db.prepare("SELECT * FROM local_ai_claude WHERE id = 'default'").get(), undefined);
+      assert.equal(db.prepare("SELECT * FROM local_ai_switches WHERE target_id = 'claude-code'").get(), undefined);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps env token out of the pool unless LOCAL_LLM_CLAUDE_ENABLED=1', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'trail-claude-env-'));
+    try {
+      const offCfg = loadConfig({ DATA_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-env' });
+      assert.deepEqual(localTargets(offCfg), []);
+      const onCfg = loadConfig({
+        DATA_DIR: dir,
+        CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-env',
+        LOCAL_LLM_CLAUDE_ENABLED: '1',
+        LOCAL_LLM_CLAUDE_MODEL: 'haiku',
+      });
+      assert.deepEqual(localTargets(onCfg).map((t) => [t.id, t.model]), [['claude-code', 'haiku']]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears ANTHROPIC_API_KEY when an explicit setup token is passed and honors AbortSignal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'trail-claude-bin-'));
+    const bin = join(dir, 'claude');
+    writeFileSync(
+      bin,
+      `#!/usr/bin/env node
+if (process.argv.includes('--system-prompt') && process.argv[process.argv.indexOf('--system-prompt') + 1] === 'hang') {
+  setTimeout(() => process.stdout.write(JSON.stringify({ result: 'too late', is_error: false })), 5000);
+  return;
+}
+process.stdin.on('data', () => {});
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({
+    is_error: false,
+    result: JSON.stringify({
+      oauth: process.env.CLAUDE_CODE_OAUTH_TOKEN || null,
+      apiKey: process.env.ANTHROPIC_API_KEY || null,
+    }),
+  }));
+});
+`,
+    );
+    chmodSync(bin, 0o755);
+
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-api-stale-key';
+    try {
+      const res = await runLocalClaude({
+        systemPrompt: 'check env',
+        prompt: 'hi',
+        model: 'sonnet',
+        token: 'sk-ant-oat01-override',
+        timeoutMs: 10_000,
+        bin,
+        json: true,
+      });
+      const seen = JSON.parse(res.result);
+      assert.equal(seen.oauth, 'sk-ant-oat01-override');
+      assert.equal(seen.apiKey, null);
+
+      const controller = new AbortController();
+      const pending = runLocalClaude({
+        systemPrompt: 'hang',
+        prompt: 'hi',
+        model: 'sonnet',
+        token: 'sk-ant-oat01-override',
+        timeoutMs: 10_000,
+        bin,
+        json: true,
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 60);
+      await assert.rejects(pending, (err) => err.name === 'AbortError');
+    } finally {
+      if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedKey;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports structured JSON, tool-calling loops, failover, and kill-switch abort in callLocalChat', async () => {
+    const config = {
+      ai: {
+        localChat: {
+          primary: null,
+          peers: [],
+          gateway: null,
+          claude: { kind: 'claude-code', baseUrl: 'claude-code (local)', model: 'sonnet', token: 'tok-123' },
+          timeoutMs: 10_000,
+        },
+      },
+    };
+
+    // Structured JSON (curation contract)
+    const structured = await callLocalChat({
+      systemPrompt: 'curate',
+      prompt: 'notes',
+      jsonSchema: { type: 'object', properties: { suggestions: { type: 'array' } } },
+      config,
+      claudeRunner: async (opts) => {
+        assert.equal(opts.token, 'tok-123');
+        assert.equal(opts.model, 'sonnet');
+        assert.equal(opts.json, true);
+        assert.ok(opts.jsonSchema);
+        return {
+          structured_output: { suggestions: [] },
+          result: '',
+          usage: { input_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 2, output_tokens: 4 },
+        };
+      },
+    });
+    assert.deepEqual(structured.structured_output, { suggestions: [] });
+    assert.deepEqual(structured.usage, { input_tokens: 17, output_tokens: 4 });
+    assert.equal(structured.provider.name, 'claude-code');
+
+    // Tool-calling loop via runToolAgent
+    const dir = mkdtempSync(join(tmpdir(), 'trail-claude-agent-'));
+    try {
+      const db = openDatabase(join(dir, 'trail.db'));
+      let step = 0;
+      config.ai.localChat.claudeRunner = async (opts) => {
+        step += 1;
+        if (step === 1) {
+          assert.match(opts.systemPrompt, /lookup_value/);
+          return {
+            structured_output: { tool_calls: [{ name: 'lookup_value', arguments: { key: 'answer' } }] },
+            usage: { input_tokens: 20, output_tokens: 5 },
+          };
+        }
+        assert.match(opts.prompt, /42/);
+        return {
+          structured_output: { tool_calls: [], final_answer: '{"value":42}' },
+          usage: { input_tokens: 25, output_tokens: 6 },
+        };
+      };
+      const out = await runToolAgent({
+        db,
+        config,
+        workspace: { id: 'ws-1', slug: 'demo' },
+        system: 'Be exact',
+        prompt: 'Find answer',
+        schema: { type: 'object', properties: { value: { type: 'number' } } },
+        tools: [
+          {
+            name: 'lookup_value',
+            description: 'Looks up a key',
+            parameters: { type: 'object', properties: { key: { type: 'string' } } },
+            run: async ({ key }) => (key === 'answer' ? '42' : 'none'),
+          },
+        ],
+        maxSteps: 3,
+      });
+      assert.deepEqual(out.output, { value: 42 });
+      assert.equal(out.toolCalls.length, 1);
+      assert.equal(out.provider.name, 'claude-code');
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Failover between gateway and claude-code
+    const failoverCfg = {
+      ai: {
+        localChat: {
+          primary: null,
+          peers: [],
+          gateway: { baseUrl: 'https://gw.test/v1', model: 'gw-model', apiKey: 'gw-key' },
+          claude: { kind: 'claude-code', baseUrl: 'claude-code (local)', model: 'sonnet', token: 'tok-ok' },
+          timeoutMs: 10_000,
+          claudeRunner: async () => ({ result: 'from-claude', usage: { input_tokens: 3, output_tokens: 2 } }),
+        },
+      },
+    };
+    const r = await callLocalChat({
+      prompt: 'hi',
+      config: failoverCfg,
+      fetchImpl: async () => new Response('{"error":{"message":"down"}}', { status: 503 }),
+    });
+    assert.equal(r.result, 'from-claude');
+    assert.equal(r.provider.name, 'claude-code');
+
+    // Kill switch aborts an in-flight claudeRunner via signal
+    let started;
+    const begun = new Promise((resolve) => { started = resolve; });
+    const abortCfg = {
+      ai: {
+        localChat: {
+          primary: null,
+          peers: [],
+          gateway: null,
+          claude: { kind: 'claude-code', baseUrl: 'claude-code (local)', model: 'sonnet', token: 'tok-abort' },
+          timeoutMs: 10_000,
+          claudeRunner: ({ signal }) =>
+            new Promise((resolve, reject) => {
+              signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+              started();
+            }),
+        },
+      },
+    };
+    const inflight = callLocalChat({ prompt: 'hi', config: abortCfg });
+    await begun;
+    setTargetEnabled(abortCfg, 'claude-code', false);
+    await assert.rejects(inflight, (err) => err.name === 'LocalAiOffError');
+  });
+
+  describe('REST API, /api/llm/v1, and Slide Studio fallback', () => {
+    let app, base, dir, adminCookie, memberCookie, slug, wsId, cliToken;
+    let runnerBehavior = async (opts) => ({
+      result: `ok:${opts.model}`,
+      usage: { input_tokens: 8, output_tokens: 2 },
+      ...(opts.jsonSchema ? { structured_output: { ok: true } } : {}),
+    });
+    const calls = [];
+
+    before(async () => {
+      dir = mkdtempSync(join(tmpdir(), 'trail-claude-api-'));
+      app = createApp({
+        dataDir: dir,
+        uploadsDir: join(dir, 'uploads'),
+        dbPath: join(dir, 'trail.db'),
+        port: 0,
+        host: '127.0.0.1',
+        publicUrl: 'https://trail.example',
+        cookieSecure: false,
+        ai: {
+          embeddings: { enabled: false },
+          curation: { enabled: false },
+          localChat: {
+            claudeRunner: async (opts) => {
+              calls.push(opts);
+              return runnerBehavior(opts);
+            },
+          },
+        },
+      });
+      await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+      base = `http://127.0.0.1:${app.server.address().port}`;
+
+      const setup = await fetch(`${base}/api/v1/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'supersecretpassword', workspace_name: 'Trail Demo' }),
+      });
+      adminCookie = setup.headers.get('set-cookie').split(';')[0];
+      const setupJson = await setup.json();
+      slug = setupJson.workspace.slug;
+      wsId = setupJson.workspace.id;
+
+      // Create a team member account
+      const teams = await (await fetch(`${base}/api/v1/teams`, { headers: { cookie: adminCookie } })).json();
+      await fetch(`${base}/api/v1/users`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({
+          username: 'member',
+          display_name: 'Member',
+          password: 'memberpassword',
+          role: 'member',
+          team_id: teams.teams[0].id,
+        }),
+      });
+      const login = await fetch(`${base}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'member', password: 'memberpassword' }),
+      });
+      memberCookie = login.headers.get('set-cookie').split(';')[0];
+
+      // Create a CLI Bearer token for /api/llm/v1
+      const code = await (
+        await fetch(`${base}/api/cli/web/login-codes`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: adminCookie },
+          body: JSON.stringify({ workspace: slug }),
+        })
+      ).json();
+      cliToken = (
+        await (
+          await fetch(`${base}/api/cli/login-codes/claim`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ code: code.code }),
+          })
+        ).json()
+      ).token;
+    });
+
+    after(async () => {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('lets admins save, update model, test, and remove the token while blocking members', async () => {
+      const secret = 'sk-ant-oat01-api-test-secret-9999';
+
+      // Admin PUT saves token and puts claude-code into curation/status targets
+      const putRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({ token: secret, model: 'haiku', enabled: true }),
+      });
+      assert.equal(putRes.status, 200);
+      const putJson = await putRes.json();
+      assert.equal(putJson.claude.configured, true);
+      assert.equal(putJson.claude.enabled, true);
+      assert.equal(putJson.claude.model, 'haiku');
+      assert.ok(!JSON.stringify(putJson).includes(secret));
+
+      const statusRes = await fetch(`${base}/api/v1/workspaces/${slug}/curation/status`, {
+        headers: { cookie: adminCookie },
+      });
+      const statusJson = await statusRes.json();
+      assert.ok(statusJson.chat.targets.some((t) => t.id === 'claude-code' && t.model === 'haiku' && t.enabled));
+
+      // Updating only model preserves the saved token
+      const patchModel = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({ model: 'sonnet' }),
+      });
+      assert.equal(patchModel.status, 200);
+      const patchJson = await patchModel.json();
+      assert.equal(patchJson.claude.model, 'sonnet');
+      assert.equal(patchJson.claude.has_app_token, true);
+      assert.equal(app.config.ai.localChat.claude.token, secret);
+
+      // Member can read status without secret, cannot mutate or test
+      const memberGet = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+        headers: { cookie: memberCookie },
+      });
+      assert.equal(memberGet.status, 200);
+      const memberJson = await memberGet.json();
+      assert.equal(memberJson.claude.can_manage, false);
+      assert.ok(!JSON.stringify(memberJson).includes(secret));
+
+      assert.equal(
+        (await fetch(`${base}/api/v1/ai-gateway/claude`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie: memberCookie },
+          body: JSON.stringify({ model: 'opus' }),
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/v1/ai-gateway/claude/test`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: memberCookie },
+          body: JSON.stringify({}),
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/v1/ai-gateway/claude`, {
+          method: 'DELETE',
+          headers: { cookie: memberCookie },
+        })).status,
+        403,
+      );
+
+      // Test endpoint: success + failure with redacted token
+      const okTest = await fetch(`${base}/api/v1/ai-gateway/claude/test`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({}),
+      });
+      assert.equal(okTest.status, 200);
+      const okTestJson = await okTest.json();
+      assert.equal(okTestJson.ok, true);
+      assert.equal(okTestJson.model, 'sonnet');
+
+      runnerBehavior = async () => {
+        throw new Error(`auth failed for ${secret}`);
+      };
+      const failTest = await fetch(`${base}/api/v1/ai-gateway/claude/test`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({}),
+      });
+      assert.equal(failTest.status, 502);
+      const failTestJson = await failTest.json();
+      assert.equal(failTestJson.ok, false);
+      assert.ok(!failTestJson.error.includes(secret));
+      assert.match(failTestJson.error, /\[redacted\]/);
+
+      // Restore runner behavior for /api/llm/v1 test
+      runnerBehavior = async (opts) => ({
+        result: `ok:${opts.model}`,
+        usage: { input_tokens: 8, output_tokens: 2 },
+        ...(opts.jsonSchema ? { structured_output: { ok: true } } : {}),
+      });
+
+      // /api/llm/v1 works through the default local backend via the saved Claude Code token
+      const llmRes = await fetch(`${base}/api/llm/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${cliToken}` },
+        body: JSON.stringify({ model: 'local', messages: [{ role: 'user', content: 'ping' }] }),
+      });
+      assert.equal(llmRes.status, 200);
+      const llmJson = await llmRes.json();
+      assert.equal(llmJson.choices[0].message.content, 'ok:sonnet');
+      assert.equal(calls.at(-1).token, secret);
+
+      // Slide Studio claude-code provider with empty key falls back to app-saved setup token
+      const ws = app.db.prepare('SELECT * FROM workspaces WHERE id = ?').get(wsId);
+      const user = app.db.prepare("SELECT * FROM users WHERE username = 'admin'").get();
+      createAiProvider(app.db, app.config, user, {
+        teamId: ws.team_id,
+        workspaceId: ws.id,
+        payload: { provider_type: 'claude-code', base_url: 'local', model: 'sonnet', api_key: '' },
+      });
+      const deck = createDeck(app.db, ws.id, user, {
+        title: 'Fallback Deck',
+        slides: [{ layout: 'cover', title: 'Hello' }],
+      });
+      // Confirm iterateDeckWithAi reads the fallback token cleanly
+      const prevRunner = app.config.ai.localChat.claudeRunner;
+      let seenSlideToken = '';
+      // Stub global claude via claude-code fallback check directly on call path:
+      // we verify the fallback token is populated on app.config.ai.localChat.claude.token
+      assert.equal(app.config.ai.localChat.claude.token, secret);
+      assert.equal(getClaudeGatewayStatus(app.db, app.config, user).enabled, true);
+      // Verify iterateDeckWithAi invokes runLocalClaude using fallback token via fake CLAUDE_BIN
+      const binDir = mkdtempSync(join(tmpdir(), 'trail-slide-claude-'));
+      const fakeBin = join(binDir, 'claude');
+      writeFileSync(
+        fakeBin,
+        `#!/usr/bin/env node
+process.stdin.on('data', () => {});
+process.stdin.on('end', () => {
+  const tok = process.env.CLAUDE_CODE_OAUTH_TOKEN || '';
+  process.stdout.write(JSON.stringify({ summary: tok, slides: [{ layout: 'cover', title: 'Updated' }] }));
+});
+`,
+      );
+      chmodSync(fakeBin, 0o755);
+      const oldBin = process.env.CLAUDE_BIN;
+      process.env.CLAUDE_BIN = fakeBin;
+      try {
+        const iter = await iterateDeckWithAi(app.db, app.config, ws, deck.id, user, {
+          instruction: 'Update title',
+        });
+        seenSlideToken = iter.summary;
+        assert.equal(seenSlideToken, secret);
+        assert.equal(iter.deck.slides[0].title, 'Updated');
+      } finally {
+        if (oldBin === undefined) delete process.env.CLAUDE_BIN;
+        else process.env.CLAUDE_BIN = oldBin;
+        app.config.ai.localChat.claudeRunner = prevRunner;
+        rmSync(binDir, { recursive: true, force: true });
+      }
+
+      // DELETE removes token and drops target from pool
+      const delRes = await fetch(`${base}/api/v1/ai-gateway/claude`, {
+        method: 'DELETE',
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(delRes.status, 200);
+      const delJson = await delRes.json();
+      assert.equal(delJson.claude.configured, false);
+      assert.deepEqual(localTargets(app.config), []);
+    });
+
+    it('uses the app-saved setup token for /api/llm/v1 when HUB_LLM_BACKEND=claude', async () => {
+      const secret = 'sk-ant-oat01-claude-backend-secret-7777';
+      const claudeDir = mkdtempSync(join(tmpdir(), 'trail-llm-claude-'));
+      let seenToken = '';
+      const claudeApp = createApp({
+        dataDir: claudeDir,
+        uploadsDir: join(claudeDir, 'uploads'),
+        dbPath: join(claudeDir, 'trail.db'),
+        port: 0,
+        host: '127.0.0.1',
+        publicUrl: 'https://trail.example',
+        cookieSecure: false,
+        ai: {
+          embeddings: { enabled: false },
+          curation: { enabled: false },
+          localChat: {
+            claudeRunner: async (opts) => {
+              seenToken = opts.token;
+              return { result: 'from-claude-backend', usage: { input_tokens: 4, output_tokens: 2 } };
+            },
+          },
+        },
+        llm: {
+          settings: { enabled: true, backend: 'claude', models: ['haiku'], concurrency: 1, timeoutMs: 5000 },
+        },
+      });
+      await new Promise((r) => claudeApp.server.listen(0, '127.0.0.1', r));
+      const cBase = `http://127.0.0.1:${claudeApp.server.address().port}`;
+      try {
+        const setup = await fetch(`${cBase}/api/v1/auth/setup`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: 'supersecretpassword', workspace_name: 'ClaudeWS' }),
+        });
+        const cookie = setup.headers.get('set-cookie').split(';')[0];
+        const wsSlug = (await setup.json()).workspace.slug;
+        await fetch(`${cBase}/api/v1/ai-gateway/claude`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({ token: secret, model: 'haiku', enabled: true }),
+        });
+        const code = await (
+          await fetch(`${cBase}/api/cli/web/login-codes`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', cookie },
+            body: JSON.stringify({ workspace: wsSlug }),
+          })
+        ).json();
+        const tok = (
+          await (
+            await fetch(`${cBase}/api/cli/login-codes/claim`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ code: code.code }),
+            })
+          ).json()
+        ).token;
+        const r = await fetch(`${cBase}/api/llm/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ model: 'haiku', messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(r.status, 200);
+        const j = await r.json();
+        assert.equal(j.choices[0].message.content, 'from-claude-backend');
+        assert.equal(seenToken, secret);
+      } finally {
+        await claudeApp.close();
+        rmSync(claudeDir, { recursive: true, force: true });
+      }
+    });
+  });
+});

@@ -32,6 +32,7 @@ const state = {
   aiQuota: null,
   aiProviders: [],
   aiPresets: {},
+  claudeGateway: null,
   tokens: [],
   teams: [],
   users: [],
@@ -589,7 +590,7 @@ window.addEventListener('keydown', (e) => {
 async function refreshActiveTab() {
   renderShell();
   const tab = state.activeTab;
-  if (!state.activeWorkspace && !['connect', 'team'].includes(tab)) return;
+  if (!state.activeWorkspace && !['connect', 'ai', 'team'].includes(tab)) return;
   if (tab === 'graph') await loadGraph();
   if (tab === 'memories') {
     mountAiPanel();
@@ -2802,6 +2803,172 @@ async function syncPreparedDeck() {
 
 // ---------------- TAB 4: MARKETING SLIDE STUDIO ----------------
 
+async function loadClaudeGateway() {
+  const pill = $('claudeGatewayPill');
+  const box = $('claudeGatewayBox');
+  if (!pill || !box) return;
+  try {
+    const { claude } = await api('/api/v1/ai-gateway/claude');
+    state.claudeGateway = claude || null;
+    renderClaudeGateway();
+  } catch (err) {
+    pill.textContent = 'Unavailable';
+    pill.className = 'pill';
+    box.innerHTML = `<p class="muted sm">${esc(err.message || 'Could not load Claude Code gateway status')}</p>`;
+  }
+}
+
+function renderClaudeGateway() {
+  const pill = $('claudeGatewayPill');
+  const box = $('claudeGatewayBox');
+  const c = state.claudeGateway;
+  if (!pill || !box || !c) return;
+
+  if (c.enabled) {
+    pill.textContent = `Active · ${c.model}`;
+    pill.className = 'pill skill';
+  } else if (c.configured) {
+    pill.textContent = 'Paused';
+    pill.className = 'pill';
+  } else {
+    pill.textContent = 'Not configured';
+    pill.className = 'pill';
+  }
+
+  const sourceLabel = c.source === 'app' ? 'Saved in app' : c.source === 'env' ? 'Server env' : 'None';
+  const modelChoices = Array.isArray(c.models) && c.models.length
+    ? c.models
+    : [
+        { id: 'sonnet', label: 'Claude Sonnet' },
+        { id: 'haiku', label: 'Claude Haiku' },
+        { id: 'opus', label: 'Claude Opus' },
+      ];
+  const poolTargets = Array.isArray(c.targets) ? c.targets : [];
+  const poolLine = poolTargets.length
+    ? poolTargets
+        .map((t) => `${esc(t.model)} (${esc(t.role)}${t.enabled ? '' : ', off'})`)
+        .join(' · ')
+    : 'No active pool targets';
+
+  const statusRow = `<div class="token-row">
+    <div>
+      <b>Claude Code CLI</b>
+      <span class="pill ${c.source === 'app' ? 'workspace' : 'learning'}">${esc(sourceLabel)}</span>
+      <div class="muted xs">Model <code>${esc(c.model)}</code>${c.token_hint ? ` · token <code>${esc(c.token_hint)}</code>` : ' · no token saved'} · Pool: ${poolLine}</div>
+    </div>
+    <span class="muted xs">${c.enabled ? 'In gateway pool' : c.configured ? 'Disabled' : 'Off'}</span>
+  </div>`;
+
+  if (!c.can_manage) {
+    box.innerHTML = `${statusRow}<p class="muted xs">Only an admin can configure or test the hub-wide Claude Code setup token.</p>`;
+    return;
+  }
+
+  const tokenPlaceholder = c.configured && c.token_hint
+    ? `Leave blank to keep saved token (${c.token_hint})`
+    : 'sk-ant-oat01-...';
+  const checked = c.configured ? (c.enabled ? 'checked' : '') : 'checked';
+
+  box.innerHTML = `${statusRow}
+    <div class="row between gap-xs">
+      <div class="muted xs">Generate a token on a machine signed in to Claude Code: <code>claude setup-token</code></div>
+      <button id="claudeSetupCmdCopyBtn" class="btn ghost xs" type="button">Copy command</button>
+    </div>
+    <form id="claudeGatewayForm" class="stack sm">
+      <label><span>Claude Code Setup Token (encrypted at rest)</span>
+        <input id="claudeGatewayTokenInp" name="token" type="password" autocomplete="off" placeholder="${esc(tokenPlaceholder)}" />
+      </label>
+      <div class="row gap-sm" style="flex-wrap:wrap">
+        <label style="min-width:180px"><span>Model</span>
+          <select name="model" id="claudeGatewayModelSel">
+            ${modelChoices
+              .map((m) => `<option value="${esc(m.id)}"${m.id === c.model ? ' selected' : ''}>${esc(m.label)} (${esc(m.id)})</option>`)
+              .join('')}
+          </select>
+        </label>
+        <label class="toggle-chip" style="width:fit-content;margin-top:18px">
+          <input type="checkbox" name="enabled" id="claudeGatewayEnabledChk" ${checked} />
+          <span>Use Claude Code in the AI gateway</span>
+        </label>
+      </div>
+      <div class="row gap-xs" style="flex-wrap:wrap">
+        <button type="submit" class="btn primary sm">Save Setup Token</button>
+        <button id="claudeGatewayTestBtn" type="button" class="btn ghost sm">Test Connection</button>
+        ${c.has_app_token ? '<button id="claudeGatewayRemoveBtn" type="button" class="btn danger sm">Remove Token</button>' : ''}
+      </div>
+      <div id="claudeGatewayTestStatus" class="muted xs" role="status" hidden></div>
+    </form>`;
+
+  box.querySelector('#claudeSetupCmdCopyBtn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText('claude setup-token');
+      toast('Copied: claude setup-token');
+    } catch {
+      toast('Run: claude setup-token');
+    }
+  });
+
+  const testStatus = box.querySelector('#claudeGatewayTestStatus');
+  const setTestStatus = (text, isError = false) => {
+    if (!testStatus) return;
+    testStatus.hidden = false;
+    testStatus.className = isError ? 'error-banner sm' : 'muted xs';
+    testStatus.textContent = text;
+  };
+
+  box.querySelector('#claudeGatewayForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const token = box.querySelector('#claudeGatewayTokenInp').value.trim();
+    const model = box.querySelector('#claudeGatewayModelSel').value;
+    const enabled = box.querySelector('#claudeGatewayEnabledChk').checked;
+    try {
+      const payload = { model, enabled };
+      if (token) payload.token = token;
+      const { claude } = await api('/api/v1/ai-gateway/claude', { method: 'PUT', body: payload });
+      state.claudeGateway = claude;
+      renderClaudeGateway();
+      refreshAiSwitch(true);
+      toast(claude.enabled ? 'Claude Code setup token active in AI gateway' : 'Claude Code gateway settings saved');
+    } catch (err) {
+      setTestStatus(err.message || 'Could not save Claude Code setup token', true);
+    }
+  });
+
+  box.querySelector('#claudeGatewayTestBtn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const token = box.querySelector('#claudeGatewayTokenInp').value.trim();
+    const model = box.querySelector('#claudeGatewayModelSel').value;
+    btn.disabled = true;
+    btn.textContent = 'Testing…';
+    setTestStatus('Running claude -p test check…');
+    try {
+      const body = { model };
+      if (token) body.token = token;
+      const res = await api('/api/v1/ai-gateway/claude/test', { method: 'POST', body });
+      setTestStatus(`Connected to ${res.model} in ${res.ms} ms — reply: "${res.reply}"`);
+      toast('Claude Code setup token works');
+    } catch (err) {
+      setTestStatus(err.message || 'Claude Code test failed', true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Test Connection';
+    }
+  });
+
+  box.querySelector('#claudeGatewayRemoveBtn')?.addEventListener('click', async () => {
+    if (!confirm('Remove the saved Claude Code setup token from the AI gateway?')) return;
+    try {
+      const { claude } = await api('/api/v1/ai-gateway/claude', { method: 'DELETE' });
+      state.claudeGateway = claude;
+      renderClaudeGateway();
+      refreshAiSwitch(true);
+      toast('Claude Code setup token removed');
+    } catch (err) {
+      toast(err.message || 'Could not remove token');
+    }
+  });
+}
+
 async function loadAiProviders() {
   if (!state.activeWorkspace) return;
   const { slug } = state.activeWorkspace;
@@ -2882,7 +3049,8 @@ function openAiProviderModal() {
       <label><span>Label</span><input name="name" id="aiNameInp" required value="Antigravity CLI (agy)" placeholder="e.g. Antigravity CLI / Claude Sonnet" /></label>
       <label><span>Base URL</span><input name="base_url" id="aiBaseInp" value="http://host.docker.internal:3411/agy/v1" placeholder="http://host.docker.internal:3411/agy/v1" /></label>
       <label><span>Model ID</span><input name="model" id="aiModelInp" required value="gemini-4-neon-medium" placeholder="gemini-4-neon-medium / sonnet / claude-sonnet-4-5" /></label>
-      <label><span>API Key or Bridge Token (encrypted at rest)</span><input name="api_key" type="password" placeholder="sk-ant-... / AIza... / bridge token / claude setup-token" /></label>
+      <label><span>API Key or Bridge Token (encrypted at rest)</span><input name="api_key" id="aiKeyInp" type="password" placeholder="sk-ant-... / AIza... / bridge token / claude setup-token" /></label>
+      <div id="aiKeyHint" class="muted xs" hidden></div>
       <label><span>Scope</span>
         <select name="scope">
           <option value="team">Team-wide (available across all projects)</option>
@@ -2905,13 +3073,28 @@ function openAiProviderModal() {
         'aldervall-gateway': { name: 'Aldervall AI Gateway', base: 'https://ai.aldervall.se/v1', model: 'qwen4-35b-a3b-balanced' },
         'openai-compatible': { name: 'OpenRouter / Local LLM', base: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4.5' },
       };
+      const syncKeyHint = (type) => {
+        const keyInp = body.querySelector('#aiKeyInp');
+        const keyHint = body.querySelector('#aiKeyHint');
+        if (!keyInp || !keyHint) return;
+        if (type === 'claude-code' && state.claudeGateway?.configured) {
+          keyInp.placeholder = 'Optional — leave blank to reuse hub Claude Code setup token';
+          keyHint.textContent = `Hub AI gateway has a Claude Code setup token (${state.claudeGateway.token_hint || state.claudeGateway.source}). Leave blank to reuse it.`;
+          keyHint.hidden = false;
+        } else {
+          keyInp.placeholder = 'sk-ant-... / AIza... / bridge token / claude setup-token';
+          keyHint.hidden = true;
+        }
+      };
       body.querySelector('#aiTypeSel').addEventListener('change', (e) => {
         const d = presets[e.target.value] || defaults[e.target.value];
+        syncKeyHint(e.target.value);
         if (!d) return;
         body.querySelector('#aiNameInp').value = d.label || d.name;
         body.querySelector('#aiBaseInp').value = d.defaultBaseUrl || d.base;
         body.querySelector('#aiModelInp').value = d.defaultModel || d.model;
       });
+      syncKeyHint(body.querySelector('#aiTypeSel').value);
       body.querySelector('#aiProvForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         const fd = new FormData(e.currentTarget);
@@ -4162,6 +4345,7 @@ async function loadConnectTab() {
     api('/api/v1/tokens'),
     api('/api/v1/teams'),
     loadAiProviders(),
+    loadClaudeGateway(),
   ]);
   state.tokens = tokens;
   state.teams = teams;

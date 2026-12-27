@@ -37,6 +37,12 @@ import { allTargetsOff, localTargets } from './local-llm.js';
 import { aiOptions, projectAiOptions, saveAiOption, saveProjectAiOption } from './ai-options.js';
 import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
+import {
+  clearClaudeGateway,
+  getClaudeGatewayStatus,
+  saveClaudeGateway,
+  testClaudeGateway,
+} from './local-ai-claude.js';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { rankLearningsSemantic } from './embeddings.js';
 import { handleGitHubSetup, handleWorkspaceIntegrations, canManage } from './integrations-api.js';
@@ -699,6 +705,43 @@ export async function handleApiRequest(
       });
     }
 
+    // Hub-wide AI gateway Claude Code setup-token configuration
+    if (path === '/api/v1/ai-gateway/claude' && method === 'GET') {
+      return sendJson(res, 200, { claude: getClaudeGatewayStatus(db, config, user) });
+    }
+
+    if (path === '/api/v1/ai-gateway/claude' && method === 'PUT') {
+      if (user.role !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an admin can configure the AI gateway Claude Code token' });
+      }
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      const claude = saveClaudeGateway(db, config, body, user);
+      improvements?.reschedule?.();
+      return sendJson(res, 200, { claude });
+    }
+
+    if (path === '/api/v1/ai-gateway/claude' && method === 'DELETE') {
+      if (user.role !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an admin can configure the AI gateway Claude Code token' });
+      }
+      const claude = clearClaudeGateway(db, config, user);
+      return sendJson(res, 200, { ok: true, claude });
+    }
+
+    if (path === '/api/v1/ai-gateway/claude/test' && method === 'POST') {
+      if (user.role !== 'admin') {
+        return sendJson(res, 403, { error: 'Only an admin can configure the AI gateway Claude Code token' });
+      }
+      const body = await readJsonBody(req, config.maxBodyBytes);
+      try {
+        const result = await testClaudeGateway(db, config, body);
+        return sendJson(res, 200, result);
+      } catch (err) {
+        if (err.status === 400) return sendJson(res, 400, { ok: false, error: err.message });
+        return sendJson(res, 502, { ok: false, error: err.message || 'Claude Code test failed' });
+      }
+    }
+
     // Global memory graph across all accessible workspaces
     if (path === '/api/v1/graph' && method === 'GET') {
       const wsParam = url.searchParams.get('workspace');
@@ -1087,7 +1130,7 @@ export async function handleApiRequest(
         const body = await readJsonBody(req);
         const targetId = String(body.target || '');
         if (!targetId || typeof body.enabled !== 'boolean') {
-          return sendJson(res, 400, { error: 'Send { "target": "primary" | "peer-1" | … | "gateway" | "all", "enabled": true | false }' });
+          return sendJson(res, 400, { error: 'Send { "target": "primary" | "peer-1" | … | "gateway" | "claude-code" | "all", "enabled": true | false }' });
         }
         let targets;
         try {
