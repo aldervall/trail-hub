@@ -34,7 +34,7 @@ describe('web search for the local AI', () => {
   });
 
   it('knows private and reserved addresses', () => {
-    for (const ip of ['127.0.0.1', '10.10.0.21', '172.16.5.1', '192.168.1.2', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', 'not-an-ip']) {
+    for (const ip of ['127.0.0.1', '10.10.0.21', '172.16.5.1', '192.168.1.2', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::ffff:0:7f00:1', '::127.0.0.1', 'not-an-ip']) {
       assert.equal(isPrivateAddress(ip), true, ip);
     }
     for (const ip of ['93.184.216.34', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(isPrivateAddress(ip), false, ip);
