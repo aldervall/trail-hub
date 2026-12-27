@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
-import { testAiProvider } from '../src/ai.js';
+import { callAiModel, createAiProvider, iterateDeckWithAi, testAiProvider } from '../src/ai.js';
+import { createDeck, createMediaAsset } from '../src/slides.js';
 import { decryptSecret, encryptSecret, maskApiKey } from '../src/ai.js';
 
 describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
@@ -468,5 +469,68 @@ describe('AI Slide Co-Pilot & Encrypted Provider Keys', () => {
     assert.equal(ok.ok, true);
     assert.equal(sent.model, 'claude-sonnet-5-6');
     assert.ok(sent.max_tokens >= 16_000, 'room for thinking and a whole deck');
+  });
+
+  it('rejects a Claude Code setup token entered under the Anthropic API key provider', async () => {
+    const teamId = app.db.prepare('SELECT team_id FROM workspaces WHERE slug = ?').get(wsSlug).team_id;
+    assert.throws(
+      () =>
+        createAiProvider(app.db, app.config, null, {
+          teamId,
+          payload: { provider_type: 'anthropic', api_key: 'sk-ant-oat01-wrong-provider-token' },
+        }),
+      /Claude Code.*setup token|setup token.*Claude Code/i,
+    );
+
+    let fetched = false;
+    await assert.rejects(
+      callAiModel(
+        { provider_type: 'anthropic', base_url: 'https://api.anthropic.com', model: 'claude-sonnet-5-6' },
+        'sk-ant-oat01-wrong-provider-token',
+        { systemPrompt: 's', userPrompt: 'u' },
+        async () => {
+          fetched = true;
+          return new Response('{}', { status: 401 });
+        },
+      ),
+      /Claude Code.*subscription/i,
+    );
+    assert.equal(fetched, false);
+  });
+
+  it('documents image and diagram layouts and passes workspace_media in iterateDeckWithAi', async () => {
+    const ws = app.db.prepare('SELECT * FROM workspaces WHERE slug = ?').get(wsSlug);
+    const user = app.db.prepare("SELECT * FROM users WHERE username = 'admin' OR username = 'niklas' LIMIT 1").get();
+    createMediaAsset(app.db, ws.id, user, { label: 'App screenshot', url: '/uploads/demo.png' });
+    const deck = createDeck(app.db, ws.id, user, { title: 'Visual Deck', slides: [{ layout: 'cover', title: 'Hi' }] });
+    let seenBody = null;
+    const provider = createAiProvider(app.db, app.config, user, {
+      teamId: ws.team_id,
+      workspaceId: ws.id,
+      payload: { provider_type: 'anthropic', api_key: 'sk-ant-api03-valid-test-key' },
+    });
+    await iterateDeckWithAi(
+      app.db,
+      app.config,
+      ws,
+      deck.id,
+      user,
+      { providerId: provider.id, instruction: 'Add a diagram' },
+      async (url, init) => {
+        seenBody = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: JSON.stringify({ summary: 'Added diagram', slides: [{ layout: 'image-split', title: 'Flow', diagramSvg: '<svg></svg>' }] }) }],
+          }),
+        );
+      },
+    );
+    assert.match(seenBody.system, /image-split/);
+    assert.match(seenBody.system, /image-full/);
+    assert.match(seenBody.system, /imageUrl/);
+    assert.match(seenBody.system, /diagramSvg/);
+    assert.match(seenBody.messages[0].content, /\/uploads\/demo\.png/);
+    assert.match(seenBody.messages[0].content, /workspace_media/);
   });
 });

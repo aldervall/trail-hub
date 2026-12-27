@@ -120,6 +120,10 @@ export function listAiProviders(db, { teamId, workspaceId = null }) {
   return rows.map(serializeProvider);
 }
 
+const SETUP_TOKEN_WRONG_PROVIDER =
+  'That is a Claude Code setup token (sk-ant-oat…), not an Anthropic API key (sk-ant-api…). Choose "Claude Code (your subscription)" as the provider instead.';
+const isSetupToken = (key) => /^sk-ant-oat/i.test(String(key || '').trim());
+
 export function createAiProvider(db, config, user, { teamId, workspaceId = null, payload }) {
   const providerType = Object.keys(PROVIDER_PRESETS).includes(payload.provider_type)
     ? payload.provider_type
@@ -131,6 +135,9 @@ export function createAiProvider(db, config, user, { teamId, workspaceId = null,
   if (!name || !model) throw new Error('Provider name and model are required');
 
   const rawKey = String(payload.api_key || '').trim();
+  if (providerType === 'anthropic' && isSetupToken(rawKey)) {
+    throw Object.assign(new Error(SETUP_TOKEN_WRONG_PROVIDER), { status: 400 });
+  }
   const apiKeyEnc = rawKey ? encryptSecret(rawKey, config.sessionSecret) : '';
   const apiKeyHint = maskApiKey(rawKey);
   const isDefault = Boolean(payload.is_default);
@@ -198,6 +205,9 @@ export function updateAiProvider(db, config, teamId, id, payload) {
   }
   if (newKey) {
     const rawKey = String(payload.api_key).trim();
+    if (providerType === 'anthropic' && isSetupToken(rawKey)) {
+      throw Object.assign(new Error(SETUP_TOKEN_WRONG_PROVIDER), { status: 400 });
+    }
     apiKeyEnc = encryptSecret(rawKey, config.sessionSecret);
     apiKeyHint = maskApiKey(rawKey);
   }
@@ -430,6 +440,7 @@ export async function fetchProviderModels(provider, apiKey, fetchImpl = fetch) {
     const headers = {};
     let url = `${bridgeRoot(provider)}/models`;
     if (provider.provider_type === 'anthropic') {
+      if (isSetupToken(apiKey)) throw new Error(SETUP_TOKEN_WRONG_PROVIDER);
       url = `${provider.base_url}/v1/models`;
       headers['x-api-key'] = apiKey;
       headers['anthropic-version'] = '2023-06-01';
@@ -612,6 +623,7 @@ export async function callAiModel(
 
     if (type === 'anthropic') {
       if (!apiKey) throw new Error('Anthropic provider requires an API key');
+      if (isSetupToken(apiKey)) throw new Error(SETUP_TOKEN_WRONG_PROVIDER);
       const r = await fetchImpl(`${baseUrl}/v1/messages`, {
         method: 'POST',
         signal: controller.signal,
@@ -711,7 +723,7 @@ export function buildCliHandoffPrompt({ publicUrl, workspace, deck, instruction 
 2. Review deck "${deck.title}" (slug: "${deck.slug}") and all unresolved iteration feedback notes.
 3. Follow every always_follow guardrail and avoid all off-brand terms.
 4. Task: ${task}
-5. Save the updated slides directly back to Slide Studio using \`save_deck\` with id: "${deck.id}", title: "${deck.title}", and the full updated \`slides\` array (layouts: cover, bullets, two-col, metrics, quote, cta).`;
+5. Save the updated slides directly back to Slide Studio using \`save_deck\` with id: "${deck.id}", title: "${deck.title}", and the full updated \`slides\` array (layouts: cover, bullets, two-col, metrics, quote, cta, image-split, image-full; optional imageUrl, imageCaption, imageFit, diagramSvg).`;
 }
 
 export async function iterateDeckWithAi(
@@ -736,6 +748,7 @@ export async function iterateDeckWithAi(
 
   const apiKey = providerKey(provider, config);
   const brand = getBrand(db, workspace.id);
+  const mediaAssets = listMediaAssets(db, workspace.id);
   const learnings = listLearnings(db, workspace.id, { status: 'active' });
   const rules = learnings.filter((l) => l.always_follow);
   const topMemories = learnings.filter((l) => !l.always_follow && l.kind !== 'skill').slice(0, 10);
@@ -743,10 +756,13 @@ export async function iterateDeckWithAi(
   const systemPrompt = `You are a sharp, brand-faithful presentation designer working inside Trail Hub Slide Studio.
 Respond with ONLY a valid JSON object — no prose outside JSON.
 
-Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta".
+Allowed slide layouts: "cover", "bullets", "two-col", "metrics", "quote", "cta", "image-split", "image-full".
+- Use "image-split" for text/bullets on the left + a screenshot or custom SVG diagram on the right.
+- Use "image-full" for a large centered diagram or product screenshot with title and caption.
+- Images & Diagrams ARE FULLY SUPPORTED: set "imageUrl" to any uploaded workspace media URL (from workspace_media) or an image URL, with optional "imageCaption" and "imageFit" ("contain" or "cover"); or set "diagramSvg" to a clean, compact, brand-colored inline SVG (<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">...</svg>, no scripts).
 Each slide object schema:
 {
-  "layout": "cover|bullets|two-col|metrics|quote|cta",
+  "layout": "cover|bullets|two-col|metrics|quote|cta|image-split|image-full",
   "eyebrow": "SHORT UPPERCASE LABEL",
   "title": "Crisp headline (under 10 words)",
   "subtitle": "Optional concise supporting sentence",
@@ -757,6 +773,10 @@ Each slide object schema:
   "quote": "Quote text (for quote layout)",
   "quoteAuthor": "Attribution",
   "cta": "Button label (for cta layout)",
+  "imageUrl": "Optional image URL from workspace_media or https://...",
+  "imageCaption": "Optional caption below image/diagram",
+  "imageFit": "contain|cover",
+  "diagramSvg": "Optional inline SVG diagram",
   "speakerNotes": "Brief presenter guidance"
 }
 
@@ -779,6 +799,7 @@ Strictly obey the project's brand voice, off-brand rules, and always-follow guar
       colors: brand.colors,
       fonts: brand.fonts,
     },
+    workspace_media: mediaAssets.map((m) => ({ label: m.label, url: m.url })),
     always_follow_rules: rules.map((r) => ({ title: r.title, body: r.body })),
     project_knowledge: topMemories.map((m) => ({ title: m.title, body: m.body.slice(0, 350) })),
     deck_meta: {
