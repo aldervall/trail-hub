@@ -1,3 +1,5 @@
+import { safeSvg } from './svg-safe.js';
+
 function esc(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -15,20 +17,8 @@ function brandFont(brand, role, fallback) {
   return f ? `'${f.name}', ${f.fallback || fallback}` : fallback;
 }
 
-function safeClientSvg(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  const m = s.match(/<svg\b[\s\S]*?<\/svg>/i);
-  if (!m) return '';
-  return m[0]
-    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
-    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(?:href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
-}
-
 function renderVisualBlock(slide, surface, text, full = false) {
-  const svg = safeClientSvg(slide.diagramSvg);
+  const svg = safeSvg(slide.diagramSvg);
   const cls = full ? 'sp-visual sp-visual-full' : 'sp-visual';
   if (svg) {
     return `<div class="${cls} sp-svg" style="background:${surface};border:1px solid ${text}22">${svg}</div>`;

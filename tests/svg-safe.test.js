@@ -1,0 +1,47 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { safeSvg } from '../public/js/svg-safe.js';
+
+describe('SVG filter for slide diagrams', () => {
+  it('keeps a normal diagram, gradients, markers, classes and text included', () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><defs><linearGradient id="g"><stop offset="0" stop-color="#E5534B"/></linearGradient>' +
+      '<marker id="a" orient="auto"><path d="M0 0L6 3L0 6z"/></marker></defs><style>.box { fill: url(#g); }</style>' +
+      '<g class="box"><rect x="1" y="2" width="100" height="40" rx="8" style="stroke:#fff"/><text x="5" y="9">Åsa &amp; co</text></g>' +
+      '<line x1="0" y1="0" x2="9" y2="9" marker-end="url(#a)"/><use href="#a"/><image href="/uploads/logo.png"/></svg>';
+    assert.equal(safeSvg(`Here it is:\n${svg}\nDone`), svg);
+    assert.equal(safeSvg(safeSvg(svg)), svg, 'filtering twice changes nothing');
+  });
+
+  it('drops every way to run script or reach outside the drawing', () => {
+    const bad = [
+      '<svg/onload=alert(1)><rect/></svg>',
+      '<svg><a href=javascript:alert(1)><text>x</text></a></svg>',
+      '<svg><a href="java&#10;script:alert(1)"><text>x</text></a></svg>',
+      '<svg><set attributeName="onload" to="alert(1)"/><animate attributeName="href" values="javascript:alert(1)"/></svg>',
+      '<svg><use href="data:image/svg+xml,<svg onload=alert(1)>"/></svg>',
+      '<svg><image href="https://evil.example/pixel.png"/><rect style="fill:url(https://evil.example/x)"/></svg>',
+      '<svg><style>@import url(https://evil.example/a.css);</style></svg>',
+      '<svg><foreignObject><img src=x onerror=alert(1)></foreignObject><script>alert(1)</script></svg>',
+      '<svg><script>alert(1)',
+      '<svg><title><style></title><img src=x onerror=alert(1)></style></title></svg>',
+      '<svg><rect x="</svg><img src=x onerror=alert(1)>"/></svg>',
+      '<svg></svg><img src=x onerror=alert(1)>',
+      '<svg><scr<script>x</script>ipt>alert(1)</script></svg>',
+    ];
+    for (const raw of bad) {
+      const out = safeSvg(raw);
+      // Only tags count: escaped text such as "&lt;img onerror" is harmless.
+      const tags = (out.match(/<[^>]*>/g) || []).join('').replace(/"[^"]*"/g, (v) => (/javascript:|https?:|data:/i.test(v) ? 'BAD' : '""'));
+      assert.doesNotMatch(tags, /\son|BAD|<(?:img|script|a|set|animate|foreignobject)\b/i, `${raw} → ${out}`);
+      assert.doesNotMatch(out, /@import|evil\.example/, `${raw} → ${out}`);
+    }
+    assert.equal(safeSvg('no drawing'), '');
+  });
+
+  it('stays fast on input made to be slow', () => {
+    const t = performance.now();
+    for (const piece of ['<a"', '<svg ', '<!--', '<a \'', '<g>']) safeSvg(`<svg>${piece.repeat(20_000)}`);
+    assert.ok(performance.now() - t < 5000, `took ${Math.round(performance.now() - t)} ms`);
+  });
+});

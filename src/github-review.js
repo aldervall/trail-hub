@@ -331,6 +331,25 @@ function replacementDiff(path, before, after) {
   ].join('\n');
 }
 
+/**
+ * True when one of the AI's own issues already covers this finding in other words. The model
+ * words the same problem differently each sweep, so the title alone does not tell. It is the same
+ * when it is the same kind in the same file and either an open issue points at the same line, or
+ * an issue in any state quotes the code still on that line: a closed one means a person said no.
+ */
+export function alreadyReported(issues, finding, fileText) {
+  if (!finding.line) return false;
+  const code = String(fileText || '').split('\n')[finding.line - 1]?.trim() || '';
+  const cleanup = finding.kind === 'cleanup';
+  return (issues || []).some((issue) => {
+    const body = String(issue.body || '');
+    const place = body.match(/^\*\*(\w+)\*\* in `(.+?)(?::(\d+))?`$/m);
+    if (!place || place[2] !== finding.path || (place[1] === 'CLEANUP') !== cleanup) return false;
+    if (issue.state !== 'closed' && Number(place[3]) === finding.line) return true;
+    return code.length >= 20 && body.includes(code);
+  });
+}
+
 export function createGitHubReviewer(
   db,
   config,
@@ -711,11 +730,8 @@ export function createGitHubReviewer(
     const from = start < 0 ? 0 : start;
     const batch = [...tree.slice(from), ...tree.slice(0, from)].slice(0, Math.min(perPass, tree.length));
 
-    const openTitles = new Set(
-      ((await client.listIssues(repoRow.installation_id, repoRow.full_name, { labels: ISSUE_LABEL, state: 'all' }).catch(() => [])) || []).map((i) =>
-        String(i.title || '').toLowerCase(),
-      ),
-    );
+    const known = (await client.listIssues(repoRow.installation_id, repoRow.full_name, { labels: ISSUE_LABEL, state: 'all' }).catch(() => [])) || [];
+    const openTitles = new Set(known.map((i) => String(i.title || '').toLowerCase()));
     let found = 0;
     let opened = 0;
     const errors = [];
@@ -782,7 +798,7 @@ export function createGitHubReviewer(
         const id = saveFinding(ws, repoRow.full_name, cleanup ? 'cleanup' : 'sweep', ref, f, sha('sweep', repoRow.full_name, path, f.title.toLowerCase()));
         if (!id) continue;
         found += 1;
-        const duplicate = openTitles.has(`[local ai] ${f.title}`.toLowerCase());
+        const duplicate = openTitles.has(`[local ai] ${f.title}`.toLowerCase()) || alreadyReported(known, f, file.text);
         if (cleanup) {
           if (
             !duplicate &&

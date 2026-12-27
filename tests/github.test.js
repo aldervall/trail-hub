@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { appJwt, readState, signState, verifyWebhook } from '../src/github.js';
-import { applyEdits, clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles } from '../src/github-review.js';
+import { applyEdits, clipFileRange, commentableLines, createGitHubReviewer, folderCoverage, handoffMention, mentionFor, sweepFiles, alreadyReported } from '../src/github-review.js';
 import { projectAiOptions, saveProjectAiOption } from '../src/ai-options.js';
 import { loadConfig } from '../src/config.js';
 import { onLlmEvent } from '../src/llm-trace.js';
@@ -966,6 +966,47 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     } finally {
       app.db.prepare('DELETE FROM github_repos WHERE workspace_id = ? AND full_name = ?').run(ws.id, repo);
     }
+  });
+
+  it('does not file the same problem again in other words', async () => {
+    const code = "import { describe, it, before, after } from 'node:test';";
+    const filed = (over = {}) => ({
+      state: 'open',
+      title: '[local AI] Remove unused `before` and `after` imports',
+      body: `🤖 hint\n\n**CLEANUP** in \`tests/a.test.js:1\`\n\n\`${code}\` only uses two of them.`,
+      ...over,
+    });
+    const found = { kind: 'cleanup', path: 'tests/a.test.js', line: 1, title: 'Unused test imports: before and after' };
+    const text = `${code}\nrun();`;
+    assert.equal(alreadyReported([filed()], found, text), true, 'same line, other words');
+    assert.equal(alreadyReported([filed({ state: 'closed' })], found, text), true, 'closed, and the code is still there');
+    assert.equal(alreadyReported([filed()], { ...found, line: 3 }, `// new\n\n${text}`), true, 'the code moved');
+    assert.equal(alreadyReported([filed({ state: 'closed' })], found, 'import { other, names } from "x";'), false, 'closed and fixed: this is a new problem');
+    assert.equal(alreadyReported([filed()], { ...found, kind: 'bug' }, text), false, 'a bug is not hidden by a cleanup');
+    assert.equal(alreadyReported([filed()], { ...found, path: 'tests/b.test.js' }, text), false);
+    assert.equal(alreadyReported([filed()], { ...found, line: 2 }, text), false);
+
+    const created = [];
+    const sweep = async (existing, repo) => {
+      const reviewer = createGitHubReviewer(app.db, { ...app.config, web: { enabled: false } }, {
+        client: {
+          getTree: async () => [{ type: 'blob', path: 'tests/a.test.js', size: 200 }],
+          getFile: async (i, r, path) => ({ path, size: 60, sha: 's', text }),
+          listIssues: async () => existing,
+          createIssue: async (i, r, issue) => created.push(issue) && { html_url: 'https://github.test/acme/dup/issues/1' },
+        },
+        publish: () => {},
+        fetchImpl: async (url) => {
+          if (String(url).includes('/embeddings')) throw new Error('no embeddings');
+          return json({ choices: [{ message: { content: JSON.stringify({ summary: 'one', findings: [{ ...found, scope: 'local', severity: 'low', body: 'Never used.', confidence: 0.95 }] }) } }] });
+        },
+      });
+      const wsRow = app.db.prepare('SELECT id, slug, name FROM workspaces WHERE id = ?').get(ws.id);
+      return reviewer.sweepRepo(wsRow, { full_name: repo, installation_id: '123', default_branch: 'main', sweep: 1, last_sweep_path: '' });
+    };
+    assert.equal((await sweep([filed()], 'acme/dup')).opened, 0);
+    assert.equal(created.length, 0);
+    assert.equal((await sweep([], 'acme/fresh')).opened, 1, 'a new problem is still filed');
   });
 
   it('lets a sweep suggest a current, better way only with a web source it really saw', async () => {
