@@ -33,14 +33,14 @@ describe('local AI task ranking', () => {
     assert.equal(issuesWaiting(rankProjects([{ signals: { ...signals, repos: [repo({ fix: { open: 2, today: 1 } })] } }])), false);
   });
 
-  it('does not pick issues once the day\'s handoffs are used up, so the project sweeps instead of idling', () => {
-    const signals = { now, repos: [repo({ fix: { open: 3, base: 10, handoffs: 5, handoffLimit: 5 }, sweep: { lastSweepAt: null } })] };
-    const ranked = rankProject(signals);
-    assert.equal(ranked[0].task, 'sweep');
-    const fix = ranked.find((c) => c.task === 'fix');
-    assert.deepEqual([fix.score, fix.why], [0, '3 open issues · daily handoff limit reached']);
-    assert.equal(issuesWaiting(rankProjects([{ signals }])), false);
-    assert.equal(rankProject({ now, repos: [repo({ fix: { open: 3, base: 10, handoffs: 4, handoffLimit: 5 } })] })[0].task, 'fix');
+  it('looks for no new problems while a repo has more open issues than it can soon solve', () => {
+    const research = { enabled: true, lastAt: null, intervalMs: 24 * HOUR };
+    const of = (fix) => Object.fromEntries(rankProject({ now, repos: [{ ...repo({ fix, sweep: { lastSweepAt: null } }), research }] }).map((c) => [c.task, c]));
+    const long = of({ open: 11, base: 10, today: 30 });
+    assert.deepEqual([long.sweep.score, long.sweep.why, long.research.score], [0, 'solving 11 open issues first', 0]);
+    assert.deepEqual([long.fix.score, long.fix.why, long.fix.stuck], [0, '11 open issues · daily limit reached', true]);
+    assert.ok(of({ open: 10, base: 10 }).sweep.score > 0);
+    assert.ok(of({ enabled: false, open: 50 }).sweep.score > 0, 'nobody solves them here, so it goes on looking');
   });
 
   it('moves on from the task it did last on a project', () => {
@@ -68,6 +68,9 @@ describe('local AI task ranking', () => {
     assert.equal(fixLimit(2, 1), 1);
     assert.equal(fixLimit(5, 1), 3);
     assert.equal(fixLimit(8, 4), 4);
+    assert.equal(fixLimit(20, 10), 30);
+    assert.equal(fixLimit(5, 10, 20), 30, 'does not fall while a long list gets shorter');
+    assert.equal(fixLimit(19, 10), 10);
     const full = rankProject({ now, repos: [repo({ fix: { open: 2, today: 1 } })] }).find((c) => c.task === 'fix');
     assert.equal(full.score, 0);
     assert.match(full.why, /daily limit/);

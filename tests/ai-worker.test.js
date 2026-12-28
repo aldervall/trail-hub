@@ -485,3 +485,15 @@ describe('indexing notes the embedder rejects', () => {
     assert.equal(x.worker.status().lanes.embeddings.reason, 'The AI server did not answer');
   });
 });
+
+describe('AI worker: issues that must wait', () => {
+  it('says on the project that its issues wait for the daily limit', async () => {
+    const x = lab({ sweep: false, client: withIssues('a/one'), chat: () => answer(HAND_OFF) });
+    x.config.github.maxFixesPerDay = 1;
+    const now = new Date().toISOString();
+    x.db.prepare("INSERT INTO github_findings (id, workspace_id, repo, kind, ref, title, body, status, source_hash, created_at, updated_at) VALUES ('f', 'w-one', 'a/one', 'issue_fix', 'issue#1', 't', 'b', 'posted', 'h', ?, ?)").run(now, now);
+    await x.worker.runOnce({ curation: false, ranked: true });
+    const project = x.worker.status().projects.find((p) => p.slug === 'one');
+    assert.deepEqual([project.state, project.reason], ['waiting', '1 open issue · daily limit reached']);
+  });
+});

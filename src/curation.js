@@ -1317,7 +1317,8 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       .map((p) => {
         const [top, ...rest] = p.ranked;
         const row = (c) => ({ task: c.task, repo: c.repo, intent: c.intent, why: c.why, score: c.score });
-        return { rank: top.score ? (rank += 1) : null, workspaceId: p.ws.id, workspace: p.ws.name, slug: p.ws.slug, ...row(top), next: rest.map(row) };
+        const stuck = p.ranked.find((c) => c.stuck)?.why || null;
+        return { rank: top.score ? (rank += 1) : null, workspaceId: p.ws.id, workspace: p.ws.name, slug: p.ws.slug, ...row(top), stuck, next: rest.map(row) };
       }));
     stats.queueAt = new Date().toISOString();
   }
@@ -1651,7 +1652,7 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
       projects: workspaces().map((ws) => {
         const trouble = [...(held.get(ws.id)?.values() || [])].at(-1);
         const busy = now.some((w) => w.workspaceId === ws.id);
-        return { slug: ws.slug, state: busy ? 'working' : trouble ? 'attention' : 'waiting', reason: trouble?.reason || null };
+        return { slug: ws.slug, state: busy ? 'working' : trouble ? 'attention' : 'waiting', reason: trouble?.reason || (busy ? null : stats.queue.find((q) => q.workspaceId === ws.id)?.stuck) || null };
       }),
       running: working,
       chatPaused: allTargetsOff(config),
