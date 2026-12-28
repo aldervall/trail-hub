@@ -80,11 +80,13 @@ export function safeSvg(raw) {
   for (let m = nextTag(source, start); m; m = nextTag(source, last)) {
     const inStyle = open.at(-1)?.toLowerCase() === 'style';
     const text = source.slice(last, m.at);
-    if (open.length && (!inStyle || cssOk(text))) out += escText(text);
-    last = m.end;
     const { closing, name, rest } = m;
-    if (!name) continue;
     const tag = name.toLowerCase();
+    if (open.length && (!inStyle || cssOk(text))) out += escText(text);
+    // Whatever is removed inside a style leaves a space, so checked pieces can't join into "@import" or "url(".
+    if (inStyle && !(closing && tag === 'style')) out += ' ';
+    last = m.end;
+    if (!name) continue;
     if (closing) {
       const at = open.findLastIndex((t) => t.toLowerCase() === tag);
       if (at >= 0) while (open.length > at) out += `</${open.pop()}>`;
@@ -99,7 +101,7 @@ export function safeSvg(raw) {
       last += end;
       continue;
     }
-    if (!KEEP.has(tag)) continue;
+    if (inStyle || !KEEP.has(tag)) continue; // a style holds only text
     let attrs = '';
     const seen = new Set();
     for (const [, key, dq, sq, bare] of rest.matchAll(ATTR)) {
