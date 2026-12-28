@@ -97,15 +97,16 @@ export function repairJson(text) {
 
 export function parseJsonObject(text) {
   const raw = String(text || '').trim();
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = (fenced ? fenced[1] : raw).trim();
-  const start = candidate.indexOf('{');
+  // Only a fence that opens the object is a wrapper: the answer's own text may hold code blocks.
+  const fence = raw.startsWith('{') ? null : /```(?:json)?\s*(?=\{\s*["}])/i.exec(raw);
+  const candidate = fence ? raw.slice(fence.index + fence[0].length) : raw;
+  const start = candidate.search(/\{\s*["}]/);
   const end = candidate.lastIndexOf('}');
   if (start < 0 || end <= start) throw new Error('Local model did not return a JSON object');
   try {
     return JSON.parse(candidate.slice(start, end + 1));
   } catch (err) {
-    // An unfenced, cut-off answer has no closing fence: repair from the first brace.
+    // Cut off, or followed by more text: keep the object that starts at the first brace.
     const repaired = repairJson(candidate.slice(start));
     if (repaired) {
       try {
