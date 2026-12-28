@@ -85,6 +85,25 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('pages through a long repo file with start_line', async () => {
+    const lines = Array.from({ length: 400 }, (_, i) => `const value${i + 1} = ${i + 1};`);
+    const client = { getFile: async () => ({ text: lines.join('\n') }) };
+    const tools = projectTools({ db, config, workspace: ws, github: { client, installationId: 1, repo: 'o/r', ref: 'main' } });
+    const read = tools.find((t) => t.name === 'read_repo_file');
+    assert.ok(read.parameters.properties.start_line);
+
+    const first = await read.run({ path: 'a.js' });
+    assert.ok(first.startsWith(lines[0]));
+    assert.ok(first.length <= 3000);
+    const next = Number(first.match(/continue with start_line (\d+)/)[1]);
+    assert.ok(next > 1);
+    const second = await read.run({ path: 'a.js', start_line: next });
+    assert.ok(second.startsWith(lines[next - 1]));
+
+    assert.equal(await read.run({ path: 'a.js', start_line: 399 }), lines.slice(398).join('\n'));
+    assert.match(await read.run({ path: 'a.js', start_line: 401 }), /only 400 lines/);
+  });
+
   it('requires an exact package version for npx servers', () => {
     assert.equal(validPackage('@modelcontextprotocol/server-fetch@1.2.3'), true);
     assert.equal(validPackage('server-fetch@latest'), false);
