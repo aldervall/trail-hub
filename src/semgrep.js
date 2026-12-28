@@ -85,12 +85,15 @@ export function createSemgrep(config, { spawnImpl = spawn } = {}) {
           clearTimeout(timer);
           reject(err);
         });
-        // Exit 1 just means "findings"; real failures produce no JSON.
-        child.on('close', () => {
+        // Exit 1 just means "findings"; any other non-zero exit is a failed scan.
+        child.on('close', (code) => {
           clearTimeout(timer);
-          resolve(out);
+          if (code === 0 || code === 1) resolve(out);
+          else reject(new Error(`semgrep failed (exit ${code})`));
         });
       });
+      // No usable JSON is a broken scanner, not a clean scan (JSON.parse throws into the catch).
+      if (!Array.isArray(JSON.parse(stdout)?.results)) throw new Error('semgrep returned no results list');
       return { available: true, findings: parseSemgrep(stdout) };
     } catch (err) {
       if (err?.code === 'ENOENT') missing = true;
