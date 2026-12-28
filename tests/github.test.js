@@ -399,7 +399,8 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     const review = reviews[0];
     assert.equal(review.event, 'COMMENT');
     assert.equal(review.commit_id, 'abc123');
-    assert.match(review.body, /Trail local AI/);
+    assert.match(review.body, /Trail AI.*generated from \[trail\.aldervall\.se\]/);
+    assert.doesNotMatch(review.body, /small|local model/);
     assert.match(review.body, /Never use eval/, 'team rule from checkDiffAgainstMemories is cited');
     assert.deepEqual(review.comments.map((c) => [c.path, c.line]), [['src/parse.js', 2]]);
 
@@ -410,7 +411,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       ['eval on user input', 'posted'],
     ]);
     assert.equal(issues.length, 1, 'a confident non-inline finding opens an issue');
-    assert.equal(issues[0].title, '[local AI] Unbounded parse recursion');
+    assert.equal(issues[0].title, '[Trail AI] Unbounded parse recursion');
     assert.deepEqual(issues[0].labels, ['trail-local-ai']);
     assert.match(findings.find((r) => r.title === 'Unbounded parse recursion').github_url, /issues\/1/);
     assert.ok(chats.some((c) => c.messages.some((m) => m.role === 'tool' && m.name === 'search_memories')), 'the model used a tool');
@@ -439,7 +440,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     await runGithubPass();
     assert.equal(issues.length, before + 1);
     const sweepIssue = issues[issues.length - 1];
-    assert.equal(sweepIssue.title, '[local AI] SQL built from user input');
+    assert.equal(sweepIssue.title, '[Trail AI] SQL built from user input');
     assert.deepEqual(sweepIssue.labels, ['trail-local-ai']);
     const finding = app.db.prepare("SELECT status, github_url, path FROM github_findings WHERE kind = 'sweep'").get();
     assert.deepEqual({ ...finding }, { status: 'posted', github_url: 'https://github.test/acme/widget/issues/2', path: 'src/db.js' });
@@ -472,7 +473,8 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
 
     assert.equal(comments.length, 2);
     const fixComment = comments.find((c) => c.body.includes('pull/8'));
-    const handoff = comments.find((c) => c.body.includes('bigger coding AI'));
+    const handoff = comments.find((c) => c.body.includes('Hand this to a coding AI'));
+    for (const c of [fixComment, handoff]) assert.match(c.body, /Generated from \[trail\.aldervall\.se\]\(https:\/\/trail\.aldervall\.se\)<\/sub>$/);
     assert.ok(fixComment && handoff);
     assert.match(fixComment.body, /@niklas/);
     assert.match(handoff.body, /@niklas/);
@@ -644,8 +646,8 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.deepEqual(
       opened.map((i) => [i.title, i.labels]),
       [
-        ['[local AI] Remove unused helper oldQuery', ['trail-local-ai', 'cleanup']],
-        ['[local AI] Remove the legacy db layer', ['trail-local-ai', 'cleanup', 'needs-human']],
+        ['[Trail AI] Remove unused helper oldQuery', ['trail-local-ai', 'cleanup']],
+        ['[Trail AI] Remove the legacy db layer', ['trail-local-ai', 'cleanup', 'needs-human']],
       ],
       'the third is over the daily cleanup cap',
     );
@@ -1033,6 +1035,10 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     };
     assert.equal((await sweep([filed()], 'acme/dup')).opened, 0);
     assert.equal(created.length, 0);
+    // Matched on the title alone: the body says nothing about where the problem is.
+    for (const [i, tag] of ['[local AI]', '[Trail AI]'].entries()) {
+      assert.equal((await sweep([{ state: 'open', title: `${tag} ${found.title}`, body: '' }], `acme/tag-${i}`)).opened, 0, `${tag} issues still count as filed`);
+    }
     assert.equal((await sweep([], 'acme/fresh')).opened, 1, 'a new problem is still filed');
   });
 
@@ -1143,7 +1149,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.deepEqual(searched, ['node-fetch built-in fetch node 18']);
     assert.equal(result.found, 1, 'a finding citing a page the tools never returned is dropped');
     assert.equal(created.length, 1);
-    assert.equal(created[0].title, '[local AI] Replace node-fetch with the built-in fetch');
+    assert.equal(created[0].title, '[Trail AI] Replace node-fetch with the built-in fetch');
     assert.deepEqual(created[0].labels, ['trail-local-ai', 'improvement']);
     assert.match(created[0].body, /\*\*IMPROVEMENT\*\*/);
     assert.match(created[0].body, /\*\*Sources\*\*\n- https:\/\/nodejs\.org\/api\/globals\.html#fetch/);

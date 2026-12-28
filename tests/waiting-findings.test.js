@@ -55,7 +55,7 @@ describe('opening issues for waiting findings', () => {
       .run(title, kind, path, line, severity, title, confidence, `h${(n += 1)}`, JSON.stringify(extra), new Date().toISOString(), '');
   const status = (id) => db.prepare('SELECT status FROM github_findings WHERE id = ?').get(id).status;
   const pass = async (reviewer = make()) => assert.deepEqual((await reviewer.runTask(ws, 'merge', 'acme/w')).errors, []);
-  const opened = () => issues.map((i) => i.title.replace('[local AI] ', ''));
+  const opened = () => issues.map((i) => i.title.replace('[Trail AI] ', ''));
 
   it('opens them most serious first, and tops up only as issues get solved', async () => {
     add('small');

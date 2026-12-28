@@ -91,7 +91,7 @@ describe('checking uncertain findings again', () => {
     assert.equal(JSON.parse(row('wrong one').extra_json).reason, 'handled above');
     assert.equal(row('real one').line, 210);
     assert.deepEqual((await merge()).errors, []);
-    assert.deepEqual(issues.map((i) => i.title), ['[local AI] real one']);
+    assert.deepEqual(issues.map((i) => i.title), ['[Trail AI] real one']);
   });
 
   it('leaves only a serious one it cannot settle to a person, and never opens it by itself', async () => {
@@ -119,7 +119,7 @@ describe('checking uncertain findings again', () => {
     assert.equal(row('pr 2').status, 'outdated');
     assert.equal(await waiting(), 0, 'the open PR is not looked at again at once');
     await merge();
-    assert.deepEqual(issues.map((i) => i.title), ['[local AI] pr 3']);
+    assert.deepEqual(issues.map((i) => i.title), ['[Trail AI] pr 3']);
   });
 
   it('drops findings on a file that is gone and improvements without a source, without asking the model', async () => {
