@@ -84,7 +84,10 @@ export function serveStaticFile(res, baseDir, relPath) {
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
   });
-  createReadStream(fullPath).pipe(res);
+  const stream = createReadStream(fullPath);
+  // The 200 headers are already written, so a failed read can only drop this response.
+  stream.on('error', () => res.destroy());
+  stream.pipe(res);
   return true;
 }
 
