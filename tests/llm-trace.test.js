@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { onLlmEvent, runWithLlmContext, traceCall } from '../src/llm-trace.js';
+import { LIVE_TAIL, excerpt, onLlmEvent, runWithLlmContext, tail, traceCall } from '../src/llm-trace.js';
 import { callLocalChat, readChatReply } from '../src/local-llm.js';
 import { createLiveHub } from '../src/live.js';
 import { openDatabase } from '../src/db.js';
@@ -69,6 +69,19 @@ describe('model-call tracing', () => {
     off();
     assert.ok(events[0].prompt_excerpt.length <= 241);
     assert.match(events[1].response_excerpt, /^\[hidden/);
+  });
+
+  it('keeps the live tail hidden after the start of a secret has scrolled out of the window', () => {
+    const body = 'MIIEvQIBADANBgkqhkiG9w0B '.repeat(40);
+    const text = `Here it is: -----BEGIN ${'PRIVATE'} KEY----- ${body}`;
+    assert.ok(body.length > LIVE_TAIL);
+    assert.deepEqual(tail(text, LIVE_TAIL), { text: '', length: text.length, hidden: true });
+    assert.deepEqual(tail('all fine here', 4), { text: 'here', length: 13, hidden: false });
+  });
+
+  it('hides an excerpt whose clip edge cuts a token short', () => {
+    const text = 'use this token now: ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8';
+    assert.match(excerpt(text, 30), /^\[hidden/);
   });
 
   it('traces each endpoint attempt, so a failure before the next server shows as two calls', async () => {
