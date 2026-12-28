@@ -782,6 +782,10 @@ process.stdin.on('end', () => {
       assert.match(appJs, /claudeFnGithubChk/);
       assert.match(appJs, /claudeFnGatewayChk/);
       assert.match(appJs, /claudeFnSlidesChk/);
+      assert.match(appJs, /if \(prev && state\.aiProviders\.some\(\(p\) => p\.id === prev\)\) sel\.value = prev/);
+      assert.match(appJs, /m\.id === d\.current \? ' disabled aria-current="true"' : ''/);
+      assert.match(appJs, /if \(state\.chatPending\)/);
+      assert.match(appJs, /chatPendingElapsed/);
     });
 
     it('exposes the hub setup-token automatically in Slide Studio across teams with zero ai_providers rows', async () => {

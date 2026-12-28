@@ -1,5 +1,5 @@
 import { esc } from './esc.js';
-import { MemoryGraphView } from './graph.js?v=20261228a';
+import { MemoryGraphView } from './graph.js?v=20261228b';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -3014,6 +3014,7 @@ async function loadAiProviders() {
 function renderAiProviderControls() {
   const sel = $('slideAiProviderSelect');
   if (sel) {
+    const prev = sel.value;
     if (!state.aiProviders.length) {
       sel.innerHTML = '<option value="">No AI provider yet: click + Provider</option>';
     } else {
@@ -3023,6 +3024,7 @@ function renderAiProviderControls() {
             `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.model)})${p.workspace_id ? ' · Project' : ''}</option>`,
         )
         .join('');
+      if (prev && state.aiProviders.some((p) => p.id === prev)) sel.value = prev;
     }
   }
   renderModelPill();
@@ -3308,8 +3310,8 @@ function renderDeckChat() {
       `<div class="chat-msg assistant">
         <div class="chat-live-steps">
           <div class="chat-live-step done">✓ Reads the Brand Kit, rules and project memories (${esc(state.activeWorkspace?.name || '')})</div>
-          <div class="chat-live-step ${pendingState.elapsed >= 1 ? 'done' : 'active'}">${pendingState.elapsed >= 1 ? '✓' : '<span class="pulse-dot"></span>'} Analyserar ${pendingState.scope === 'slide' ? `Slide ${state.activeSlideIndex + 1}` : `alla ${state.activeDeck?.slides?.length || 0} slides`}</div>
-          <div class="chat-live-step active"><span class="pulse-dot"></span> Running ${esc(pendingState.providerLabel)}… (${pendingState.elapsed}s)</div>
+          <div id="chatPendingStep2" class="chat-live-step ${pendingState.elapsed >= 1 ? 'done' : 'active'}">${pendingState.elapsed >= 1 ? '✓' : '<span class="pulse-dot"></span>'} Analyserar ${pendingState.scope === 'slide' ? `Slide ${state.activeSlideIndex + 1}` : `alla ${state.activeDeck?.slides?.length || 0} slides`}</div>
+          <div class="chat-live-step active"><span class="pulse-dot"></span> Running ${esc(pendingState.providerLabel)}… <span id="chatPendingElapsed">(${pendingState.elapsed}s)</span></div>
         </div>
       </div>`,
     );
@@ -3829,7 +3831,7 @@ function renderChatNote(n) {
         const quota = q ? ` · 5h ${Math.round(q.remaining_pct)}% left` : '';
         return `<div class="model-group-title">${esc(g)}${esc(quota)}</div>${list
           .map(
-            (m) => `<button type="button" class="model-option${m.id === d.current ? ' current' : ''}" data-set-model="${esc(m.id)}">
+            (m) => `<button type="button" class="model-option${m.id === d.current ? ' current' : ''}" data-set-model="${esc(m.id)}"${m.id === d.current ? ' disabled aria-current="true"' : ''}>
               <span>${m.num}. ${esc(m.id)}${m.id === d.current ? ' ✓' : ''}</span>
               <span class="mo-label">${esc(m.label !== m.id ? m.label : '')}</span>
             </button>`,
@@ -3904,6 +3906,11 @@ function bindChatNoteHandlers(el) {
   });
 }
 
+function clearChatNotesBySlot(slot) {
+  if (!slot) return;
+  state.chatNotes = state.chatNotes.filter((n) => n.slot !== slot);
+}
+
 function pushChatNote(note) {
   note.id = `${Date.now()}-${Math.random()}`;
   state.chatNotes.push(note);
@@ -3915,7 +3922,7 @@ function replaceChatNote(id, note) {
   const i = state.chatNotes.findIndex((n) => n.id === id);
   note.id = id;
   if (i === -1) state.chatNotes.push(note);
-  else state.chatNotes[i] = note;
+  else state.chatNotes[i] = { ...note, slot: note.slot || state.chatNotes[i].slot };
   renderDeckChat();
 }
 
@@ -3923,30 +3930,32 @@ async function setProviderModel(modelId) {
   const p = selectedProvider();
   if (!p || !state.activeWorkspace) return;
   if (p.model === modelId) {
-    pushChatNote({ type: 'info', text: `${modelId} is already active.` });
+    toast(`${modelId} is already active`);
     return;
   }
   try {
-    await api(
+    const { provider: updated } = await api(
       `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/providers/${encodeURIComponent(p.id)}`,
       { method: 'PATCH', body: { model: modelId } },
     );
     const keep = p.id;
-    p.model = modelId;
+    if (updated) Object.assign(p, updated);
+    else p.model = modelId;
     renderAiProviderControls();
     $('slideAiProviderSelect').value = keep;
     renderModelPill();
     if (p.is_hub_managed) loadClaudeGateway();
-    pushChatNote({ type: 'info', text: `Switched model to ${modelId} (${p.name}). The next message uses it.` });
+    clearChatNotesBySlot('model');
+    pushChatNote({ type: 'info', slot: 'model', text: `Switched model to ${p.model} (${p.name}). The next message uses it.` });
     refreshQuotaPill();
   } catch (err) {
-    pushChatNote({ type: 'info', text: `Could not switch model: ${err.message}` });
+    pushChatNote({ type: 'info', slot: 'model', text: `Could not switch model: ${err.message}` });
   }
 }
 
 async function loadModelsNote(filterText = '') {
   const p = selectedProvider();
-  const id = pushChatNote({ type: 'loading', text: 'Getting models…' });
+  const id = pushChatNote({ type: 'loading', slot: 'model', text: 'Getting models…' });
   try {
     const data = await api(
       `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/models?providerId=${encodeURIComponent(p.id)}`,
@@ -3955,12 +3964,12 @@ async function loadModelsNote(filterText = '') {
     if (filterText) {
       const q = filterText.toLowerCase();
       const hits = data.models.filter((m) => m.id.toLowerCase().includes(q) || String(m.label).toLowerCase().includes(q));
-      replaceChatNote(id, { type: 'models', data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? data.warning : `No model matched "${filterText}"` } });
+      replaceChatNote(id, { type: 'models', slot: 'model', data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? data.warning : `No model matched "${filterText}"` } });
       return;
     }
-    replaceChatNote(id, { type: 'models', data });
+    replaceChatNote(id, { type: 'models', slot: 'model', data });
   } catch (err) {
-    replaceChatNote(id, { type: 'info', text: `Could not get the models: ${err.message}` });
+    replaceChatNote(id, { type: 'info', slot: 'model', text: `Could not get the models: ${err.message}` });
   }
 }
 
@@ -3968,10 +3977,12 @@ async function handleSlashCommand(raw) {
   const [cmdRaw, ...rest] = raw.trim().split(/\s+/);
   const cmd = cmdRaw.toLowerCase();
   const arg = rest.join(' ').trim();
-  pushChatNote({ type: 'cmd', text: raw.trim() });
+  const slot = cmd === '/model' ? 'model' : cmd === '/usage' || cmd === '/quota' ? 'usage' : cmd === '/help' || cmd === '/?' ? 'help' : null;
+  if (slot) clearChatNotesBySlot(slot);
+  pushChatNote({ type: 'cmd', slot, text: raw.trim() });
 
   if (cmd === '/help' || cmd === '/?') {
-    pushChatNote({ type: 'help' });
+    pushChatNote({ type: 'help', slot: 'help' });
     return;
   }
   if (cmd === '/clear') {
@@ -3981,22 +3992,22 @@ async function handleSlashCommand(raw) {
 
   const p = selectedProvider();
   if (!p) {
-    pushChatNote({ type: 'info', text: 'No AI provider yet. Click + Provider first.' });
+    pushChatNote({ type: 'info', slot, text: 'No AI provider yet. Click + Provider first.' });
     openAiProviderModal();
     return;
   }
 
   if (cmd === '/usage' || cmd === '/quota') {
-    const id = pushChatNote({ type: 'loading', text: 'Reading quota and usage…' });
+    const id = pushChatNote({ type: 'loading', slot: 'usage', text: 'Reading quota and usage…' });
     try {
       const data = await api(
         `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/usage?providerId=${encodeURIComponent(p.id)}${arg === 'refresh' ? '&refresh=1' : ''}`,
       );
       state.aiQuota = data.quota || null;
       renderUsagePill();
-      replaceChatNote(id, { type: 'usage', data });
+      replaceChatNote(id, { type: 'usage', slot: 'usage', data });
     } catch (err) {
-      replaceChatNote(id, { type: 'info', text: `Could not read the usage: ${err.message}` });
+      replaceChatNote(id, { type: 'info', slot: 'usage', text: `Could not read the usage: ${err.message}` });
     }
     return;
   }
@@ -4006,7 +4017,7 @@ async function handleSlashCommand(raw) {
       await loadModelsNote();
       return;
     }
-    const id = pushChatNote({ type: 'loading', text: 'Looking up the model…' });
+    const id = pushChatNote({ type: 'loading', slot: 'model', text: 'Looking up the model…' });
     try {
       const data = await api(
         `/api/v1/workspaces/${encodeURIComponent(state.activeWorkspace.slug)}/ai/models?providerId=${encodeURIComponent(p.id)}`,
@@ -4022,6 +4033,7 @@ async function handleSlashCommand(raw) {
         else {
           pushChatNote({
             type: 'models',
+            slot: 'model',
             data: { ...data, models: hits.length ? hits : data.models, warning: hits.length ? `${hits.length} models match "${arg}". Choose one.` : `No model matched "${arg}".` },
           });
           return;
@@ -4029,7 +4041,7 @@ async function handleSlashCommand(raw) {
       }
       await setProviderModel(target.id);
     } catch (err) {
-      replaceChatNote(id, { type: 'info', text: `Could not switch model: ${err.message}` });
+      replaceChatNote(id, { type: 'info', slot: 'model', text: `Could not switch model: ${err.message}` });
     }
     return;
   }
@@ -4095,6 +4107,11 @@ async function sendSlideChat() {
     return;
   }
 
+  if (state.chatPending) {
+    toast('Wait for the current AI reply to finish');
+    return;
+  }
+
   const providerId = $('slideAiProviderSelect').value || null;
   if (!providerId && !state.aiProviders.length) {
     openAiProviderModal();
@@ -4113,6 +4130,7 @@ async function sendSlideChat() {
   // The person may open another deck or project before the answer comes.
   const stillOpen = () => isActiveProject(slug) && state.activeDeck?.id === deckId;
   const pendingState = { slug, deckId, message, scope, providerLabel, elapsed: 0 };
+  state.chatNotes = [];
   state.chatPending = pendingState;
 
   $('slideAiPrompt').value = '';
@@ -4122,7 +4140,16 @@ async function sendSlideChat() {
 
   const timer = setInterval(() => {
     pendingState.elapsed = Math.floor((Date.now() - startedAt) / 1000);
-    if (openDeckPending()) renderDeckChat();
+    if (!openDeckPending()) return;
+    const elapsedEl = $('chatPendingElapsed');
+    if (elapsedEl) elapsedEl.textContent = `(${pendingState.elapsed}s)`;
+    const step2El = $('chatPendingStep2');
+    if (step2El && pendingState.elapsed >= 1 && !step2El.classList.contains('done')) {
+      step2El.classList.remove('active');
+      step2El.classList.add('done');
+      const scopeLabel = pendingState.scope === 'slide' ? `Slide ${slideIndex + 1}` : `alla ${state.activeDeck?.slides?.length || 0} slides`;
+      step2El.textContent = `✓ Analyserar ${scopeLabel}`;
+    }
   }, 1000);
 
   try {
@@ -4148,9 +4175,36 @@ async function sendSlideChat() {
 
     let res = started;
     if (started.jobId) {
+      let pollErrors = 0;
       while (true) {
         await new Promise((r) => setTimeout(r, 1200));
-        const job = await api(`${baseChatUrl}/jobs/${encodeURIComponent(started.jobId)}`);
+        let job;
+        try {
+          job = await api(`${baseChatUrl}/jobs/${encodeURIComponent(started.jobId)}`);
+          pollErrors = 0;
+        } catch (pollErr) {
+          const status = Number(pollErr?.status || 0);
+          if (status === 404) {
+            const chatSnap = await api(baseChatUrl).catch(() => null);
+            const last = (chatSnap?.messages || []).at(-1);
+            if (last && last.role === 'assistant' && Date.parse(last.created_at) >= startedAt - 2000) {
+              const decksSnap = await api(`/api/v1/workspaces/${encodeURIComponent(slug)}/decks`).catch(() => null);
+              const recoveredDeck = decksSnap?.decks?.find((d) => d.id === deckId) || state.activeDeck;
+              res = {
+                messages: chatSnap.messages,
+                deck: recoveredDeck,
+                slides_updated: Number(last.slides_updated || 0),
+                changes: Array.isArray(last.changes) ? last.changes : [],
+              };
+              break;
+            }
+            throw pollErr;
+          }
+          if (status > 0 && status < 500) throw pollErr;
+          pollErrors += 1;
+          if (pollErrors > 4) throw pollErr;
+          continue;
+        }
         if (job.status === 'done') {
           res = job.result;
           break;
