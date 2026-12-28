@@ -78,6 +78,29 @@ export function checkSystem({ project, repo, brief = '', web = false }) {
     .join('\n');
 }
 
+export function readmeSystem({ project, repo, brief = '', voice = '' }) {
+  return [
+    `You improve the README of ${repo} for the "${project}" project, so a visitor understands in ten seconds what it is and can start using it.`,
+    'You get the README as numbered sections (0 is the text at the top) and facts from the repo. The hub builds the title, banner, badges, link row and screenshot itself: never write those.',
+    'Return the sections in their new order. Every section number must appear exactly once. For each, choose an action:',
+    '- "keep": it is fine. Leave content empty. This is the right choice for most sections.',
+    '- "rewrite": it is unclear, badly ordered or hard to scan. Give the full new text in content. Every command, setting, link, name and number in it must still be there, exactly as written.',
+    '- "move": long reference text that a new visitor does not need. It moves unchanged to the file in doc (docs/<short-name>.md, a new file); content is a summary of one to three sentences that stays in the README.',
+    '- "new": only when something important is missing (such as a quick start) and the facts below or files you read back every word. source_ids is empty.',
+    'Good order: what it does and why, quick start, usage, features, configuration, help, contributing, license. Quick start is short: the commands to copy, then what you should see.',
+    'The README should end up under 300 lines. When it is longer, move the longest reference sections until it fits.',
+    'Write in the language the README is already written in. Plain, concrete words; short paragraphs; lists only for real lists; no emoji headings, no sales talk, at most two callout boxes, no HTML.',
+    'Never invent a feature, command, setting, link, license or number. If you are not sure, keep the section.',
+    `description: one sentence under 120 characters that says what the project is.`,
+    voice ? `Voice of the project: ${voice}` : '',
+    'title is the section heading without #. summary says in one or two sentences, in English, what you changed and why.',
+    'Example: {"summary":"Quick start first, long setup moved out.","description":"Self-hosted notes for small teams.","sections":[{"action":"rewrite","source_ids":[0],"title":"","content":"Notes keeps …"},{"action":"keep","source_ids":[2],"title":"Quick start"},{"action":"move","source_ids":[1],"title":"Server setup","content":"Run it behind any reverse proxy.","doc":"docs/server-setup.md"}]}',
+    brief,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export function researchSystem({ project, repo, brief = '' }) {
   return [
     `You look for better ways to do things in ${repo} for the "${project}" project, using the web.`,

@@ -96,6 +96,8 @@ function githubStatus(db, config, ws) {
       auto_fix: Boolean(r.auto_fix),
       auto_merge: Boolean(r.auto_merge),
       bump_version: Boolean(r.bump_version),
+      improve_readme: Boolean(r.improve_readme),
+      readme: parseJson(r.readme_json, {}),
       last_sweep_at: r.last_sweep_at,
     })),
     findings: counts,
@@ -313,17 +315,35 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     const row = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, String(body.full_name || ''));
     if (!row) return sendJson(res, 404, { error: 'Repository not connected to this project' });
     const flag = (key) => (body[key] === undefined ? row[key] : body[key] ? 1 : 0);
-    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ?, auto_fix = ?, auto_merge = ?, bump_version = ? WHERE workspace_id = ? AND full_name = ?').run(
+    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ?, auto_fix = ?, auto_merge = ?, bump_version = ?, improve_readme = ? WHERE workspace_id = ? AND full_name = ?').run(
       flag('enabled'),
       flag('review_prs'),
       flag('sweep'),
       flag('auto_fix'),
       flag('auto_merge'),
       flag('bump_version'),
+      flag('improve_readme'),
       ws.id,
       row.full_name,
     );
     return sendJson(res, 200, githubStatus(db, config, ws));
+  }
+
+  // "Improve now": the README goes first in the next pass, whether its switch is on or not.
+  if (sub === '/github/readme' && method === 'POST') {
+    if (!manage) return deny();
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    const row = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ? AND enabled = 1').get(ws.id, String(body.full_name || ''));
+    if (!row || !improvements?.reviewer) return sendJson(res, 404, { error: 'Repository is not connected to this project, or not active' });
+    const open = improvements.reviewer.openReadmePull(row);
+    if (open) return sendJson(res, 409, { error: 'A README pull request is already open. Merge or close it first.', url: open.github_url });
+    db.prepare('UPDATE github_repos SET readme_json = ? WHERE workspace_id = ? AND full_name = ?').run(
+      JSON.stringify({ ...parseJson(row.readme_json, {}), requested: true }),
+      ws.id,
+      row.full_name,
+    );
+    const started = Boolean(improvements.githubSoon?.());
+    return sendJson(res, 200, { ...githubStatus(db, config, ws), started });
   }
 
   // Folder coverage of the sweep for one repo (TV view). Reads the repo tree through the reviewer's cache.

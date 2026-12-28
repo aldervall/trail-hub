@@ -25,7 +25,7 @@ const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
  * signals: {
  *   now, lastTask,
  *   memory: { enabled, total, changed, lastRunAt, intervalMs },
- *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, recheck: { enabled, waiting }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
+ *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, recheck: { enabled, waiting }, readme: { enabled, due, requested }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
  * }
  * Returns every candidate, best first: { task, repo, intent, score, why }. Score 0: nothing to do.
  */
@@ -76,6 +76,11 @@ export function rankProject(signals = {}) {
       const waiting = Number(r.recheck.waiting) || 0;
       // Above a sweep or research at their most overdue: settle what was found before looking for more.
       out.push({ task: 'recheck', repo: r.repo, intent: TASK.recheck, score: waiting ? 65 : 0, why: waiting ? `${plural(waiting, 'uncertain finding')}` : 'no uncertain findings' });
+    }
+    if (r.readme?.enabled) {
+      // Asked for with the button: before everything, like any request from a person. Else it waits for a quiet moment.
+      const score = r.readme.requested ? 1000 : r.readme.due ? 24 : 0;
+      out.push({ task: 'readme', repo: r.repo, intent: TASK.readme, score, why: r.readme.requested ? 'asked for' : r.readme.due ? 'time to look at it' : 'looked at recently' });
     }
     if (r.sweep?.enabled) {
       const age = since(r.sweep.lastSweepAt, now);

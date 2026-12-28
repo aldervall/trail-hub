@@ -580,6 +580,12 @@ export function openDatabase(dbPath) {
   if (!repoCols.has('auto_merge')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 1;');
   }
+  if (!repoCols.has('improve_readme')) {
+    db.exec('ALTER TABLE github_repos ADD COLUMN improve_readme INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!repoCols.has('readme_json')) {
+    db.exec("ALTER TABLE github_repos ADD COLUMN readme_json TEXT NOT NULL DEFAULT '{}';");
+  }
   if (!repoCols.has('bump_version')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN bump_version INTEGER NOT NULL DEFAULT 0;');
   }
