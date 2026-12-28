@@ -9,6 +9,7 @@ import {
   normTerm,
   secretReason,
   splitIdentifier,
+  trailTerms,
 } from '../src/memory-guard.js';
 
 describe('Trail-Code parity memory logic', () => {
@@ -127,6 +128,11 @@ describe('Trail-Code parity memory logic', () => {
     assert.deepEqual(splitIdentifier('max_retries'), ['max', 'retries']);
     assert.equal(normTerm('retries'), 'retry');
     assert.equal(normTerm('caching'), 'cach');
+  });
+
+  it('ignores punctuation around words when building terms', () => {
+    assert.deepEqual(trailTerms('Cache retries.'), trailTerms('Cache retries'));
+    assert.deepEqual(trailTerms('Cache -- retries.'), ['cache', 'retry']);
   });
 
   it('refuses secrets, status logs, and duplicates on save_learning unless superseded', async () => {
