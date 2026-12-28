@@ -27,13 +27,13 @@ export const LIVE_EVERY_MS = 250;
 /**
  * The newest `max` characters of text (whitespace collapsed) and the length of
  * all of it, so a viewer can append only what is new instead of redrawing.
- * Text that looks like a secret is withheld.
+ * Withheld when a secret appears anywhere in the text: the clipped part alone may
+ * hold the rest of a secret without the prefix that gives it away.
  */
 export function tail(text, max) {
   const flat = String(text || '').replace(/\s+/g, ' ').replace(/^ /, '');
-  const clipped = flat.slice(-max);
-  if (clipped && secretReason(clipped)) return { text: '', length: flat.length, hidden: true };
-  return { text: clipped, length: flat.length, hidden: false };
+  if (secretReason(flat)) return { text: '', length: flat.length, hidden: true };
+  return { text: flat.slice(-max), length: flat.length, hidden: false };
 }
 
 /** Subscribe to llm_start / llm_delta / llm_end events. Returns an unsubscribe function. */
@@ -53,8 +53,9 @@ export const llmContext = () => store.getStore() || {};
 export function excerpt(text, max) {
   const flat = String(text || '').replace(/\s+/g, ' ').trim();
   if (!flat) return '';
-  const clipped = flat.length > max ? `${flat.slice(0, max)}…` : flat;
-  return secretReason(clipped) ? '[hidden: looks like a secret]' : clipped;
+  // Check before clipping: a secret cut at the edge no longer looks like one.
+  if (secretReason(flat)) return '[hidden: looks like a secret]';
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 const hostOf = (url) => {
