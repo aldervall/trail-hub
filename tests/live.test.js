@@ -1,6 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -35,6 +36,38 @@ async function startTestServer() {
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   return { app, baseUrl };
 }
+
+it('answers malformed requests and handler errors without crashing the server', async () => {
+  const { app, baseUrl } = await startTestServer();
+  // fetch cannot send these raw paths and Host headers, so use node:http.
+  const rawStatus = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      get({ host: '127.0.0.1', port: app.server.address().port, path, headers, agent: false }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      }).on('error', reject);
+    });
+  try {
+    assert.equal(await rawStatus('//'), 400);
+    assert.equal(await rawStatus('/health', { Host: 'a b' }), 400);
+
+    const originalStatus = app.improvements.status;
+    app.improvements.status = () => {
+      throw new Error('test failure');
+    };
+    try {
+      assert.equal(await rawStatus('/health'), 500);
+    } finally {
+      app.improvements.status = originalStatus;
+    }
+
+    const health = await fetch(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).status, 'ok');
+  } finally {
+    await app.close();
+  }
+});
 
 describe('Live Memory Visualization, TV Pairing & SSE Resilience', () => {
   it('records MCP tool calls with intermediate repo nodes and streams live memory_event frames over SSE', async () => {
