@@ -13,6 +13,12 @@ describe('tolerant JSON from the small local model', () => {
   it('leaves valid JSON and fenced JSON alone', () => {
     assert.deepEqual(parseJsonObject(good).findings.length, 2);
     assert.deepEqual(parseJsonObject('```json\n' + good + '\n```').summary, 's');
+    // Findings often quote code: a code block inside the answer is not the wrapper.
+    const quoting = { findings: [{ body: 'Use:\n```js\nif (x) { return null; }\n```', confidence: 0.93 }] };
+    const json = JSON.stringify(quoting);
+    for (const reply of [json, '```json\n' + json + '\n```', 'Here:\n```json\n' + json + '\n```\nDone {ok}.', 'See ```js\nf({a})\n``` then ' + json]) {
+      assert.deepEqual(parseJsonObject(reply), quoting);
+    }
   });
 
   it('keeps the finished findings when the answer is cut off mid-list', () => {
