@@ -47,14 +47,15 @@ export function secretReason(text) {
   if (!s) return null;
 
   for (const rule of SECRET_RULES) {
-    const m = s.match(rule.re);
-    if (!m) continue;
-    if (rule.checkCapture !== undefined) {
-      const captured = String(m[rule.checkCapture] || '').trim();
-      if (!captured || PLACEHOLDER_RE.test(captured)) continue;
-      if (/^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
+    // Check every match: a placeholder must not hide a real secret after it.
+    for (const m of s.matchAll(new RegExp(rule.re, `${rule.re.flags}g`))) {
+      if (rule.checkCapture !== undefined) {
+        const captured = String(m[rule.checkCapture] || '').trim();
+        if (!captured || PLACEHOLDER_RE.test(captured)) continue;
+        if (/^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
+      }
+      return `Refused: text appears to contain a ${rule.name}. Remove secrets before saving to shared memory.`;
     }
-    return `Refused: text appears to contain a ${rule.name}. Remove secrets before saving to shared memory.`;
   }
   return null;
 }
