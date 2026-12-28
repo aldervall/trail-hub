@@ -299,6 +299,13 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   `GITHUB_CLEANUP_CONFIDENCE`, capped by `GITHUB_MAX_CLEANUP_ISSUES_PER_DAY`.
   A cleanup that would touch more than two files also gets `needs-human`, and the
   AI leaves it to a person.
+- **Waiting findings.** Findings that did not become an issue at once are not left to
+  click through. On every pass, for repos with sweeps on, the AI opens issues for those
+  with confidence ≥ `GITHUB_BACKLOG_CONFIDENCE` (0.8), most serious first, until it has
+  `GITHUB_MAX_OPEN_ISSUES` (10) issues it has not tried to solve yet. The daily caps
+  above do not apply here; set `GITHUB_MAX_OPEN_ISSUES=0` to turn it off. When the file
+  changed after the finding, the finding is set aside and a later sweep may report it
+  again. Less certain findings stay in the tab for a person.
 - **Fixing its own issues.** Open issues labelled `trail-local-ai` are attempted
   on each pass (per-repo **Auto-fix AI issues** toggle in the tab). The local AI
   reads the affected files and memories; if it is confident it writes complete
@@ -318,6 +325,21 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   With PR reviews on, it first waits for its own review of the last commit. A
   confident high-severity finding there, or no review within a day, leaves the PR
   to a person.
+- **Combining its own PRs.** When two or more fix PRs the AI opened are ready (CI
+  passed or the repo has none, and its own review found nothing serious), it merges
+  them into one PR that says `Fixes #N` for each issue, and closes the originals with
+  a link. Later fixes join the same PR while it is open. A PR that conflicts with the
+  others stays on its own. CI and the review run on the combined PR before it can be
+  merged. This also works with automatic merging off.
+- **Raising the version.** Turn on **Raise the version in its PRs** for a repo that
+  needs a new version number with every change (off by default). The hub, not the
+  model, then raises the patch number (1.2.3 → 1.2.4) once per AI PR, in the
+  root `package.json`, `pyproject.toml`, `Cargo.toml` or `VERSION` (or the nearest
+  one, when the root has no version) and in its `package-lock.json`, `uv.lock` or
+  `Cargo.lock`. It also keeps an open PR's version above
+  the default branch's: when that moved on, it updates the branch and raises the
+  version again, so CI and the review run once more. Pre-release versions are
+  left to a person, and the PR says so.
 - **Which issues.** In **AI suggestions → Solve GitHub issues**, an admin picks off,
   issues the AI opened (default), or also unassigned issues from people with access
   to the repo. Issues from strangers are never attempted.

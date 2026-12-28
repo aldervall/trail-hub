@@ -399,9 +399,12 @@
                 <option value="posted">Posted to GitHub</option>
                 <option value="handoff">Handed off</option>
                 <option value="dismissed">Dismissed</option>
+                <option value="outdated">Code changed since</option>
+                <option value="duplicate">Already reported</option>
                 <option value="all">All</option>
               </select>
             </div>
+            <p class="muted xs">With sweeps on, AI opens issues for these by itself, most serious first and a few at a time. Findings it is less than 80% sure of stay here for you.</p>
             <div id="ghFindings" class="stack xs"></div>
           </div>
 
@@ -587,6 +590,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261228b"></script>
+  <script type="module" src="/js/app.js?v=20261228c"></script>
 </body>
 </html>

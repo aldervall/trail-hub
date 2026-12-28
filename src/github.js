@@ -144,6 +144,9 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       }
       return { path: data.path, size: data.size, sha: data.sha, text: Buffer.from(content || '', 'base64').toString('utf8') };
     },
+    /** Did anything change under this path since then? */
+    changedSince: async (installationId, fullName, { path, ref, since }) =>
+      Boolean((await as(installationId, 'GET', `${repoPath(fullName)}/commits?per_page=1&sha=${encodeURIComponent(ref)}&path=${encodeURIComponent(path)}&since=${encodeURIComponent(since)}`))?.length),
     listOpenPulls: (installationId, fullName) =>
       as(installationId, 'GET', `${repoPath(fullName)}/pulls?state=open&per_page=20&sort=updated&direction=desc`),
     getPull: (installationId, fullName, number) => as(installationId, 'GET', `${repoPath(fullName)}/pulls/${number}`),
@@ -200,6 +203,19 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       as(installationId, 'PUT', `${repoPath(fullName)}/pulls/${number}/merge`, {
         body: { sha, merge_method: method, ...(title ? { commit_title: title } : {}) },
       }),
+    /** How far head is from base: `behind_by`, and the `merge_base_commit` they share. */
+    compare: (installationId, fullName, base, head) =>
+      as(installationId, 'GET', `${repoPath(fullName)}/compare/${refPath(base)}...${refPath(head)}`),
+    /** Merges a commit into a branch the AI made. False when they conflict. */
+    mergeInto: (installationId, fullName, { branch, head, message }) =>
+      as(installationId, 'POST', `${repoPath(fullName)}/merges`, { body: { base: branch, head, commit_message: message } }).then(
+        () => true,
+        (err) => (err.status === 409 ? false : Promise.reject(err)),
+      ),
+    updatePull: (installationId, fullName, number, fields) => as(installationId, 'PATCH', `${repoPath(fullName)}/pulls/${number}`, { body: fields }),
+    /** Merges the base branch into a PR's branch; refused if the head moved. */
+    updateBranch: (installationId, fullName, number, sha) =>
+      as(installationId, 'PUT', `${repoPath(fullName)}/pulls/${number}/update-branch`, { body: { expected_head_sha: sha } }),
     /** Deletes a branch the AI created; callers only pass `trail-local-ai/` branches. */
     deleteBranch: (installationId, fullName, branch) =>
       as(installationId, 'DELETE', `${repoPath(fullName)}/git/refs/heads/${refPath(branch)}`),

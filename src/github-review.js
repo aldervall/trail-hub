@@ -24,6 +24,7 @@ import { changeSystem, fixSystem, learnSystem, researchSystem, projectBrief, rev
 import { normalizeAiBrief, parseJson } from './db.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
+import { planVersionBumps } from './version-bump.js';
 
 const SEVERITIES = ['low', 'medium', 'high'];
 const DIFF_BUDGET = 9000;
@@ -36,6 +37,7 @@ const MAX_PATCH_FILES = 2;
 const LEARN_DIFF_BUDGET = 5000;
 const FIX_FILE_BUDGET = 7000;
 const FIX_TRIES = 3; // a model or network failure is tried again before a person gets the issue
+const BACKLOG_CHECKS = 40; // waiting findings looked at per repo and pass
 const MAX_HANDOFFS_PER_DAY = 5; // per repo, so a long issue list does not flood the owner
 const TEAM_ROLES = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const ISSUE_LABEL = 'trail-local-ai';
@@ -45,6 +47,7 @@ const IMPROVEMENT_LABEL = 'improvement';
 const MANIFEST_RE = /(^|\/)(package\.json|requirements[^/]*\.txt|pyproject\.toml|go\.mod|Cargo\.toml|Gemfile|composer\.json|pom\.xml|build\.gradle(\.kts)?|Dockerfile|docker-compose\.ya?ml|compose\.ya?ml)$/i;
 const HUMAN_LABEL = 'needs-human';
 const BRANCH_PREFIX = 'trail-local-ai/';
+const COMBINED_PREFIX = `${BRANCH_PREFIX}combined-`;
 // A brand-new PR may not have its CI checks registered yet: only call a PR
 // "without CI" once it is this old.
 const NO_CI_GRACE_MS = 10 * 60_000;
@@ -397,10 +400,10 @@ export function createGitHubReviewer(
     const info = db
       .prepare(
         `INSERT OR IGNORE INTO github_findings
-           (id, workspace_id, repo, kind, ref, path, line, severity, title, body, confidence, status, github_url, source_hash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, workspace_id, repo, kind, ref, path, line, severity, title, body, confidence, status, github_url, source_hash, extra_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, ws.id, repo, kind, ref, f.path || '', f.line ?? null, f.severity || 'low', f.title || '', f.body || '', f.confidence ?? null, status, url, hash, ts, ts);
+      .run(id, ws.id, repo, kind, ref, f.path || '', f.line ?? null, f.severity || 'low', f.title || '', f.body || '', f.confidence ?? null, status, url, hash, JSON.stringify({ scope: f.scope, sources: f.sources }), ts, ts);
     return info.changes ? id : null;
   }
   const markFinding = (id, status, url = '') =>
@@ -637,6 +640,66 @@ export function createGitHubReviewer(
     return issue;
   }
 
+  /** Opens the issue for a saved finding, with the labels it would have got when it was found. */
+  function openFinding(ws, repoRow, row) {
+    const { scope = '', sources = [] } = parseJson(row.extra_json, {});
+    const kind = row.kind === 'research' ? 'improvement' : row.kind;
+    const labels = [ISSUE_LABEL];
+    if (kind === 'improvement') labels.push(IMPROVEMENT_LABEL);
+    if (kind === 'cleanup') labels.push(CLEANUP_LABEL, ...(scope === 'wide' ? [HUMAN_LABEL] : []));
+    return openIssue(ws, repoRow, row.id, { ...row, kind, sources }, labels);
+  }
+
+  /**
+   * Opens issues for findings that are still waiting (over a daily cap, or not severe
+   * enough to open at once), most serious first. It only tops up: while the AI has
+   * `maxOpenIssues` it has not tried to solve, nothing new is opened. A finding whose file
+   * changed since is set aside, and a later sweep may report it again.
+   */
+  async function openWaitingFindings(ws, repoRow) {
+    const result = { opened: 0, outdated: 0 };
+    const limit = gh.maxOpenIssues ?? 10;
+    if (gh.autoIssue === false || !limit || !repoRow.sweep) return result;
+    const repo = repoRow.full_name;
+    const ref = repoRow.default_branch || 'main';
+    const rows = db
+      .prepare(
+        `SELECT * FROM github_findings
+          WHERE workspace_id = ? AND repo = ? AND status = 'pending' AND confidence >= ?
+            AND (kind IN ('sweep', 'cleanup') OR (kind = 'research' AND extra_json LIKE '%http%'))
+          ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, confidence DESC, created_at LIMIT ?`,
+      )
+      .all(ws.id, repo, gh.backlogConfidence ?? 0.8, BACKLOG_CHECKS);
+    if (!rows.length) return result;
+    // Read strictly: without the list of issues it could open the same ones again.
+    const known = (await client.listIssues(repoRow.installation_id, repo, { labels: ISSUE_LABEL, state: 'all' })) || [];
+    const titles = new Set(known.map((i) => String(i.title || '').toLowerCase()));
+    let room = limit - (await solvableIssues(repoRow, 'own')).length;
+    for (const row of rows) {
+      if (room <= 0) break;
+      if (row.kind !== 'research') {
+        if (await client.changedSince(repoRow.installation_id, repo, { path: row.path, ref, since: row.created_at })) {
+          // A new hash, so the same problem can be reported again if it is still there.
+          db.prepare("UPDATE github_findings SET status = 'outdated', source_hash = ?, updated_at = ? WHERE id = ?").run(sha('outdated', row.id), new Date().toISOString(), row.id);
+          result.outdated += 1;
+          continue;
+        }
+      }
+      const title = `[local AI] ${row.title}`.toLowerCase();
+      const file = row.line ? await client.getFile(repoRow.installation_id, repo, row.path, ref) : null;
+      if (titles.has(title) || alreadyReported(known, row, file?.text)) {
+        markFinding(row.id, 'duplicate');
+        continue;
+      }
+      const issue = await openFinding(ws, repoRow, row);
+      titles.add(title);
+      known.push({ state: 'open', ...issue });
+      result.opened += 1;
+      room -= 1;
+    }
+    return result;
+  }
+
   function researchIssuesToday(repo) {
     const since = new Date(Date.now() - 86_400_000).toISOString();
     return db.prepare("SELECT COUNT(*) AS c FROM github_findings WHERE repo = ? AND kind = 'research' AND status = 'posted' AND updated_at >= ?").get(repo, since).c;
@@ -860,7 +923,7 @@ export function createGitHubReviewer(
         '2. Find the code: `trail ask` / `trail grep "<symbol>"` (or grep). Before you change a symbol, run `trail callers <symbol> --depth 2` to see everything it touches.',
         '3. Skills: if get_context returns a skill for this kind of task, run it with use_skill and follow it.',
         '4. Current practice: for any API or dependency involved, check its official docs for the current way. Prefer built-ins over new dependencies, and the simplest change that is right.',
-        `5. Fix: a minimal change on a new branch (fix/issue-${issue.number}). Add or adjust a test that fails before the fix, then run the relevant tests.`,
+        `5. Fix: a minimal change on a new branch (fix/issue-${issue.number}). Add or adjust a test that fails before the fix, then run the relevant tests.${repoRow.bump_version ? ' Raise the version number in the same PR (and its lock file).' : ''}`,
         '6. Guardrails: before committing, call check_diff (or run `trail check`). Fix a conflict, or say in the PR why the change is right anyway.',
         `7. Open a pull request that says "Fixes #${issue.number}". If you learned something a teammate would otherwise get wrong, save it with save_learning. Never push directly to ${branch}.`,
       ].join('\n'),
@@ -869,6 +932,7 @@ export function createGitHubReviewer(
       .join('\n\n');
   }
 
+  const refreshedAt = new Map(); // repo#number -> when a PR's version was last refreshed: its CI and review start over then
   const fixTries = new Map(); // issue hash -> failed tries since the hub started
   const issueHash = (repo, issue) => sha('issue_fix', repo, Number(issue.number), String(issue.title || ''), String(issue.body || ''));
   const handled = (hash) => Boolean(db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(hash));
@@ -936,6 +1000,62 @@ export function createGitHubReviewer(
     }
     return { prepared, reason: prepared.length ? '' : 'the file was already fixed' };
   }
+
+  /**
+   * Version files to raise with a change, for repos that ask for it. `ref` is what the
+   * change is written on; the version must end up above the one on `base`.
+   */
+  async function versionBumps(repoRow, { changed, ref, base, prepared = [], align = false }) {
+    if (!repoRow.bump_version) return { files: [], note: '' };
+    const get = (path, at) => client.getFile(repoRow.installation_id, repoRow.full_name, path, at);
+    const tree = await client.getTree(repoRow.installation_id, repoRow.full_name, ref);
+    const { files, found } = await planVersionBumps({
+      changed,
+      align,
+      paths: tree.map((t) => t.path),
+      read: async (path) => {
+        const own = prepared.find((p) => p.path === path); // the fix itself edits this file
+        return own ? { text: own.content, sha: own.sha } : get(path, ref);
+      },
+      // A file missing on the base is a new package; any other failure must not pass as one.
+      readBase: (path) => get(path, base).catch((err) => (err.status === 404 ? null : Promise.reject(err))),
+    });
+    const note = files.length
+      ? `Version raised: ${files.map((f) => `\`${f.path}\` ${f.from} → ${f.to}`).join(', ')}.`
+      : found
+        ? ''
+        : 'This repo asks for a version raise, but I found no plain x.y.z version for these files. Please raise it yourself.';
+    return { files, note };
+  }
+
+  /**
+   * Keeps an open PR's version above the base's, which moves with every merge. On a branch
+   * that is behind, the version is first set to the base's (identical edits on both sides
+   * merge cleanly) and the base merged in; a later pass then raises it.
+   * True when the branch changed, so CI and the review have to run again.
+   */
+  async function refreshVersion(repoRow, pr, number) {
+    if (!repoRow.bump_version) return false;
+    const repo = repoRow.full_name;
+    const base = pr.base?.ref || repoRow.default_branch || 'main';
+    const changed = ((await client.getPullFiles(repoRow.installation_id, repo, number)) || []).map((f) => f.filename);
+    const { files } = await versionBumps(repoRow, { changed, ref: pr.head.sha, base });
+    if (!files.length) return false;
+    const { behind_by: behind } = await client.compare(repoRow.installation_id, repo, base, pr.head.sha);
+    const writes = behind > 0 ? (await versionBumps(repoRow, { changed, ref: pr.head.sha, base, align: true })).files : files;
+    let head = pr.head.sha;
+    for (const file of writes) {
+      const message = behind > 0 ? `Match version ${file.to} on ${base}` : `Raise version to ${file.to}`;
+      const written = await client.putFile(repoRow.installation_id, repo, { path: file.path, content: file.content, sha: file.sha, branch: pr.head.ref, message });
+      head = written?.commit?.sha || head;
+    }
+    if (behind > 0) await client.updateBranch(repoRow.installation_id, repo, number, head);
+    refreshedAt.set(`${repo}#${number}`, Date.now());
+    return true;
+  }
+
+  /** The fix's files plus the raised version files; a file in both is written once. */
+  const withBumps = (prepared, bumps) => [...prepared.filter((p) => !bumps.some((b) => b.path === p.path)), ...bumps];
 
   /**
    * One issue: a fix PR when the model is confident, else a handoff comment.
@@ -1008,9 +1128,10 @@ export function createGitHubReviewer(
           if (existing) {
             reason = `a fix branch already exists (${branch})`;
           } else {
+            const version = await versionBumps(repoRow, { changed: files, ref: baseSha, base: baseSha, prepared });
             await client.createRef(repoRow.installation_id, repo, { branch, sha: baseSha });
             branched = true;
-            for (const patch of prepared) {
+            for (const patch of withBumps(prepared, version.files)) {
               await client.putFile(repoRow.installation_id, repo, {
                 path: patch.path,
                 content: patch.content,
@@ -1029,6 +1150,7 @@ export function createGitHubReviewer(
                 `Fixes #${number}`,
                 summary,
                 details,
+                version.note,
                 autoMerge
                   ? `${mention} this is merged automatically once every CI check passes (never without CI). Close it to stop that. Generated by a small local model.`
                   : `${mention} please review before merging. Generated by a small local model; verify every line and run the tests.`,
@@ -1115,6 +1237,7 @@ export function createGitHubReviewer(
     let reason = '';
     let summary = '';
     let prepared = [];
+    let version = { files: [], note: '' };
     try {
       const { output } = await runToolAgent({
         db,
@@ -1149,6 +1272,11 @@ export function createGitHubReviewer(
         const ready = await preparePatches(ws, repoRow, output, headRef);
         prepared = ready.prepared;
         reason = ready.reason;
+        if (!reason && own && repoRow.bump_version) {
+          // Once per PR: compare with where the branch started, not with a base that moved on.
+          const start = await client.compare(repoRow.installation_id, repo, pull.base?.ref || repoRow.default_branch || 'main', headRef);
+          version = await versionBumps(repoRow, { changed: prepared.map((p) => p.path), ref: pull.head.sha, base: start.merge_base_commit.sha, prepared });
+        }
       }
     } catch (err) {
       if (err?.name === 'LocalAiOffError') throw err;
@@ -1160,7 +1288,7 @@ export function createGitHubReviewer(
     if (reason) {
       body = `${who}I could not make this change safely: ${reason}.`;
     } else if (own) {
-      for (const patch of prepared) {
+      for (const patch of withBumps(prepared, version.files)) {
         await client.putFile(repoRow.installation_id, repo, {
           path: patch.path,
           content: patch.content,
@@ -1171,7 +1299,7 @@ export function createGitHubReviewer(
       }
       pushed = true;
       count('fixes', 1);
-      body = [`${who}I pushed the change to \`${headRef}\`. ${summary}`, prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n'), '_Generated by a small local model; CI runs again before anything merges._']
+      body = [`${who}I pushed the change to \`${headRef}\`. ${summary}`, prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n'), version.note, '_Generated by a small local model; CI runs again before anything merges._']
         .filter(Boolean)
         .join('\n\n');
     } else {
@@ -1263,44 +1391,125 @@ export function createGitHubReviewer(
     return { done, flagged: flagged?.title || '' };
   }
 
+  const combineTried = new Set(); // sets of heads that would not go together: not tried again until one changes
+
   /**
-   * Squash-merge the fix PRs this AI opened once CI is green and its own review,
-   * when reviews are on, found nothing serious. Only PRs recorded
-   * as its own fixes and on its own branch; never a PR a person opened. A PR it
-   * cannot merge gets one comment and is left to a person.
+   * Puts the AI's ready fix PRs into one PR: into its open combined PR when that is one of
+   * them, else into a new one. A PR that conflicts with the rest stays on its own. The
+   * originals are closed with a link, and their findings follow the combined PR.
+   * Returns the combined PR's number, or 0 when nothing could be combined.
+   */
+  async function combinePulls(ws, repoRow, ready) {
+    const repo = repoRow.full_name;
+    const inst = repoRow.installation_id;
+    const base = repoRow.default_branch || 'main';
+    const tried = `${repo}:${ready.map((r) => r.pr.head.sha).sort().join(',')}`;
+    if (combineTried.has(tried)) return 0;
+    const target = ready.find((r) => r.pr.head.ref.startsWith(COMBINED_PREFIX));
+    const branch = target?.pr.head.ref || `${COMBINED_PREFIX}${Date.now().toString(36)}`;
+    let pr = target?.pr || null;
+    const joined = [];
+    try {
+      if (!target) {
+        const baseRef = await client.getRef(inst, repo, base);
+        await client.createRef(inst, repo, { branch, sha: baseRef.object.sha });
+      }
+      for (const item of ready) {
+        if (item === target) continue;
+        if (await client.mergeInto(inst, repo, { branch, head: item.pr.head.sha, message: `Add #${item.number}: ${item.pr.title}`.slice(0, 200) })) joined.push(item);
+      }
+      if (joined.length + (target ? 1 : 0) < 2) {
+        combineTried.add(tried);
+        return 0;
+      }
+      const rows = [...(target ? [target] : []), ...joined].flatMap((r) => r.rows);
+      const issues = [...new Set(rows.map((r) => r.ref.replace('issue', '')))];
+      const fields = {
+        title: `[local AI] ${issues.length} fixes: ${issues.join(', ')}`.slice(0, 150),
+        body: [
+          HEADER,
+          `${mentionFor(config, repo)} these fixes are combined into one pull request.`,
+          rows.map((r) => `Fixes ${r.ref.replace('issue', '')}: ${r.title}${r.body ? `\n${r.body}` : ''}`).join('\n\n'),
+        ].join('\n\n'),
+      };
+      pr = target ? { ...target.pr, ...(await client.updatePull(inst, repo, target.number, fields)) } : await client.createPull(inst, repo, { ...fields, head: branch, base });
+    } finally {
+      if (!pr) await client.deleteBranch(inst, repo, branch).catch(() => {});
+    }
+    refreshedAt.set(`${repo}#${pr.number}`, Date.now());
+    // Not markFinding: a new updated_at would count these fixes against today's limit again.
+    const follow = db.prepare('UPDATE github_findings SET github_url = ? WHERE id = ?');
+    for (const row of joined.flatMap((r) => r.rows)) follow.run(pr.html_url, row.id);
+    for (const item of joined) {
+      await client.createIssueComment(inst, repo, item.number, `Combined into #${pr.number}, so I am closing this one.`).catch(() => {});
+      await client.updatePull(inst, repo, item.number, { state: 'closed' });
+      await client.deleteBranch(inst, repo, item.pr.head.ref).catch(() => {});
+    }
+    publish(ws, 'ai_github_combine', `Combined ${joined.map((r) => `#${r.number}`).join(', ')} into ${repo}#${pr.number}`, {
+      nodeIds: memNodes(ws, repo),
+      meta: { repo, number: pr.number, url: pr.html_url },
+    });
+    return pr.number;
+  }
+
+  /**
+   * Looks after the open fix PRs this AI opened: keeps their version current, and
+   * combines the ready ones (CI green or none, nothing serious in its own review) into one PR.
+   * With auto-merge on it squash-merges a ready PR, and one it cannot merge gets one
+   * comment and is left to a person. Only PRs recorded as its own fixes and on its own
+   * branch; never a PR a person opened.
    */
   async function mergeOwnPulls(ws, repoRow) {
     const result = { merged: 0, waiting: 0, errors: [] };
-    if (gh.autoMerge === false || !repoRow.auto_merge) return result;
+    const autoMerge = gh.autoMerge !== false && Boolean(repoRow.auto_merge);
     const repo = repoRow.full_name;
     const mention = mentionFor(config, repo);
-    const rows = db
-      .prepare("SELECT id, github_url FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'issue_fix' AND status = 'posted'")
-      .all(ws.id, repo);
-    for (const row of rows) {
+    const pulls = new Map(); // PR number -> its findings; a combined PR has several
+    for (const row of db
+      .prepare("SELECT id, ref, title, body, status, github_url FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'issue_fix' AND status IN ('posted', 'needs_merge') ORDER BY created_at")
+      .all(ws.id, repo)) {
       const number = Number(String(row.github_url).match(/\/pull\/(\d+)/)?.[1]);
-      if (!number) continue;
+      if (number) pulls.set(number, [...(pulls.get(number) || []), row]);
+    }
+    const mark = (rows, status) => rows.forEach((row) => markFinding(row.id, status, row.github_url));
+    const ready = [];
+    for (const [number, rows] of pulls) {
       const leave = async (status, why) => {
-        markFinding(row.id, status, row.github_url);
+        if (!autoMerge) return; // a person merges here anyway
+        if (rows.every((row) => row.status === status)) return; // already said; it stays open to be combined
+        mark(rows, status);
         await client.createIssueComment(repoRow.installation_id, repo, number, `${mention} I am not merging this automatically: ${why} Please review and merge it yourself.`).catch(() => {});
       };
       try {
         const pr = await client.getPull(repoRow.installation_id, repo, number);
         if (!pr) continue;
         if (pr.merged || pr.state !== 'open') {
-          markFinding(row.id, pr.merged ? 'merged' : 'closed', row.github_url);
+          mark(rows, pr.merged ? 'merged' : 'closed');
           continue;
         }
         const branch = String(pr.head?.ref || '');
         if (!branch.startsWith(BRANCH_PREFIX) || pr.draft) continue;
         const headSha = pr.head?.sha;
-        const ci = await ciState(repoRow, headSha);
-        if (ci === 'pending' || (ci === 'none' && Date.now() - Date.parse(pr.created_at || 0) < NO_CI_GRACE_MS)) {
-          result.waiting += 1;
-          continue;
+        const review = ownReview(repo, number, headSha);
+        // Before CI: a version check fails, or the version line conflicts, once main moved on.
+        if (!review.flagged) {
+          let refreshed;
+          try {
+            refreshed = await refreshVersion(repoRow, pr, number);
+          } catch (err) {
+            if (err.status !== 422) throw err;
+            await leave('merge_conflict', `I could not bring it up to date with ${repoRow.default_branch || 'main'}.`);
+            continue;
+          }
+          if (refreshed) {
+            result.waiting += 1;
+            continue;
+          }
         }
-        if (ci === 'none') {
-          await leave('needs_merge', 'this repository has no CI checks, and I only merge once checks pass.');
+        const since = Math.max(Date.parse(pr.created_at || 0), refreshedAt.get(`${repo}#${number}`) || 0);
+        const ci = await ciState(repoRow, headSha);
+        if (ci === 'pending' || (ci === 'none' && Date.now() - since < NO_CI_GRACE_MS)) {
+          result.waiting += 1;
           continue;
         }
         if (ci === 'failed') {
@@ -1315,24 +1524,46 @@ export function createGitHubReviewer(
           await leave('merge_conflict', `it conflicts with ${repoRow.default_branch || 'main'}.`);
           continue;
         }
-        const review = ownReview(repo, number, headSha);
         if (review.flagged) {
           await leave('review_flagged', `my own review found a serious problem: ${review.flagged}.`);
           continue;
         }
-        if (repoRow.review_prs && !review.done) {
-          if (Date.now() - Date.parse(pr.created_at || 0) < REVIEW_WAIT_MS) result.waiting += 1;
+        // Without CI a person merges it, so there is nothing to wait for.
+        if (ci !== 'none' && repoRow.review_prs && !review.done) {
+          if (Date.now() - since < REVIEW_WAIT_MS) result.waiting += 1;
           else await leave('needs_merge', 'I could not finish reviewing it within a day.');
           continue;
         }
-        await client.mergePull(repoRow.installation_id, repo, number, { sha: headSha, title: `${pr.title} (#${number})`.slice(0, 200) });
-        markFinding(row.id, 'merged', row.github_url);
-        await client.deleteBranch(repoRow.installation_id, repo, branch).catch(() => {});
+        ready.push({ number, pr, rows, leave, noCi: ci === 'none' });
+      } catch (err) {
+        result.errors.push(`merge #${number}: ${err.message}`);
+      }
+    }
+
+    if (ready.length > 1) {
+      try {
+        // The combined PR is a new commit, so its own CI and review come first.
+        if (await combinePulls(ws, repoRow, ready)) {
+          result.waiting += 1;
+          return result;
+        }
+      } catch (err) {
+        result.errors.push(`combine: ${err.message}`);
+        return result;
+      }
+    }
+    // Several left here conflict with each other: merge one, and check the rest against it next pass.
+    for (const item of ready.filter((r) => r.noCi)) await item.leave('needs_merge', 'this repository has no CI checks, and I only merge once checks pass.');
+    for (const { number, pr, rows } of autoMerge ? ready.filter((r) => !r.noCi).slice(0, 1) : []) {
+      try {
+        await client.mergePull(repoRow.installation_id, repo, number, { sha: pr.head.sha, title: `${pr.title} (#${number})`.slice(0, 200) });
+        mark(rows, 'merged');
+        await client.deleteBranch(repoRow.installation_id, repo, pr.head.ref).catch(() => {});
         result.merged += 1;
         count('merges', 1);
         publish(ws, 'ai_github_merge', `Merged ${repo}#${number} after CI passed`, {
           nodeIds: memNodes(ws, repo),
-          meta: { repo, number, url: pr.html_url || row.github_url },
+          meta: { repo, number, url: pr.html_url || rows[0].github_url },
         });
       } catch (err) {
         result.errors.push(`merge #${number}: ${err.message}`);
@@ -1460,11 +1691,10 @@ export function createGitHubReviewer(
         if (phase !== 'reviews') {
           const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= aiSchedules(db, config).github.intervalMs;
           if (repoRow.sweep && due) result.swept = (await sweepRepo(ws, repoRow)).swept;
-          if (gh.autoMerge !== false && repoRow.auto_merge) {
-            const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
-            result.merged = merges.merged;
-            result.errors.push(...merges.errors);
-          }
+          const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
+          result.merged = merges.merged;
+          result.errors.push(...merges.errors);
+          await openWaitingFindings(ws, repoRow).catch((err) => result.errors.push(`findings: ${err.message}`));
           if (gh.autoFix !== false && repoRow.auto_fix) {
             try {
               const fixes = await fixIssues(ws, repoRow);
@@ -1510,17 +1740,18 @@ export function createGitHubReviewer(
     return out;
   }
 
-  /** One task on one repo: a ranked 'fix' or 'sweep', or 'merge' (the AI's own green PRs, no model call). */
+  /** One task on one repo: a ranked 'fix' or 'sweep', or 'merge' (upkeep without a model call: combine and merge the AI's own green PRs, open issues for waiting findings). */
   async function runTaskInner(ws, task, repo) {
     const repoRow = reposFor(ws.id).find((r) => r.full_name === repo);
     const result = { repo, task, swept: 0, prs: 0, merged: 0, errors: [] };
     if (!repoRow) return result;
     try {
       ensureRepoOnWorkspace(db, ws.id, repoShortName(repoRow.full_name));
-      if (task === 'merge' && gh.autoMerge !== false && repoRow.auto_merge) {
+      if (task === 'merge') {
         const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
         result.merged = merges.merged;
         result.errors.push(...merges.errors);
+        await openWaitingFindings(ws, repoRow).catch((err) => result.errors.push(`findings: ${err.message}`));
       }
       if (task === 'sweep') {
         const swept = await sweepRepo(ws, repoRow);
@@ -1567,5 +1798,5 @@ export function createGitHubReviewer(
     return rows.length;
   }
 
-  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, repoFolders, enqueue, pending: () => queue.size };
+  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, repoFolders, enqueue, pending: () => queue.size };
 }

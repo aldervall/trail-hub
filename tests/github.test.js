@@ -536,6 +536,8 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       headers: { cookie, 'content-type': 'application/json' },
       body: JSON.stringify({ full_name: 'acme/widget', auto_merge: false }),
     });
+    const flags = () => ({ ...app.db.prepare("SELECT auto_merge, bump_version FROM github_repos WHERE full_name = 'acme/widget'").get() });
+    assert.deepEqual(flags(), { auto_merge: 0, bump_version: 0 }, 'raising the version is off until someone asks for it');
     ci.set('fixsha', { runs: [{ status: 'completed', conclusion: 'success' }, { status: 'completed', conclusion: 'skipped' }], statuses: [{ state: 'success' }] });
     await runGithubPass();
     assert.equal(merges.length, 0, 'the per-repo toggle stops merging');
