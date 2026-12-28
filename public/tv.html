@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1600" />
   <title>Trail Live — TV Memory Map</title>
-  <link rel="stylesheet" href="/css/tv.css?v=20261215v" />
+  <link rel="stylesheet" href="/css/tv.css?v=20261228c" />
 </head>
 <body>
   <!-- TV Pairing / Auth Screen (shown only until paired or signed in) -->
@@ -45,7 +45,8 @@
   <div id="tvMapScreen" class="tv-map-screen" hidden>
     <canvas id="tvGraphCanvas"></canvas>
 
-    <header class="tv-topbar">
+    <header id="tvHead" class="tv-head">
+    <div class="tv-topbar">
       <div class="tv-topbar-left">
         <div class="tv-brand">
           <span class="tv-brand-dot"></span>
@@ -65,10 +66,7 @@
         </span>
       </div>
 
-      <div id="tvAiStats" class="tv-ai-stats" hidden aria-label="What AI has done"></div>
-
       <div class="tv-topbar-right">
-        <span id="tvLlm" class="tv-llm" hidden title="AI activity: calls in flight and the last answer's speed"></span>
         <span id="tvClock" class="tv-clock">--:--</span>
         <div class="tv-controls-wrap">
           <button id="tvControlsBtn" class="tv-btn" type="button" aria-expanded="false" aria-controls="tvControlsPopover">Controls</button>
@@ -78,10 +76,26 @@
             <button id="tvLayoutBtn" class="tv-btn" type="button">Layout: Constellation</button>
             <button id="tvFitBtn" class="tv-btn" type="button">Fit Graph</button>
             <button id="tvPulseBtn" class="tv-btn" type="button" title="Trigger a lightweight test pulse">Test Pulse</button>
+            <span id="tvLlm" class="tv-stats" hidden></span>
             <span id="tvStats" class="tv-stats">0 nodes</span>
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Is the hub working, waiting, paused, failing or gone, and what it did last: readable from the sofa -->
+    <section id="tvBanner" class="tv-banner unknown" aria-label="Hub status">
+      <svg id="tvBannerIcon" class="tv-banner-icon" viewBox="0 0 24 24" aria-hidden="true"></svg>
+      <div class="tv-banner-body">
+        <p class="tv-banner-line"><b id="tvBannerWord">Connecting</b><span id="tvBannerText" class="tv-banner-text"></span><span id="tvBannerTime" class="tv-banner-time"></span></p>
+        <p id="tvBannerDetail" class="tv-banner-detail"></p>
+      </div>
+    </section>
+
+    <div class="tv-counts">
+      <div id="tvToday" class="tv-today" aria-label="What the AI did today"></div>
+      <div id="tvAiStats" class="tv-ai-stats" hidden aria-label="What the AI has done in all"></div>
+    </div>
     </header>
 
     <!-- Points at the node the current event touches while the camera is zoomed in -->
@@ -91,18 +105,21 @@
     <svg id="tvRepoLinks" class="tv-repo-links" aria-hidden="true"></svg>
     <div id="tvRepoCards" class="tv-repo-cards"></div>
 
-    <!-- What AI does next: each project's best-ranked task -->
-    <section id="tvQueue" class="tv-queue" hidden aria-label="Up next">
-      <h2>Up next</h2>
-      <ol id="tvQueueList"></ol>
-    </section>
+    <aside id="tvSide" class="tv-side">
+      <!-- What AI does next: each project's best-ranked task -->
+      <section id="tvQueue" class="tv-queue" hidden aria-label="Up next">
+        <h2>Up next</h2>
+        <ol id="tvQueueList"></ol>
+      </section>
 
-    <!-- Frameless low-opacity log in bottom-right corner; lights up when streaming -->
-    <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
-      <ol id="tvLogLines" class="tv-log-lines"></ol>
-    </section>
+      <!-- Newest line last; running calls show their thinking here -->
+      <section id="tvLog" class="tv-log" aria-live="polite" aria-label="Live activity">
+        <h2>Latest</h2>
+        <ol id="tvLogLines" class="tv-log-lines"></ol>
+      </section>
+    </aside>
   </div>
 
-  <script type="module" src="/js/tv.js?v=20261228e"></script>
+  <script type="module" src="/js/tv.js?v=20261228za"></script>
 </body>
 </html>

@@ -103,14 +103,22 @@ const BRAIN_MARK = new Path2D(
     'M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
 );
 const GITHUB_MARK = new Path2D('M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z');
+const TV_RULE_COLOR = '#a5b4fc';
 const HOT_MS = 90_000; // a project stays "working" (big cell) this long after an event
+const TV_MAX_W = 1920; // Android TV draws apps in full HD at most, also on a 4K panel
+const TV_MAX_H = 1080;
+const MOTION_SCALE_MIN = 0.625; // lowest share of full resolution while things move
+const SHARPEN_AFTER_MS = 1000; // stillness before going back to full resolution
+const IDLE_CHECK_MS = 30; // how often a TV with nothing to draw looks for something new
 const ACTIVE_MS = 10 * 60_000; // projects idle longer than this are dimmed
 const HUB_TYPES = new Set(['repo', 'brand', 'deck']);
 const MEMORY_TYPES = new Set(['rule', 'learning', 'skill']);
 
-function relativeTime(ms) {
+const STATE_COLORS = { working: '#38bdf8', waiting: '#a7b8cc', attention: '#fbbf24', paused: '#c4b5fd', unknown: '#94a3b8' };
+
+function relativeTime(ms, now) {
   if (!ms) return 'no activity yet';
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  const s = Math.max(0, Math.round((now - ms) / 1000));
   if (s < 15) return 'active just now';
   if (s < 60) return `active ${s}s ago`;
   const m = Math.round(s / 60);
@@ -197,10 +205,12 @@ export class MemoryGraphView {
     // TV rendering quality: a still picture is drawn at full device resolution (sharp);
     // while things move, slow boxes may use a lower, adaptive resolution (smooth).
     this.topInset = TV_TOP; // measured top-bar height on the TV
+    this.ui = 0; // TV page: size of its body text in px, so the canvas text matches it (0 = built-in sizes)
+    this.projectStates = new Map(); // workspaceId -> { state, label, reason }, set by the TV page
     this.renderScale = 1; // current internal resolution factor
     this.motionScale = 1; // learned factor used while animating
-    this.sharp = true; // the last frame was a full-resolution still
-    this._idleSince = 0;
+    this.sharp = true; // drawing at full resolution
+    this._idleSince = 0; // when something last moved
     this._drawMsAvg = 0;
     this._scaleCheckAt = 0;
     this._staticCanvas = null;
@@ -220,17 +230,40 @@ export class MemoryGraphView {
     this.startLoop();
   }
 
+  /** The clock for activity times. The TV page replaces it with the hub's: a TV's own is often wrong. */
+  now() {
+    return Date.now();
+  }
+
+  /** Project activity from the newest memory and the running calls, so cells sort sensibly before any live event. */
+  seedActivity() {
+    for (const n of this.nodes) {
+      const t = Math.min(Date.parse(n.meta?.updated_at || ''), this.now() - HOT_MS);
+      if (t > (this.activity.get(n.workspaceId) || 0)) this.activity.set(n.workspaceId, t);
+    }
+    // A model call may have been reported before the graph was here.
+    for (const [id, st] of this.llm) {
+      if (this.clusters.has(id) && [...st.calls.values()].some((c) => c.kind !== 'embed')) this.activity.set(id, this.now());
+    }
+  }
+
+  /** On the TV page an amber mark means trouble, so a rule memory is a calm diamond there. */
+  nodeColor(n) {
+    if (this.ui && n.type === 'rule') return TV_RULE_COLOR;
+    return NODE_COLORS[n.type];
+  }
+
   markDirty(staticChanged = true) {
     this._dirty = true;
     if (staticChanged) this._staticDirty = true;
   }
 
-  /** Pixel ratio for the canvas. TV: capped at 1x on >=1200px (1.2x below) to stay under Mali GPU surface caps. */
+  /** Pixel ratio for the canvas. TV: enough for full HD, which is also the GPU's largest surface, and at least 1x. */
   pixelRatio() {
     const device = window.devicePixelRatio || 1;
     if (!this.tvDisplay) return Math.min(device, 2);
-    const cap = this.width >= 1200 ? 1 : 1.2;
-    return Math.min(device, cap) * this.renderScale;
+    const fullHd = Math.min(TV_MAX_W / this.width, TV_MAX_H / this.height);
+    return Math.min(device, Math.max(1, fullHd)) * this.renderScale;
   }
 
   /** The TV tells the graph how much space its top bar and side panels take. */
@@ -253,11 +286,36 @@ export class MemoryGraphView {
     this.markDirty();
   }
 
+  /** The TV page's text size; canvas text follows it, so both read from the same distance. */
+  setUiSize(px) {
+    if (Math.abs(px - this.ui) < 0.2) return;
+    this.ui = px;
+    if (this.cellMode) this.computeCells();
+    this.markDirty();
+  }
+
+  /** What each project is doing, in words, for its cell header. */
+  setProjectStates(states) {
+    const same = states.size === this.projectStates.size && [...states].every(([id, s]) => {
+      const old = this.projectStates.get(id);
+      return old && old.state === s.state && old.reason === s.reason;
+    });
+    if (same) return;
+    this.projectStates = states;
+    this.markDirty();
+  }
+
+  /** Height of a cell's name and state lines; a tall cell also has a line for the reason. */
+  cellHeader(h) {
+    return this.ui * (h > this.ui * 16 ? 5.1 : 3.9);
+  }
+
   /** Change only the backing-store resolution (no layout work), then redraw. */
   applyPixelRatio() {
     const dpr = this.pixelRatio();
-    const w = Math.floor(this.width * dpr);
-    const h = Math.floor(this.height * dpr);
+    // The small addition keeps rounding errors from making the canvas a pixel short, which blurs it.
+    const w = Math.floor(this.width * dpr + 0.001);
+    const h = Math.floor(this.height * dpr + 0.001);
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -268,12 +326,10 @@ export class MemoryGraphView {
 
   resize() {
     const rect = this.canvas.parentElement.getBoundingClientRect();
-    const dpr = this.pixelRatio();
     this.width = Math.max(300, rect.width);
     this.height = Math.max(240, rect.height);
-    this.canvas.width = Math.floor(this.width * dpr);
-    this.canvas.height = Math.floor(this.height * dpr);
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Every graph reload comes through here; a canvas that keeps its size keeps its memory too.
+    this.applyPixelRatio();
     if (this.cellMode) {
       this.computeCells();
       if (!this.focusedWs) this.fitToScreen();
@@ -286,12 +342,6 @@ export class MemoryGraphView {
     return this.tvDisplay && this.layout === 'constellation' && this.clusters.size > 1;
   }
 
-  /** Width of the free-floating activity-log text along the right edge (0 on narrow screens). */
-  get logColumnWidth() {
-    if (!this.cellMode || this.width < 900) return 0;
-    return Math.round(Math.max(420, Math.min(540, this.width * 0.29)));
-  }
-
   computeCells() {
     const list = [...this.clusters.values()];
     const n = list.length;
@@ -300,7 +350,7 @@ export class MemoryGraphView {
     const rightIn = this.rightInset || 0;
     const W = Math.max(240, this.width - leftIn - rightIn);
     const H = Math.max(200, this.height - this.topInset);
-    const now = Date.now();
+    const now = this.now();
     const order = [...list].sort(
       (a, b) => (this.activity.get(b.id) || 0) - (this.activity.get(a.id) || 0) || String(a.label).localeCompare(String(b.label)),
     );
@@ -349,6 +399,15 @@ export class MemoryGraphView {
       cl.cx = x + w / 2;
       cl.cy = y + h / 2 + 14;
       cl.R = Math.max(40, Math.min(w, h - 60) * 0.36);
+      if (this.ui) {
+        // The ring gets the space under the header, and moves left when a folder map fits beside it.
+        const head = this.cellHeader(h);
+        const room = h - head - this.ui;
+        cl.R = Math.max(24, Math.min(w * 0.9, room) / 2.7);
+        cl.cy = y + head + room / 2;
+        const spare = w - cl.R * 2.6;
+        if (spare > this.ui * 13) cl.cx = x + cl.R * 1.3 + Math.min(spare * 0.12, this.ui * 2);
+      }
       this.cellSlots.push(cl.cell);
     }
 
@@ -373,8 +432,8 @@ export class MemoryGraphView {
         }
       }
       // Keep repos/brand clear of the hub: hub radius + node radius + a gap, never less than 0.45 R.
-      const innerScale = Math.max(0.55, Math.min(1, cl.R / 95));
-      const innerR = Math.max(cl.R * 0.45, (21 + 14) * innerScale + 16);
+      const innerScale = Math.max(this.ui ? 0.3 : 0.55, Math.min(1, cl.R / 95));
+      const innerR = Math.max(cl.R * 0.45, (21 + 14) * innerScale + (this.ui ? 16 * innerScale : 16));
       inner.forEach((node, k) => {
         // Start below the hub: the chip under a repo then never covers the hub.
         const a = Math.PI / 2 + (k / Math.max(1, inner.length)) * Math.PI * 2;
@@ -382,7 +441,7 @@ export class MemoryGraphView {
         node.ty = cl.cy + Math.sin(a) * innerR;
       });
       // Small cells (e.g. a 960x540 TV box): shrink the nodes so the rings never overlap.
-      const scale = Math.max(0.55, Math.min(1, cl.R / 95));
+      const scale = Math.max(this.ui ? 0.3 : 0.55, Math.min(1, cl.R / 95));
       for (const node of nodes) node.radius = (node.baseRadius || node.radius) * scale;
       const twoRings = outer.length > 22;
       outer.forEach((node, k) => {
@@ -402,7 +461,7 @@ export class MemoryGraphView {
   refreshCells() {
     if (!this.cellMode) return;
     const lead = [...this.activity.entries()].sort((a, b) => b[1] - a[1])[0];
-    const hot = this.clusters.size >= 4 && lead && Date.now() - lead[1] < HOT_MS ? lead[0] : null;
+    const hot = this.clusters.size >= 4 && lead && this.now() - lead[1] < HOT_MS ? lead[0] : null;
     if (hot !== this.hotWs) {
       this.computeCells();
       if (!this.focusedWs) this.fitToScreen();
@@ -415,26 +474,24 @@ export class MemoryGraphView {
     if (!cl?.cell) return false;
     const { x, y, w, h } = cl.cell;
     const H = this.height - this.topInset;
-    const zoom = Math.max(0.6, Math.min(2.2, Math.min(this.width / (w * 1.3), H / (h * 1.3))));
+    const left = this.leftInset || 0;
+    const right = this.rightInset || 0;
+    const zoom = Math.max(0.6, Math.min(2.2, Math.min((this.width - left - right) / (w * 1.3), H / (h * 1.3))));
     const cx = x + w / 2;
     const cy = y + h / 2;
     this.focusedWs = wsId;
-    this.targetCamera = { x: -cx * zoom, y: this.topInset / 2 - cy * zoom, zoom };
+    this.targetCamera = { x: (left - right) / 2 - cx * zoom, y: this.topInset / 2 - cy * zoom, zoom };
     this.markDirty();
     return true;
-  }
-
-  /** Screen rect along the right edge where the log text floats over the projects. */
-  getLogSlotRect() {
-    const col = this.logColumnWidth;
-    if (!col) return null;
-    return { x: this.width - col, y: this.topInset, w: col, h: this.height - this.topInset };
   }
 
   /** Radius of a project's disc (the memory ring) in screen pixels. */
   getClusterScreenRadius(workspaceId) {
     const cl = this.clusters.get(workspaceId);
-    return cl?.R ? cl.R * 1.25 * this.camera.zoom : 0; // the drawn halo is 1.25 x R
+    if (this.cellMode) return cl?.R ? cl.R * 1.25 * this.camera.zoom : 0; // the drawn halo is 1.25 x R
+    const hub = this.nodeMap.get(`ws:${workspaceId}`);
+    if (!hub) return 0;
+    return Math.max(0, ...this.nodes.filter((n) => n.workspaceId === workspaceId).map((n) => Math.hypot(n.x - hub.x, n.y - hub.y) + n.radius)) * this.camera.zoom;
   }
 
   /** A project's grid cell in screen pixels (null outside the cell grid). */
@@ -536,11 +593,7 @@ export class MemoryGraphView {
       if (n.type === 'repo') c.repos += 1;
     }
 
-    // Seed project activity from the newest memory, so cells sort sensibly before any live event.
-    for (const n of this.nodes) {
-      const t = Date.parse(n.meta?.updated_at || '');
-      if (Number.isFinite(t) && t > (this.activity.get(n.workspaceId) || 0)) this.activity.set(n.workspaceId, Math.min(t, Date.now() - HOT_MS));
-    }
+    this.seedActivity();
     if (this.cellMode) {
       this.computeCells();
       for (const n of this.nodes) {
@@ -736,7 +789,8 @@ export class MemoryGraphView {
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
     const yOffset = this.tvDisplay ? (padTop - padBottom) / 2 : 0;
-    this.targetCamera = { x: -cx * zoom, y: -cy * zoom + yOffset, zoom };
+    const xOffset = this.tvDisplay ? ((this.leftInset || 0) - (this.rightInset || 0)) / 2 : 0;
+    this.targetCamera = { x: -cx * zoom + xOffset, y: -cy * zoom + yOffset, zoom };
     this.markDirty();
   }
 
@@ -744,7 +798,7 @@ export class MemoryGraphView {
     if (!event) return;
     this.markDirty();
     if (event.workspace_id && this.clusters.has(event.workspace_id)) {
-      this.activity.set(event.workspace_id, Date.now());
+      this.activity.set(event.workspace_id, this.now());
       if (this.cellMode) this.computeCells();
     }
     const now = performance.now();
@@ -875,11 +929,13 @@ export class MemoryGraphView {
     const bw = Math.max(160, maxX - minX);
     const bh = Math.max(160, maxY - minY);
     const leftIn = this.tvDisplay ? (this.leftInset || 0) : 0;
-    const rightIn = this.tvDisplay ? (this.rightInset || 0) : 0;
-    const padX = this.tvDisplay ? 48 : 48;
-    const padTop = this.tvDisplay ? (this.topInset + 24) : 48;
-    const padBottom = this.tvDisplay ? 72 : 48;
-    const maxZoom = this.tvDisplay ? 0.92 : 1.45;
+    // One project alone: its folder map stands to the right of it.
+    const map = this.ui && this.clusters.size === 1 ? this.ui * 22 : 0;
+    const rightIn = this.tvDisplay ? (this.rightInset || 0) + map : 0;
+    const padX = this.ui ? this.ui : 48;
+    const padTop = this.tvDisplay ? this.topInset + (this.ui ? this.cellHeader(this.height) : 24) : 48;
+    const padBottom = this.ui ? this.ui * 2 : this.tvDisplay ? 72 : 48;
+    const maxZoom = this.ui ? this.ui / 13 : this.tvDisplay ? 0.92 : 1.45;
     const availW = Math.max(200, this.width - leftIn - rightIn - padX * 2);
     const zoom = Math.max(
       0.32,
@@ -1039,6 +1095,9 @@ export class MemoryGraphView {
       this.camera.x += (this.targetCamera.x - this.camera.x) * 0.14;
       this.camera.y += (this.targetCamera.y - this.camera.y) * 0.14;
       this.camera.zoom += (this.targetCamera.zoom - this.camera.zoom) * 0.14;
+      // The last bit is too small to see; landing exactly lets the TV keep its drawn picture.
+      const { x, y, zoom } = this.targetCamera;
+      if (this.tvDisplay && Math.abs(x - this.camera.x) < 0.2 && Math.abs(y - this.camera.y) < 0.2 && Math.abs(zoom - this.camera.zoom) < 0.0004) this.camera = { x, y, zoom };
     }
 
     if (this.frozen) return;
@@ -1054,6 +1113,13 @@ export class MemoryGraphView {
         maxDelta = Math.max(maxDelta, Math.abs(dx) + Math.abs(dy));
       }
       this._cellsSettled = maxDelta < 0.3;
+      if (this._cellsSettled) {
+        for (const n of this.nodes) {
+          if (n === this.draggingNode || !Number.isFinite(n.tx)) continue;
+          n.x = n.tx;
+          n.y = n.ty;
+        }
+      }
       return;
     }
 
@@ -1215,10 +1281,10 @@ export class MemoryGraphView {
       st = { calls: new Map() };
       this.llm.set(call.workspace_id, st);
     }
-    st.calls.set(call.id, { ...call, t0: Date.parse(call.started_at) || Date.now() });
+    st.calls.set(call.id, { ...call, t0: Date.parse(call.started_at) || this.now() });
     // A real model run makes its project "working"; tiny embedder calls should not reshuffle the grid.
     if (call.kind !== 'embed' && this.clusters.has(call.workspace_id)) {
-      this.activity.set(call.workspace_id, Date.now());
+      this.activity.set(call.workspace_id, this.now());
       if (this.cellMode) this.computeCells();
     }
     this.markDirty();
@@ -1245,24 +1311,29 @@ export class MemoryGraphView {
     for (const [wsId, st] of this.llm) {
       const cl = this.clusters.get(wsId);
       if (!cl || !st.calls.size) continue;
+      // Outside the cell grid the hub drifts with the layout; the ring belongs on it.
+      const hub = this.cellMode ? null : this.nodeMap.get(`ws:${wsId}`);
+      const cx = hub ? hub.x : cl.cx;
+      const cy = hub ? hub.y : cl.cy;
       const a = timeSec * 3.2;
+      const r = this.ui && this.cellMode ? 36 * Math.max(0.3, Math.min(1, cl.R / 95)) : 36; // follows the hub, which shrinks in small cells
       ctx.save();
       ctx.lineWidth = 3;
       ctx.lineCap = 'round';
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
       ctx.beginPath();
-      ctx.arc(cl.cx, cl.cy, 36, a, a + Math.PI * 1.15);
+      ctx.arc(cx, cy, r, a, a + Math.PI * 1.15);
       ctx.stroke();
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
       ctx.beginPath();
-      ctx.arc(cl.cx, cl.cy, 36, a + Math.PI * 1.15, a + Math.PI * 2);
+      ctx.arc(cx, cy, r, a + Math.PI * 1.15, a + Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
   }
 
   drawCells(ctx) {
-    const now = Date.now();
+    const now = this.now();
     const line = 1 / this.camera.zoom;
     for (const cl of this.clusters.values()) {
       if (!cl.cell) continue;
@@ -1286,11 +1357,23 @@ export class MemoryGraphView {
 
   /** Cell headers and idle dimming, drawn on top of the nodes. */
   drawCellChrome(ctx, timeSec) {
-    const now = Date.now();
+    const now = this.now();
     const counts = this.cellCounts;
     for (const cl of this.clusters.values()) {
       if (!cl.cell) continue;
       const { x, y, w, h } = cl.cell;
+      if (this.ui) {
+        // Same size on screen at any zoom, and never dimmed: a quiet project must still be readable.
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(1 / this.camera.zoom, 1 / this.camera.zoom);
+        // While zoomed in, a neighbour can reach under the log column: shorten its name there, not cut it.
+        const seen = this.width - (this.rightInset || 0) - this.worldToScreen(x, y).x;
+        const room = Math.min(w * this.camera.zoom, seen) - this.ui * 1.8;
+        if (room > this.ui * 5) this.drawProjectHeader(ctx, cl, this.ui * 0.9, this.ui * 1.9, room, h * this.camera.zoom);
+        ctx.restore();
+        continue;
+      }
       const last = this.activity.get(cl.id) || 0;
       const working = now - last < HOT_MS;
       const idle = now - last > ACTIVE_MS;
@@ -1318,10 +1401,74 @@ export class MemoryGraphView {
       ctx.font = `500 ${this.tvDisplay ? 12 : 11}px system-ui, sans-serif`;
       if ('letterSpacing' in ctx) ctx.letterSpacing = '0.06em';
       ctx.fillStyle = this.tvDisplay ? 'rgba(186, 204, 224, 0.86)' : 'rgba(148, 163, 184, 0.75)';
-      const meta = `${c.mem} memories · ${c.repos} repo${c.repos === 1 ? '' : 's'} · ${relativeTime(last)}`.toUpperCase();
+      const meta = `${c.mem} memories · ${c.repos} repo${c.repos === 1 ? '' : 's'} · ${relativeTime(last, this.now())}`.toUpperCase();
       ctx.fillText(meta, x + pad, y + 50, w - pad * 2);
       if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
     }
+  }
+
+  /** A project's name and what it is doing, in words and colour, with a mark whose shape differs too. */
+  drawProjectHeader(ctx, cl, x, y, maxW, h) {
+    const u = this.ui;
+    const fit = (text) => {
+      if (ctx.measureText(text).width <= maxW) return text;
+      let cut = text.length;
+      while (cut > 1 && ctx.measureText(`${text.slice(0, cut)}…`).width > maxW) cut -= 1;
+      return `${text.slice(0, cut).trimEnd()}…`;
+    };
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const name = String(cl.label || '');
+    let size = u * 1.8;
+    ctx.font = `700 ${size}px system-ui, sans-serif`;
+    size = Math.max(u * 1.3, Math.min(size, (size * maxW) / Math.max(1, ctx.measureText(name).width)));
+    ctx.font = `700 ${size}px system-ui, sans-serif`;
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(fit(name), x, y);
+
+    const st = this.projectStates.get(cl.id);
+    if (!st) return;
+    const line = y + u * 1.55;
+    const mid = line - u * 0.36;
+    const r = u * 0.36;
+    ctx.fillStyle = ctx.strokeStyle = STATE_COLORS[st.state] || STATE_COLORS.unknown;
+    ctx.lineWidth = u * 0.14;
+    ctx.beginPath();
+    if (st.state === 'attention') {
+      ctx.moveTo(x + r, mid - r);
+      ctx.lineTo(x + r * 2, mid + r);
+      ctx.lineTo(x, mid + r);
+      ctx.fill();
+    } else {
+      ctx.arc(x + r, mid, r * 0.9, 0, Math.PI * 2);
+      if (st.state === 'working') ctx.fill();
+      else ctx.stroke();
+    }
+    const last = this.activity.get(cl.id) || 0;
+    let more = st.reason || (st.state === 'working' ? '' : relativeTime(last, this.now()));
+    const tall = this.cellHeader(h) > u * 5;
+    if (st.reason && !tall) {
+      // One line only: the triangle already says that something is wrong, so the words say what.
+      maxW -= r * 3;
+      ctx.font = `600 ${u}px system-ui, sans-serif`;
+      ctx.fillText(fit(st.reason), x + r * 3, line);
+      return;
+    }
+    ctx.font = `700 ${u * 1.1}px system-ui, sans-serif`;
+    ctx.fillText(st.label, x + r * 3, line);
+    if (!more) return;
+    if (st.reason) {
+      ctx.font = `500 ${u}px system-ui, sans-serif`;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(fit(st.reason), x, line + u * 1.4);
+      return;
+    }
+    const used = r * 3 + ctx.measureText(st.label).width;
+    ctx.font = `500 ${u}px system-ui, sans-serif`;
+    ctx.fillStyle = '#c3d0df';
+    maxW -= used + u * 0.4;
+    if (ctx.measureText(`· ${more}`).width > maxW) more = more.replace(/^active /, '');
+    if (maxW > u * 5) ctx.fillText(fit(`· ${more}`), x + used + u * 0.4, line);
   }
 
   drawClusterHalos(ctx) {
@@ -1394,46 +1541,54 @@ export class MemoryGraphView {
     }
   }
 
-  drawEdges(ctx, activeId, timeSec) {
-    const nowEdgeMs = performance.now();
+  /** Both nodes of the edge pulse now, so it is lit. */
+  edgePulse(e, nowMs) {
+    if (!this.nodePulses.has(e.source) || !this.nodePulses.has(e.target)) return null;
+    const pA = this.getActivePulse(e.source, nowMs);
+    const pB = this.getActivePulse(e.target, nowMs);
+    return pA && pB && nowMs >= Math.min(pA.startedAt, pB.startedAt) ? { pA, pB } : null;
+  }
+
+  /**
+   * The plain links: the bottom of the picture, and by far its most expensive part.
+   * On the TV a lit link is drawn over its plain version, so this part does not depend on pulses.
+   * `solid`: while things move, dashes and wide lines cost too much. A full line just under one screen
+   * pixel wide is several times cheaper, and with its strength adjusted it looks about the same.
+   */
+  drawPlainEdges(ctx, activeId, solid = false) {
+    const nowMs = performance.now();
     const staticGroups = new Map();
-    const dynamicEdges = [];
+    const pixel = this.camera.zoom * this.pixelRatio();
 
     for (const e of this.edges) {
       const a = e.sourceNode;
       const b = e.targetNode;
       if (!this.isVisible(a) || !this.isVisible(b)) continue;
 
-      const pA = this.getActivePulse(e.source, nowEdgeMs);
-      const pB = this.getActivePulse(e.target, nowEdgeMs);
-      const liveEdge = Boolean(pA && pB && nowEdgeMs >= Math.min(pA.startedAt, pB.startedAt));
       const highlighted = Boolean(activeId && (e.source === activeId || e.target === activeId));
-      const dimmed = Boolean(activeId && !highlighted && !liveEdge);
-
-      if (!liveEdge && !highlighted && !DIRECTIONAL_EDGES.has(e.type)) {
-        const key = `${dimmed ? 1 : 0}|${e.type}|${e.explicit ? 1 : 0}`;
-        let grp = staticGroups.get(key);
-        if (!grp) {
-          grp = {
-            alpha: dimmed ? 0.14 : 1,
-            strokeStyle: EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)',
-            lineWidth: e.explicit ? 1.5 : 1,
-            dashed: e.type === 'shared_file' || e.type === 'tagged',
-            items: [],
-          };
-          staticGroups.set(key, grp);
-        }
-        grp.items.push(e);
-      } else {
-        dynamicEdges.push({ e, a, b, pA, pB, liveEdge, highlighted, dimmed });
+      if (highlighted || DIRECTIONAL_EDGES.has(e.type) || (!this.tvDisplay && this.edgePulse(e, nowMs))) continue;
+      const dimmed = Boolean(activeId);
+      const key = `${dimmed ? 1 : 0}|${e.type}|${e.explicit ? 1 : 0}`;
+      let grp = staticGroups.get(key);
+      if (!grp) {
+        grp = {
+          alpha: dimmed ? 0.14 : 1,
+          strokeStyle: EDGE_COLORS[e.type] || 'rgba(148, 179, 214, 0.22)',
+          lineWidth: e.explicit ? 1.5 : 1,
+          dashed: e.type === 'shared_file' || e.type === 'tagged',
+          items: [],
+        };
+        staticGroups.set(key, grp);
       }
+      grp.items.push(e);
     }
 
     for (const grp of staticGroups.values()) {
-      ctx.globalAlpha = grp.alpha;
+      const wide = grp.lineWidth * pixel; // on the screen
+      ctx.globalAlpha = solid ? grp.alpha * Math.min(1, wide * (grp.dashed ? 0.5 : 1)) : grp.alpha;
       ctx.strokeStyle = grp.strokeStyle;
-      ctx.lineWidth = grp.lineWidth;
-      ctx.setLineDash(grp.dashed ? [4, 4] : []);
+      ctx.lineWidth = solid ? 0.98 / pixel : grp.lineWidth;
+      ctx.setLineDash(grp.dashed && !solid ? [4, 4] : []);
       ctx.beginPath();
       for (const e of grp.items) {
         const a = e.sourceNode;
@@ -1447,8 +1602,21 @@ export class MemoryGraphView {
     }
     ctx.globalAlpha = 1;
     ctx.setLineDash([]);
+  }
 
-    for (const { e, a, b, pA, pB, liveEdge, highlighted, dimmed } of dynamicEdges) {
+  /** Lit, highlighted and directional links, and the packets travelling along them. */
+  drawLiveEdges(ctx, activeId, timeSec) {
+    const nowEdgeMs = performance.now();
+    for (const e of this.edges) {
+      const a = e.sourceNode;
+      const b = e.targetNode;
+      const highlighted = Boolean(activeId && (e.source === activeId || e.target === activeId));
+      const pulse = this.edgePulse(e, nowEdgeMs);
+      const liveEdge = Boolean(pulse);
+      if (!liveEdge && !highlighted && !DIRECTIONAL_EDGES.has(e.type)) continue;
+      if (!this.isVisible(a) || !this.isVisible(b)) continue;
+      const { pA, pB } = pulse || {};
+      const dimmed = Boolean(activeId && !highlighted && !liveEdge);
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy) || 1;
@@ -1611,7 +1779,7 @@ export class MemoryGraphView {
     }
 
     // Soft bloom glow for hubs, selected, hovered, or matched nodes
-    if (isSelected || isHovered || isMatch || n.type === 'workspace' || n.type === 'rule') {
+    if (isSelected || isHovered || isMatch || n.type === 'workspace' || (n.type === 'rule' && !this.ui)) {
       const pulse = !this.tvDisplay && n.type === 'rule' ? 2 + Math.sin(timeSec * 3) * 1.4 : 0;
       const glowR = r + (isSelected ? 14 : isHovered ? 11 : 8) + pulse;
       const glowColor = isMatch ? '#fde047' : color;
@@ -1710,18 +1878,20 @@ export class MemoryGraphView {
       ctx.fillRect(n.x - w / 2 + 4, n.y, w * 0.65, 2);
       ctx.fillRect(n.x - w / 2 + 4, n.y + 4.5, w * 0.48, 2);
     } else if (n.type === 'rule') {
-      // Amber diamond shield with "!" mark
+      // Diamond shield, amber with a "!" mark except on the TV page
       polygonPath(ctx, n.x, n.y, r + 1.5, 4, -Math.PI / 2);
       ctx.fillStyle = color;
       ctx.fill();
       ctx.strokeStyle = '#07111b';
       ctx.lineWidth = 1.8;
       ctx.stroke();
-      ctx.fillStyle = '#07111b';
-      ctx.font = '800 12px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('!', n.x, n.y + 0.5);
+      if (!this.ui) {
+        ctx.fillStyle = '#07111b';
+        ctx.font = '800 12px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('!', n.x, n.y + 0.5);
+      }
     } else if (n.type === 'skill') {
       // Emerald hexagon
       polygonPath(ctx, n.x, n.y, r + 0.8, 6, 0);
@@ -1824,7 +1994,11 @@ export class MemoryGraphView {
       const pos = this.worldToScreen(n.x, n.y);
       const maxChars = isFocused ? 46 : n.type === 'workspace' ? 30 : 26;
       const label = n.label.length > maxChars ? `${n.label.slice(0, maxChars - 1)}…` : n.label;
-      const fontSize = this.tvDisplay
+      // In a small cell the chip would cover the ring; the cell's name already says it.
+      if (cellMode && this.ui && !isFocused && !livePulse && (this.clusters.get(n.workspaceId)?.R || 0) * this.camera.zoom < this.ui * 6) continue;
+      const fontSize = this.ui
+        ? this.ui
+        : this.tvDisplay
         ? n.type === 'workspace'
           ? 15
           : livePulse
@@ -1866,7 +2040,7 @@ export class MemoryGraphView {
           : 'rgba(7, 17, 27, 0.82)';
       ctx.fill();
       ctx.strokeStyle = isFocused
-        ? NODE_COLORS[n.type] || '#e5534b'
+        ? this.nodeColor(n) || '#e5534b'
         : livePulse
           ? livePulse.color
           : isMatch
@@ -1880,19 +2054,31 @@ export class MemoryGraphView {
     }
   }
 
-  drawStaticScene(ctx, activeId, neighborSet, timeSec) {
-    this.drawBackdrop(ctx);
+  drawStaticScene(ctx, activeId, neighborSet, timeSec, solid = false) {
+    this.drawBottom(ctx, activeId, solid);
+    this.drawTop(ctx, activeId, neighborSet, timeSec);
+  }
 
+  /** What lies under everything else and does not change while only pulses and packets move. */
+  drawBottom(ctx, activeId, solid = false) {
+    this.drawBackdrop(ctx);
     ctx.save();
     ctx.translate(this.width / 2 + this.camera.x, this.height / 2 + this.camera.y);
     ctx.scale(this.camera.zoom, this.camera.zoom);
-
     this.drawClusterHalos(ctx);
-    this.drawEdges(ctx, activeId, timeSec);
+    this.drawPlainEdges(ctx, activeId, solid);
+    ctx.restore();
+  }
+
+  drawTop(ctx, activeId, neighborSet, timeSec) {
+    ctx.save();
+    ctx.translate(this.width / 2 + this.camera.x, this.height / 2 + this.camera.y);
+    ctx.scale(this.camera.zoom, this.camera.zoom);
+    this.drawLiveEdges(ctx, activeId, timeSec);
 
     for (const n of this.nodes) {
       if (!this.isVisible(n)) continue;
-      const color = NODE_COLORS[n.type] || '#6366f1';
+      const color = this.nodeColor(n) || '#6366f1';
       const isSelected = n.id === this.selectedId;
       const isHovered = n.id === this.hoveredId;
       const isMatch = Boolean(this.searchTerm && this.matchesSearch(n));
@@ -1910,6 +2096,12 @@ export class MemoryGraphView {
 
     // Draw crisp screen-space pill labels on top
     this.drawLabels(ctx, activeId, neighborSet);
+
+    // One project alone has no cell, but still says its name and what it is doing.
+    if (this.ui && !this.cellMode && this.clusters.size === 1) {
+      const left = this.leftInset || 0;
+      this.drawProjectHeader(ctx, [...this.clusters.values()][0], left + this.ui * 1.4, this.topInset + this.ui * 2, this.width - left - (this.rightInset || 0) - this.ui * 2.8, this.height);
+    }
   }
 
   draw(nowMs = performance.now()) {
@@ -1927,42 +2119,18 @@ export class MemoryGraphView {
       }
     }
 
-    const useStaticCache =
-      this.tvDisplay &&
-      !this.isAnimating(nowMs) &&
-      !this.draggingNode &&
-      !this.panning &&
-      !this.hoveredId;
-
-    if (useStaticCache) {
-      const camSig = `${this.canvas.width}|${this.canvas.height}|${this.camera.x.toFixed(2)}|${this.camera.y.toFixed(2)}|${this.camera.zoom.toFixed(4)}|${activeId || ''}|${this.searchTerm}`;
-      if (
-        !this._staticCanvas ||
-        this._staticDirty ||
-        this._lastCamSig !== camSig ||
-        nowMs - this._staticBuiltAt > 15000
-      ) {
-        if (!this._staticCanvas) {
-          this._staticCanvas = document.createElement('canvas');
-          this._staticCtx = this._staticCanvas.getContext('2d');
-        }
-        if (this._staticCanvas.width !== this.canvas.width || this._staticCanvas.height !== this.canvas.height) {
-          this._staticCanvas.width = this.canvas.width;
-          this._staticCanvas.height = this.canvas.height;
-        }
-        const dpr = this.pixelRatio();
-        const sctx = this._staticCtx;
-        sctx.setTransform(1, 0, 0, 1, 0, 0);
-        sctx.clearRect(0, 0, this._staticCanvas.width, this._staticCanvas.height);
-        sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        this.drawStaticScene(sctx, activeId, neighborSet, timeSec);
-        this._staticDirty = false;
-        this._staticBuiltAt = nowMs;
-        this._lastCamSig = camSig;
-      }
-      ctx.drawImage(this._staticCanvas, 0, 0, this.width, this.height);
-    } else {
+    const held = this.draggingNode || this.panning || this.hoveredId;
+    const moving = this.cameraMoving() || !this._cellsSettled;
+    if (!this.tvDisplay || held || moving) {
+      this.drawStaticScene(ctx, activeId, neighborSet, timeSec, this.tvDisplay && moving);
+      this._staticDirty = true; // the kept picture is of another place
+    } else if (this.isAnimating(nowMs) && this.layoutDrifts()) {
       this.drawStaticScene(ctx, activeId, neighborSet, timeSec);
+    } else if (this.isAnimating(nowMs)) {
+      this.drawKept(ctx, 'bottom', activeId, nowMs, (c) => this.drawBottom(c, activeId));
+      this.drawTop(ctx, activeId, neighborSet, timeSec);
+    } else {
+      this.drawKept(ctx, 'scene', activeId, nowMs, (c) => this.drawStaticScene(c, activeId, neighborSet, timeSec));
     }
 
     if (this.llm.size) {
@@ -1972,6 +2140,36 @@ export class MemoryGraphView {
       this.drawLlmActivity(ctx, timeSec);
       ctx.restore();
     }
+  }
+
+  /** Copy a part of the picture that is kept in a canvas of its own; `paint` draws it again only when it changed. */
+  drawKept(ctx, part, activeId, nowMs, paint) {
+    const sig = `${part}|${this.canvas.width}|${this.canvas.height}|${this.camera.x.toFixed(2)}|${this.camera.y.toFixed(2)}|${this.camera.zoom.toFixed(4)}|${activeId || ''}|${this.searchTerm}`;
+    if (!this._staticCanvas || this._staticDirty || this._lastCamSig !== sig || nowMs - this._staticBuiltAt > 15000) {
+      if (!this._staticCanvas) {
+        this._staticCanvas = document.createElement('canvas');
+        this._staticCtx = this._staticCanvas.getContext('2d');
+      }
+      if (this._staticCanvas.width !== this.canvas.width || this._staticCanvas.height !== this.canvas.height) {
+        this._staticCanvas.width = this.canvas.width;
+        this._staticCanvas.height = this.canvas.height;
+      }
+      const dpr = this.pixelRatio();
+      const sctx = this._staticCtx;
+      sctx.setTransform(1, 0, 0, 1, 0, 0);
+      sctx.clearRect(0, 0, this._staticCanvas.width, this._staticCanvas.height);
+      sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      paint(sctx);
+      this._staticDirty = false;
+      this._staticBuiltAt = nowMs;
+      this._lastCamSig = sig;
+    }
+    ctx.drawImage(this._staticCanvas, 0, 0, this.width, this.height);
+  }
+
+  cameraMoving() {
+    const { x, y, zoom } = this.targetCamera;
+    return x !== this.camera.x || y !== this.camera.y || zoom !== this.camera.zoom;
   }
 
   needsTvFrame(nowMs) {
@@ -1986,30 +2184,21 @@ export class MemoryGraphView {
       }
       if (this.nodePulses.size > 0 || this._dirty) return true;
     }
-    const camMoving =
-      Math.abs(this.targetCamera.x - this.camera.x) > 0.2 ||
-      Math.abs(this.targetCamera.y - this.camera.y) > 0.2 ||
-      Math.abs(this.targetCamera.zoom - this.camera.zoom) > 0.0015;
-    if (camMoving) return true;
+    if (this.cameraMoving()) return true;
     // A model call running now needs a spinning ring (~8 frames/s, blitted from static cache).
     for (const st of this.llm.values()) {
       if (st.calls.size && nowMs - this._lastDrawAt > 125) return true;
     }
     if (this.cellMode) {
-      if (!this._cellsSettled) return true;
-      // The "working" dot only needs a gentle pulse: ~2 frames/s when no LLM call is spinning.
-      const now = Date.now();
-      if (nowMs - this._lastDrawAt > 500) {
-        for (const t of this.activity.values()) if (now - t < HOT_MS) return true;
-      }
-      // Cells are placed directly; the force-layout energy does not apply here.
-      return false;
+      return !this._cellsSettled; // cells are placed directly; the force-layout energy does not apply here
     }
-    if (!this.frozen) {
-      if (this.layout === 'orbit' && !this._orbitSettled) return true;
-      if (this.layout !== 'orbit' && this.energy >= 0.008) return true;
-    }
-    return false;
+    return this.layoutDrifts();
+  }
+
+  /** Outside the cell grid the nodes find their own places over a few seconds. */
+  layoutDrifts() {
+    if (this.cellMode || this.frozen) return false;
+    return this.layout === 'orbit' ? !this._orbitSettled : this.energy >= 0.008;
   }
 
   /** True when frames are for movement (camera, cells, packets, pulses), not a one-off repaint. */
@@ -2021,18 +2210,36 @@ export class MemoryGraphView {
     return camMoving || this.livePackets.length > 0 || this.nodePulses.size > 0 || !this._cellsSettled;
   }
 
-  /** Keep animation smooth on weak TV hardware by trading a little sharpness only under heavy draw cost. */
+  /** Learn how much sharpness movement can afford on this TV. Used from the next frame, so no frame is left blank. */
   adaptRenderScale(drawMs, nowMs) {
     this._drawMsAvg = this._drawMsAvg ? this._drawMsAvg * 0.9 + drawMs * 0.1 : drawMs;
     if (nowMs < this._scaleCheckAt) return;
     this._scaleCheckAt = nowMs + 3000;
-    let next = this.renderScale;
-    if (this._drawMsAvg > 32 && next > 0.75) next = Math.max(0.75, next - 0.125);
-    else if (this._drawMsAvg < 10 && next < 1) next = Math.min(1, next + 0.125);
-    if (next !== this.renderScale) {
-      this.renderScale = next;
-      this.applyPixelRatio();
+    if (this._drawMsAvg > 32) this.motionScale = Math.max(MOTION_SCALE_MIN, this.motionScale - 0.125);
+    else if (this._drawMsAvg < 10) this.motionScale = Math.min(1, this.motionScale + 0.125);
+  }
+
+  isMoving(nowMs) {
+    return Boolean(this.isAnimating(nowMs) || this.draggingNode || this.panning);
+  }
+
+  /** A TV that dropped resolution for movement owes one sharp frame once things have been still for a while. */
+  sharpenDue(nowMs) {
+    return !this.sharp && nowMs - this._idleSince >= SHARPEN_AFTER_MS;
+  }
+
+  /** Pick the resolution for the frame about to be drawn. */
+  chooseRenderScale(moving, nowMs) {
+    if (moving) {
+      this._idleSince = nowMs;
+      this.sharp = this.motionScale === 1;
+    } else if (this.sharpenDue(nowMs)) {
+      this.sharp = true;
     }
+    const next = this.sharp ? 1 : this.motionScale;
+    if (next === this.renderScale) return;
+    this.renderScale = next;
+    this.applyPixelRatio();
   }
 
   startLoop() {
@@ -2045,8 +2252,10 @@ export class MemoryGraphView {
       const nowMs = performance.now();
       // TV boxes are slow: cap animation at ~30 frames/s and draw only when something changed.
       const tvReady = !this.tvDisplay || nowMs - this._lastDrawAt >= 31;
-      const wantFrame = !this.tvDisplay || this.needsTvFrame(nowMs);
+      const wantFrame = !this.tvDisplay || this.needsTvFrame(nowMs) || this.sharpenDue(nowMs);
       if (tvReady && (wantFrame || (this.tvDisplay && this._dirty))) {
+        const moving = this.tvDisplay && this.isMoving(nowMs);
+        if (this.tvDisplay) this.chooseRenderScale(moving, nowMs);
         this._dirty = false;
         this._lastDrawAt = nowMs;
         this.stepPhysics();
@@ -2059,16 +2268,28 @@ export class MemoryGraphView {
         );
         const t0 = performance.now();
         this.draw(nowMs);
-        if (this.tvDisplay) this.adaptRenderScale(performance.now() - t0, nowMs);
+        if (moving) this.adaptRenderScale(performance.now() - t0, nowMs);
         this.onFrame?.(geometryChanged);
       }
-      this.rafId = requestAnimationFrame(tick);
+      // Asking for a frame makes the browser produce one, even if nothing is drawn. So a TV
+      // with nothing to draw looks again on a timer, and its screen can rest.
+      if (this.tvDisplay && !wantFrame) {
+        const rest = () => {
+          const now = performance.now();
+          if (this.needsTvFrame(now) || this.sharpenDue(now)) this.rafId = requestAnimationFrame(tick);
+          else this.idleTimer = setTimeout(rest, IDLE_CHECK_MS);
+        };
+        this.idleTimer = setTimeout(rest, IDLE_CHECK_MS);
+      } else {
+        this.rafId = requestAnimationFrame(tick);
+      }
     };
     this.rafId = requestAnimationFrame(tick);
   }
 
   destroy() {
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    clearTimeout(this.idleTimer);
     this.resizeObserver.disconnect();
   }
 }

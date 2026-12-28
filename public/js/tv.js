@@ -1,7 +1,8 @@
 import { esc } from './esc.js';
-import { MemoryGraphView, modelName } from './graph.js?v=20261228b';
+import { MemoryGraphView, modelName } from './graph.js?v=20261228h';
 import { retryDelay } from './retry.js?v=20261227a';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
+import { bannerState, beatsMissed, duration, foldLog, headline, LOST_AFTER_MS, mergeEvents, projectState, stripProject, todayItems } from './tv-status.js?v=20261228b';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';
@@ -24,10 +25,20 @@ const state = {
   reconnectAttempt: 0,
   reconnectTimer: null,
   bootTimer: null,
+  heartbeatMs: 0, // 0: an older hub that sends no heartbeats
+  heardAt: 0, // performance.now() of the last sign of life
+  downAt: performance.now(), // when the connection was lost; 0 while it is up
+  clockSkew: 0, // hub clock minus this TV's clock
+  ai: null, // the last answer from /api/v1/ai/status
+  aiAt: 0,
+  lastCall: null, // the last chat call that ended, so the banner holds between steps
+  lastCallEndedAt: 0,
+  tasks: new Map(), // running task -> { since, seenAt }, so its time runs on while others take turns with it
   verbose: false,
   llm: new Map(), // model calls running right now (llm id -> llm_start)
   llmLog: [], // finished chat calls, newest first, for the log
   llmTps: 0,
+  streamFor: null, // the project the log and the maps belong to
   repos: new Map(), // owner/name -> what the AI is doing in that GitHub repo (cards)
 };
 
@@ -61,19 +72,9 @@ function toolLabel(ev) {
 }
 
 // ── AI panel ─────────────────────────────────────────────────
-function formatUntil(iso) {
-  const ms = Date.parse(iso || '') - Date.now();
-  if (!Number.isFinite(ms)) return '';
-  if (ms <= 0) return 'any moment';
-  const mins = Math.round(ms / 60000);
-  if (mins < 1) return 'in <1 min';
-  if (mins < 60) return `in ${mins} min`;
-  return `in ${Math.floor(mins / 60)}h ${mins % 60}m`;
-}
-
 const fmtPct = (n) => `${Number(n || 0).toLocaleString('en', { maximumFractionDigits: 1 })}%`;
 
-/** Top bar: what AI has actually done, all time. */
+/** All-time totals: background detail beside today's counts. */
 function renderAiStats(data) {
   const el = $('tvAiStats');
   const t = data?.totals;
@@ -81,26 +82,119 @@ function renderAiStats(data) {
     el.hidden = true;
     return;
   }
-  const w = data.worker || {};
-  const working = Boolean(w.running || w.current);
-  const stat = (value, label, title) =>
-    `<span class="tv-ai-stat" title="${esc(title)}"><b>${esc(value)}</b> ${esc(label)}</span>`;
+  const stat = (value, label, title) => `<span title="${esc(title)}"><b>${esc(value)}</b> ${esc(label)}</span>`;
   const parts = [
-    stat(`${t.embedded}/${t.memories}`, 'embedded', `${fmtPct(t.embeddedPct)} of active memories have a vector`),
-    stat(t.links, 'links', 'Related memories the AI linked'),
-    stat(t.improved, `improved · ${fmtPct(t.improvedPct)}`, 'Memories the AI rewrote, merged or archived (not undone), as a share of all it has touched'),
-    stat(fmtPct(t.reviewedPct), 'reviewed', 'Share of active memories the AI has reviewed at least once'),
+    stat(t.improved, 'improved', `Memories the AI rewrote, merged or archived (not undone): ${fmtPct(t.improvedPct)} of all it has touched`),
+    stat(t.links, 'linked', 'Related memories the AI linked'),
+    stat(fmtPct(t.reviewedPct), 'checked', 'Share of active memories the AI has checked at least once'),
   ];
   if (t.prs) parts.push(stat(t.prs, 'PRs', 'Pull requests the AI reviewed'));
   if (t.issues) parts.push(stat(t.issues, 'issues', 'Issues the AI opened'));
-  el.innerHTML = `<span class="tv-ai-label${working ? ' working' : ''}"><i aria-hidden="true"></i>AI</span>${parts.join('<span class="sep">·</span>')}`;
+  el.innerHTML = `<span class="tv-counts-label">All time${wholeHub()}</span>${parts.join('')}`;
   el.hidden = false;
+}
+
+/** The counts are of every project, also when the map shows one: then they say so. */
+const wholeHub = () => (state.selectedWorkspace === 'all' ? '' : ', all projects');
+
+let todayDrawn = '';
+const todayKey = () => new Date(serverNow()).toISOString().slice(0, 10);
+
+/** Today's counts. A zero is normal early in the day, so it is only quieter, never an alarm. */
+function renderToday(worker) {
+  todayDrawn = todayKey();
+  $('tvToday').innerHTML = `<span class="tv-counts-label">Today${wholeHub()}</span>${todayItems(worker, serverNow(), state.aiAt)
+    .map((t) => `<span class="${t.value ? '' : 'none'}"><b>${t.value === null ? '–' : esc(t.value)}</b> ${esc(t.label)}</span>`)
+    .join('')}`;
+}
+
+// ── Status banner ────────────────────────────────────────────
+const serverNow = () => Date.now() + state.clockSkew;
+
+/** TVs often have a wrong clock; ages and countdowns follow the hub's. */
+function noteServerTime(iso) {
+  const t = Date.parse(iso || '');
+  if (!Number.isFinite(t)) return;
+  const skew = t - Date.now();
+  state.clockSkew = Math.abs(skew) > 3000 ? skew : 0;
+}
+
+const BANNER_ICONS = {
+  working: '<path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/>',
+  waiting: '<circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 7.2V12l3.2 2.2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  paused: '<path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" fill="currentColor"/>',
+  problem: '<path d="M12 3.4 22 20.6H2z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><path d="M12 9.6v5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.3" fill="currentColor"/>',
+  lost: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M8.4 8.4l7.2 7.2M15.6 8.4l-7.2 7.2" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>',
+};
+BANNER_ICONS.unknown = BANNER_ICONS.waiting;
+
+const projectName = (slug) => state.workspaces.find((w) => w.slug === slug)?.name || slug || '';
+const chatCalls = () => [...state.llm.values()].filter((c) => c.kind !== 'embed');
+
+/** The newest running chat call. Its clock runs over the whole task, not from zero at each step. */
+function currentCall(now) {
+  let c = null;
+  let task = null;
+  for (const [key, t] of state.tasks) if (now - t.seenAt > 20_000) state.tasks.delete(key);
+  for (c of chatCalls()) {
+    const key = `${c.workspace_slug || ''}|${headline(c.task)}`;
+    task = state.tasks.get(key);
+    if (!task) state.tasks.set(key, (task = { since: Date.parse(c.started_at || '') || now }));
+    task.seenAt = now;
+  }
+  if (!c) return null;
+  const cur = state.ai?.worker?.current;
+  const polled = cur?.workspaceSlug === c.workspace_slug && headline(cur?.intent) && headline(c.task).startsWith(headline(cur.intent)) ? Date.parse(cur.since || '') : NaN;
+  if (polled < task.since) task.since = polled;
+  return { task: c.task, workspace: projectName(c.workspace_slug), since: task.since };
+}
+
+function renderBanner() {
+  const now = serverNow();
+  const mono = performance.now();
+  const call = currentCall(now);
+  if (call) state.lastCall = call;
+  const b = bannerState({
+    downMs: state.downAt ? mono - state.downAt : 0,
+    heardMs: state.heardAt ? mono - state.heardAt : null,
+    worker: state.ai?.worker,
+    statusAt: state.aiAt,
+    call,
+    lastCall: state.lastCall,
+    endedAt: state.lastCallEndedAt,
+    events: state.events,
+    now,
+  });
+  const el = $('tvBanner');
+  const cls = `tv-banner ${b.kind}${b.warn ? ' warn' : ''}`;
+  if (el.className !== cls) {
+    el.className = cls;
+    $('tvBannerIcon').innerHTML = BANNER_ICONS[b.kind] || '';
+  }
+  const set = (id, text) => {
+    if ($(id).textContent !== text) $(id).textContent = text;
+  };
+  set('tvBannerWord', b.text ? `${b.word}:` : b.word);
+  set('tvBannerText', b.text);
+  set('tvBannerTime', b.time);
+  set('tvBannerDetail', b.detail);
+  $('tvMapScreen').classList.toggle('lost', b.kind === 'lost'); // what is old is dimmed
+  if (todayDrawn !== todayKey()) renderToday(state.ai?.worker);
+  renderProjectStates(b.kind === 'lost');
+}
+
+function renderProjectStates(lost) {
+  if (!state.graphView) return;
+  const busy = new Set(chatCalls().map((c) => c.workspace_slug));
+  // Before the first answer nothing is known about any project, so nothing is claimed.
+  const known = lost || busy.size || state.ai?.worker;
+  state.graphView.setProjectStates(new Map(known ? state.workspaces.map((w) => [w.id, projectState(w.slug, { worker: state.ai?.worker, busy, lost })]) : []));
 }
 
 /** "Up next": each project's best-ranked task, numbered, the one being worked on lit. */
 function renderQueue(worker) {
   const el = $('tvQueue');
-  const rows = (worker?.queue || []).filter((q) => q.rank).slice(0, 5);
+  const rows = (worker?.queue || []).filter((q) => q.rank).slice(0, 4);
   if (!rows.length) {
     el.hidden = true;
     return;
@@ -108,24 +202,39 @@ function renderQueue(worker) {
   const busy = worker.current?.workspaceSlug || '';
   $('tvQueueList').innerHTML = rows
     .map(
-      (q) => `<li class="${[q.slug === busy ? 'now' : '', q.star ? 'asked' : ''].join(' ').trim()}"><span class="n">${q.star ? '★' : q.rank}</span><span class="what">${intentHtml(q.intent)} · ${esc(q.workspace)}</span><span class="why">${esc(q.why)}</span></li>`,
+      (q) => `<li class="${[q.slug === busy ? 'now' : '', q.star ? 'asked' : ''].join(' ').trim()}"><span class="n">${q.star ? '★' : q.rank}</span><span class="what">${intentHtml(q.intent)} <span class="in"> · ${esc(q.workspace)}</span></span></li>`,
     )
     .join('');
   el.hidden = false;
 }
 
 function renderAiPanel(data) {
-  renderAiStats(data);
-  renderQueue(data?.worker);
-  syncTopInset();
-  pinLogBottom({ snapFlows: true });
+  for (const draw of [() => renderAiStats(data), () => renderToday(data?.worker), () => renderQueue(data?.worker), renderBanner, renderLog, syncTopInset]) attempt(draw);
 }
 
+let aiAsked = 0;
+let aiAnswered = 0;
 async function refreshAiPanel() {
+  const ask = ++aiAsked;
   try {
-    renderAiPanel(await api('/api/v1/ai/status'));
+    const data = await api('/api/v1/ai/status');
+    if (ask < aiAnswered) return; // a slower, older answer
+    aiAnswered = ask;
+    state.ai = data;
+    state.aiAt = serverNow();
+    renderAiPanel(data);
   } catch {
-    /* panel is optional; keep the last state on a network blip */
+    /* keep the last state on a network blip; the banner says when it gets old */
+  }
+}
+
+/** One drawing step that fails must not take the rest of the screen with it. */
+function attempt(fn) {
+  try {
+    return fn();
+  } catch (err) {
+    console.error('[tv]', err);
+    return undefined;
   }
 }
 
@@ -138,26 +247,44 @@ function queueAiRefresh() {
   }, 600);
 }
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    method: opts.method || 'GET',
-    headers: {
-      ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(opts.headers || {}),
-    },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-    credentials: 'same-origin',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+const ANSWER_TIMEOUT_MS = 15_000;
+
+/** One question to the hub. A hub that hangs, before or in the middle of its answer, is a failure like any other. */
+async function request(path, opts = {}) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(new Error('no answer from the hub')), ANSWER_TIMEOUT_MS);
+  try {
+    const res = await fetch(path, {
+      method: opts.method || 'GET',
+      headers: {
+        ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts.headers || {}),
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      credentials: 'same-origin',
+      signal: stop.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (stop.signal.aborted) throw stop.signal.reason;
+    return { ok: res.ok, status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function api(path, opts) {
+  const { ok, status, data } = await request(path, opts);
+  if (!ok) throw new Error(data.error || `Request failed (${status})`);
   return data;
 }
 
-async function exchangeHashTokenIfPresent() {
+let hashToken = ''; // kept until the hub has answered, as it leaves the address bar at once
+
+function readHash() {
   const hash = window.location.hash.replace(/^#/, '');
   if (!hash) return;
   const params = new URLSearchParams(hash);
-  const token = params.get('token');
+  hashToken = params.get('token') || hashToken;
   const w = params.get('w');
   if (w && !EMBED) {
     try {
@@ -166,19 +293,17 @@ async function exchangeHashTokenIfPresent() {
       /* ignore */
     }
   }
-  if (!token) return;
+  if (!hashToken) return;
   params.delete('token');
   const nextHash = params.toString() ? `#${params.toString()}` : '';
   window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}${nextHash}`);
-  try {
-    await fetch('/api/v1/auth/token-cookie', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      credentials: 'same-origin',
-    });
-  } catch {
-    /* ignore */
-  }
+}
+
+async function signInWithHashToken() {
+  if (!hashToken) return;
+  const { status } = await request('/api/v1/auth/token-cookie', { method: 'POST', headers: { Authorization: `Bearer ${hashToken}` } });
+  if (status >= 500) throw new Error(`Request failed (${status})`); // start() tries again
+  hashToken = '';
 }
 
 // ---------------- TV PAIRING ----------------
@@ -192,6 +317,7 @@ function stopPairingPoll() {
 
 async function startPairingFlow(oidc = null) {
   stopPairingPoll();
+  clearTimeout(state.bootTimer);
   $('tvMapScreen').hidden = true;
   $('tvAuthScreen').hidden = false;
   $('tvPairHost').textContent = window.location.origin;
@@ -209,19 +335,15 @@ async function startPairingFlow(oidc = null) {
     $('tvPairCode').textContent = res.code;
     $('tvPairStatus').textContent = 'Waiting for approval… (expires in 5m)';
 
-    state.pairTimer = setInterval(async () => {
+    const timer = setInterval(async () => {
       try {
-        const claim = await fetch(`/api/v1/tv/pair/${encodeURIComponent(state.pairCode)}/claim`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ poll_secret: state.pairSecret }),
-          credentials: 'same-origin',
-        });
-        const data = await claim.json().catch(() => ({}));
-        if (claim.ok && data.status === 'approved') {
+        const claim = await request(`/api/v1/tv/pair/${encodeURIComponent(state.pairCode)}/claim`, { method: 'POST', body: { poll_secret: state.pairSecret } });
+        if (state.pairTimer !== timer) return; // an earlier answer already ended this code
+        if (claim.ok && claim.data.status === 'approved') {
           stopPairingPoll();
           $('tvPairStatus').textContent = 'Paired! Loading live memory map…';
-          await startLiveMap();
+          // The TV is signed in now: if the map fails to load, start over from there instead of waiting here for good.
+          await startLiveMap().catch(waitForHub);
         } else if (claim.status === 410) {
           stopPairingPoll();
           $('tvPairStatus').textContent = 'Code expired — generating a fresh code…';
@@ -231,6 +353,7 @@ async function startPairingFlow(oidc = null) {
         /* keep polling */
       }
     }, 2500);
+    state.pairTimer = timer;
   } catch (err) {
     waitForHub(err);
   }
@@ -261,11 +384,7 @@ $('tvDirectForm').addEventListener('submit', async (e) => {
   const password = $('tvPassInput').value;
   try {
     if (token) {
-      const res = await fetch('/api/v1/auth/token-cookie', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        credentials: 'same-origin',
-      });
+      const res = await request('/api/v1/auth/token-cookie', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
       if (!res.ok) throw new Error('Invalid device token');
     } else if (username && password) {
       await api('/api/v1/auth/login', { method: 'POST', body: { username, password } });
@@ -273,7 +392,7 @@ $('tvDirectForm').addEventListener('submit', async (e) => {
       throw new Error('Enter a device token or username and password');
     }
     stopPairingPoll();
-    await startLiveMap();
+    await startLiveMap().catch(waitForHub);
   } catch (err) {
     errEl.textContent = err.message;
     errEl.hidden = false;
@@ -310,32 +429,51 @@ function populateProjectDropdown() {
 // An AI pass emits many graph-changing events in a row; reload at most every 3 s.
 let graphReloadTimer = null;
 let graphReloadedAt = 0;
-function scheduleGraphReload() {
+let graphFailures = 0;
+function scheduleGraphReload(delay = 3000 - (Date.now() - graphReloadedAt)) {
   if (graphReloadTimer) return;
-  const wait = Math.max(0, 3000 - (Date.now() - graphReloadedAt));
-  graphReloadTimer = setTimeout(async () => {
+  graphReloadTimer = setTimeout(() => {
     graphReloadTimer = null;
     graphReloadedAt = Date.now();
-    await loadGraph().catch(() => {});
-  }, wait);
+    loadGraphOrRetry();
+  }, Math.max(0, delay));
 }
 
+/** The live stream does not need the graph, so a failed load never holds it up; it is tried again. */
+async function loadGraphOrRetry() {
+  try {
+    await loadGraph();
+    graphFailures = 0;
+  } catch {
+    scheduleGraphReload(retryDelay(++graphFailures));
+  }
+}
+
+let graphAsked = 0;
+let graphShown = 0;
+let fitNext = false; // the next graph is another picture than the one on screen
 async function loadGraph() {
   const ws = state.selectedWorkspace || 'all';
+  const ask = ++graphAsked;
   const data = await api(`/api/v1/graph?workspace=${encodeURIComponent(ws)}&tags=1`);
+  // Another project was picked meanwhile, or a newer answer is already on screen.
+  if (ws !== (state.selectedWorkspace || 'all') || ask < graphShown) return;
+  graphShown = ask;
   $('tvStats').textContent = `${data.stats.nodeCount} nodes · ${data.stats.edgeCount} links`;
   state.graphView.setData(data);
   // Constellation is the TV standard; keep it on project switches/reloads.
   state.graphView.setLayout('constellation');
   $('tvLayoutBtn').textContent = 'Layout: Constellation';
   state.graphView.resize();
+  if (fitNext) setTimeout(() => state.graphView.fitToScreen(), 240);
+  fitNext = false;
 }
 
 const AI_ACTOR = /^(local )?ai$/i;
 
 function clockTime(iso) {
   const d = new Date(iso || Date.now());
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 /** Intents group by colour: memory work, code work, GitHub changes, failures. */
@@ -362,7 +500,7 @@ function describeEvent(ev) {
   const meta = ev.meta || {};
   const isAi = AI_ACTOR.test(ev.actor_name || '') || String(ev.tool || '').startsWith('ai_');
   let action = String(ev.summary || ev.query || toolLabel(ev).toLowerCase()).replace(/^(Local\s+)?AI\s+/i, '');
-  if (ev.workspace_slug) action = action.replace(new RegExp(`\\s+(—|in|for|on)\\s+${ev.workspace_name || ev.workspace_slug}$`, 'i'), '');
+  action = stripProject(action, ev.workspace_name, ev.workspace_slug);
   const files = [meta.path, ...(Array.isArray(meta.files) ? meta.files : []), meta.file].filter(Boolean);
   const file = files.find((f) => !action.includes(String(f))) || '';
   return {
@@ -372,16 +510,24 @@ function describeEvent(ev) {
     action,
     file: file ? String(file) : '',
     title: meta.title && !action.includes(meta.title) ? meta.title : '',
-    project: ev.workspace_slug || ev.workspace_name || '',
+    project: ev.workspace_name || ev.workspace_slug || '',
     intent: meta.intent || '',
   };
 }
 
-/** Events and finished model calls in one stream, newest first. */
+const RECENT_TOOLS = { link: 'Linking memories', sharpen: 'Improving memory', merge: 'Merging memories', stale: 'Archiving old memory', review: 'Reviewing PR', issue: 'Creating GitHub issue', fix: 'Creating PR', handoff: 'Handing issue to a person' };
+
+/** Events and finished model calls in one stream, newest first, plus older results the hub still remembers. */
 function logItems() {
   const items = state.events.map((ev) => ({ at: Date.parse(ev.created_at || '') || 0, ev }));
   for (const call of state.llmLog) items.push({ at: call.endedAt, call });
-  return items.sort((a, b) => b.at - a.at);
+  const oldest = Math.min(Infinity, ...state.events.map((ev) => Date.parse(ev.created_at || '') || Infinity));
+  for (const it of state.ai?.worker?.recent || []) {
+    const at = Date.parse(it.at || '') || 0;
+    if (at >= oldest || (state.selectedWorkspace !== 'all' && it.workspaceSlug !== state.selectedWorkspace)) continue;
+    items.push({ at, ev: { tool: 'ai_result', summary: it.title, workspace_name: it.workspace, workspace_slug: it.workspaceSlug, created_at: it.at, meta: { intent: RECENT_TOOLS[it.kind] || '' } } });
+  }
+  return foldLog(items.sort((a, b) => b.at - a.at));
 }
 
 /**
@@ -398,7 +544,7 @@ let lastFrameAt = 0;
 function liveStream(flow, txt, box) {
   const settled = document.createTextNode('');
   txt.append(settled);
-  return { flow, txt, box, settled, tokens: [], length: 0, pending: '', budget: 0, rate: 60, lastFeedAt: 0, scrollY: 0, lastScrollTop: 0 };
+  return { flow, txt, box, settled, length: 0, pending: '', budget: 0, rate: 60, lastFeedAt: 0, scrollY: 0, lastScrollTop: 0 };
 }
 
 function syncLiveClasses() {
@@ -439,8 +585,8 @@ function liveHead(entry, call) {
   const head = entry.el.querySelector('.head');
   head.querySelector('.who').textContent = modelName(call.model, call.host, call.kind);
   head.querySelector('.phase-pill').textContent = phaseLabel;
-  head.querySelector('.elapsed').textContent = `${Math.max(0, Math.floor((Date.now() - entry.startedAt) / 1000))}s`;
-  head.querySelector('.where').textContent = call.workspace_slug || '';
+  head.querySelector('.elapsed').textContent = duration(serverNow() - entry.startedAt);
+  head.querySelector('.where').textContent = projectName(call.workspace_slug);
   entry.el.querySelector('.what').innerHTML = taskHtml(call.task);
   const wasWriting = entry.el.classList.contains('writing');
   const isWriting = call.phase === 'writing';
@@ -453,7 +599,7 @@ function liveFeed(stream, text, length) {
   if (!(length > stream.length)) return;
   const fresh = length - stream.length;
   const gap = fresh > text.length; // joined late or missed updates: start from what we have
-  const hasExisting = stream.settled.length || stream.tokens.length || stream.pending;
+  const hasExisting = stream.settled.length || stream.pending;
   const added = gap ? `${hasExisting ? ' … ' : '…'}${text}` : text.slice(text.length - fresh);
   if (added) {
     const now = performance.now();
@@ -597,7 +743,7 @@ function liveUpdate(call) {
   const entry = liveEntry(call);
   liveHead(entry, call);
   if (call.thinking_hidden) {
-    if (!entry.think.settled.length && !entry.think.tokens.length) {
+    if (!entry.think.settled.length) {
       entry.think.settled.data = '[hidden: looks like a secret]';
       entry.think.box.classList.remove('is-waiting');
     }
@@ -634,8 +780,10 @@ function liveReset(calls) {
   pinLogBottom({ snapFlows: true });
 }
 
+const timesHtml = (count) => (count > 1 ? ` <span class="times">×${count}</span>` : '');
+
 /** One model run: what ran, for which task, how long, what it was thinking, and (verbose) what went in and out. */
-function llmLine(call, opacity) {
+function llmLine(call, count) {
   const secs = `${(Number(call.ms || 0) / 1000).toFixed(1)} s`;
   const outcome = call.ok
     ? `${call.output_tokens ? `${call.output_tokens} tok · ` : ''}${secs}${call.tokens_per_s ? ` · ${call.tokens_per_s} tok/s` : ''}${call.fallback ? ' · fallback' : ''}`
@@ -648,31 +796,26 @@ function llmLine(call, opacity) {
         call.response_excerpt ? `<div class="ex reply"><span>model</span> ${esc(call.response_excerpt)}</div>` : ''
       }`
     : '';
-  return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}" style="opacity:${opacity.toFixed(2)}">
-        <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(modelName(call.model, call.host, call.kind))}${esc(effort)}</span><span class="where">${esc(call.workspace_slug || '')}</span></div>
-        <div class="what">${taskHtml(call.task)} → ${esc(outcome)}</div>${thinking}${extra}
+  return `<li class="tv-log-line llm ${call.ok ? 'ok' : 'err'}">
+        <div class="head"><span class="t">${esc(clockTime(new Date(call.endedAt).toISOString()))}</span><span class="who">${esc(modelName(call.model, call.host, call.kind))}${esc(effort)}</span><span class="where">${esc(projectName(call.workspace_slug))}</span></div>
+        <div class="what">${taskHtml(call.task)}${timesHtml(count)} → ${esc(outcome)}</div>${thinking}${extra}
       </li>`;
 }
 
+function eventLine(ev, count) {
+  const d = describeEvent(ev);
+  return `<li class="tv-log-line ${d.kind}">
+        <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
+        <div class="what">${d.intent ? `${intentHtml(d.intent)}${timesHtml(count)} · ` : ''}${esc(d.action)}${d.intent ? '' : timesHtml(count)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
+      </li>`;
+}
+
+const LOG_ROWS = 14; // more than fit: the box shows the newest and cuts the oldest at the top
 function renderLog() {
   $('tvLog').classList.toggle('verbose', state.verbose);
-  const max = 5 + (state.verbose ? 2 : 0);
-  const lines = logItems().slice(0, max).reverse(); // newest at the bottom
-  const total = lines.length;
-  const fade = 0.14;
-  $('tvLogLines').innerHTML =
-    lines
-      .map((item, i) => {
-        const age = total - 1 - i; // 0 = newest
-        const opacity = Math.max(0.36, 1 - age * fade);
-        if (item.call) return llmLine(item.call, opacity);
-        const d = describeEvent(item.ev);
-        return `<li class="tv-log-line ${d.kind}" style="opacity:${opacity.toFixed(2)}">
-        <div class="head"><span class="t">${esc(d.time)}</span><span class="who">${esc(d.actor)}</span><span class="where">${esc(d.project)}</span></div>
-        <div class="what">${d.intent ? `${intentHtml(d.intent)} · ` : ''}${esc(d.action)}${d.title ? ` <q>${esc(d.title)}</q>` : ''}${d.file ? ` <code>${esc(d.file)}</code>` : ''}</div>
-      </li>`;
-      })
-      .join('');
+  const lines = logItems().slice(0, LOG_ROWS).reverse(); // newest at the bottom
+  const rows = lines.map((item) => attempt(() => (item.call ? llmLine(item.call, item.count) : eventLine(item.ev, item.count))) || '');
+  $('tvLogLines').innerHTML = rows.join('') || (live.size ? '' : '<li class="tv-log-line empty">Nothing has happened here yet. New work shows up as it starts.</li>');
   // Running calls stay the newest lines, below the rest; moving the nodes keeps their text.
   const running = [...live.values()].slice(-2);
   for (const entry of running) $('tvLogLines').append(entry.el);
@@ -689,20 +832,22 @@ function renderLlmPill() {
     el.hidden = true;
     return;
   }
-  el.classList.toggle('working', running.length > 0);
   el.textContent = running.length
     ? `AI · ${running.length} in flight · ${modelName(running[0].model, running[0].host, running[0].kind)}`
     : `AI · idle · last ${state.llmTps} tok/s`;
   el.hidden = false;
-  syncTopInset();
 }
 
-/** Cells start right under the top bar, whose height changes when it wraps on narrow screens. */
+/** The project cells fill what the header and the log column leave free. */
 function syncTopInset() {
-  const bar = document.querySelector('.tv-topbar');
-  if (!bar) return;
-  const bottom = Math.round(bar.getBoundingClientRect().bottom + 6);
-  if (state.graphView?.setTopInset) state.graphView.setTopInset(bottom, 0, 0);
+  const g = state.graphView;
+  if (!g) return;
+  const head = $('tvHead').getBoundingClientRect().bottom;
+  $('tvSide').style.setProperty('--head', `${head}px`);
+  const side = $('tvSide').getBoundingClientRect();
+  const beside = side.left > window.innerWidth * 0.3; // on a narrow screen the log lies over the bottom instead
+  g.setUiSize(parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
+  g.setTopInset(head, 0, beside ? window.innerWidth - side.left : 0);
 }
 
 function placeLog() {
@@ -770,7 +915,7 @@ function ghLink(href, inner, cls = '') {
 }
 
 function ago(ms) {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  const s = Math.max(0, Math.round((serverNow() - ms) / 1000));
   if (s < 60) return `${s}s`;
   const m = Math.round(s / 60);
   return m < 60 ? `${m}m` : `${Math.round(m / 60)}h`;
@@ -853,7 +998,7 @@ function noteRepoEvent(ev) {
 }
 
 const runningFor = (full) => [...state.llm.values()].find((c) => c.repo === full) || null;
-const repoActive = (rep) => Boolean(runningFor(rep.full)) || Date.now() - rep.lastAt < ACTIVE_MS;
+const repoActive = (rep) => Boolean(runningFor(rep.full)) || serverNow() - rep.lastAt < ACTIVE_MS;
 
 /** Every enabled repo of the projects in view gets its map, before anything has happened in it. */
 async function loadRepos() {
@@ -902,12 +1047,13 @@ function repoMapHtml(rep, active) {
   const map = blocks
     .map((b) => {
       const isHere = here && b.path === here;
+      const small = b.w < 60 ? ' small' : '';
       const label = b.path === '(root)' ? b.path : `${b.path}/`;
       const style = `left:${((b.x / MAP_W) * 100).toFixed(2)}%;top:${((b.y / MAP_H) * 100).toFixed(2)}%;width:${((b.w / MAP_W) * 100).toFixed(2)}%;height:${((b.h / MAP_H) * 100).toFixed(2)}%`;
       const inner = `<span class="fill" style="height:${b.pct}%"></span>${isHere && file ? `<span class="chip">${esc(file)}</span>` : ''}<span class="t"><span>${esc(label)}</span><span>${b.pct}%</span></span>`;
       return b.merged
-        ? `<span class="rs-blk" style="${style}" title="${b.pct}% swept">${inner}</span>`
-        : `<a class="rs-blk gh-link${isHere ? ' here' : ''}" data-folder="${esc(b.path)}" href="${esc(urls.tree(b.path))}" target="_blank" rel="noopener noreferrer" style="${style}" title="${esc(label)} · ${b.pct}% swept">${inner}</a>`;
+        ? `<span class="rs-blk${small}" style="${style}" title="${b.pct}% swept">${inner}</span>`
+        : `<a class="rs-blk gh-link${small}${isHere ? ' here' : ''}" data-folder="${esc(b.path)}" href="${esc(urls.tree(b.path))}" target="_blank" rel="noopener noreferrer" style="${style}" title="${esc(label)} · ${b.pct}% swept">${inner}</a>`;
     })
     .join('');
   const rows = [];
@@ -920,7 +1066,7 @@ function repoMapHtml(rep, active) {
     const live = !run && i === 0 && active;
     rows.push(`<li class="${live ? 'live' : it.quiet ? 'quiet' : ''}">${icon(it.icon)}${live ? '<i class="rs-mark"></i>' : ''}<span class="rs-tx">${ghLink(href, esc(it.text))}${it.sub ? `<small>${esc(it.sub)}</small>` : ''}</span><time data-at="${it.at}">${ago(it.at)}</time></li>`);
   }
-  const sweep = f ? `sweep ${f.files ? Math.round((f.audited / f.files) * 100) : 0}% · ${f.audited}/${f.files}` : '';
+  const sweep = f ? `${f.files ? Math.round((f.audited / f.files) * 100) : 0}% swept` : '';
   return `<div class="rs-head">${icon('github')}${ghLink(urls.repo, esc(rep.short))}<span class="rs-sweep">${sweep}</span></div>
     ${f ? `<div class="rs-map">${map}</div>` : ''}
     <ul class="rs-log">${rows.join('')}</ul>`;
@@ -930,18 +1076,25 @@ function repoMapHtml(rep, active) {
 function renderRepoMaps() {
   const host = $('tvRepoCards');
   if (!host) return;
-  const live = new Set();
   const ordered = [...state.repos.values()].sort((a, b) => {
     const ar = Number(Boolean(runningFor(a.full))) * 2 + Number(repoActive(a));
     const br = Number(Boolean(runningFor(b.full))) * 2 + Number(repoActive(b));
     return br - ar || (b.lastAt || 0) - (a.lastAt || 0) || a.short.localeCompare(b.short);
   });
-  for (const rep of ordered) {
-    if (!rep.folders && !rep.items.length) {
-      refreshFolders(rep);
-      continue; // nothing to show yet
-    }
-    live.add(rep.full);
+  const shown = ordered.filter((rep) => rep.folders || rep.items.length);
+  for (const rep of ordered) if (!shown.includes(rep)) refreshFolders(rep); // nothing to show yet
+  const names = new Set(shown.map((rep) => rep.full));
+  for (const [full, el] of repoEls) {
+    if (names.has(full)) continue;
+    el.remove();
+    repoEls.delete(full);
+  }
+  // A link someone has reached with the remote keeps the focus when its strip is drawn again or moved.
+  const focused = document.activeElement;
+  const strip = focused?.closest?.('.rs-strip');
+  const href = strip && focused.getAttribute('href');
+  let next = host.firstElementChild;
+  for (const rep of shown) {
     const active = repoActive(rep);
     const run = runningFor(rep.full);
     const sig = JSON.stringify([active, run?.id, run?.path, rep.path, rep.web, rep.branch, rep.items.slice(0, 3).map((i) => [i.at, i.text]), rep.folders?.folders?.map((d) => [d.path, d.audited]), rep.folders?.audited]);
@@ -949,25 +1102,21 @@ function renderRepoMaps() {
     if (!el) {
       el = document.createElement('div');
       el.className = 'rs-strip';
-      host.appendChild(el);
       repoEls.set(rep.full, el);
-    } else {
-      host.appendChild(el);
     }
+    if (el === next) next = el.nextElementSibling;
+    else host.insertBefore(el, next); // only a changed order moves a strip
     if (el.dataset.sig !== sig) {
       el.dataset.sig = sig;
       el.innerHTML = repoMapHtml(rep, active);
     }
     el.classList.toggle('active', active);
     for (const t of el.querySelectorAll('time[data-at]')) t.textContent = ago(Number(t.dataset.at));
-    for (const s of el.querySelectorAll('.rs-secs')) s.textContent = Math.max(0, Math.floor((Date.now() - Number(s.dataset.start)) / 1000));
+    for (const s of el.querySelectorAll('.rs-secs')) s.textContent = Math.max(0, Math.floor((serverNow() - Number(s.dataset.start)) / 1000));
     refreshFolders(rep);
   }
-  for (const [full, el] of repoEls) {
-    if (live.has(full)) continue;
-    el.remove();
-    repoEls.delete(full);
-  }
+  if (strip && document.activeElement !== focused) [...strip.querySelectorAll('a')].find((a) => a.getAttribute('href') === href)?.focus({ preventScroll: true });
+  stripHeights = new WeakMap();
   placeRepoMaps();
 }
 
@@ -998,33 +1147,73 @@ function linkSet(full) {
   return set;
 }
 
-/** Beside the memory ring, outside its disc, inside the project's cell and clear of the log; then the two dotted connector lines. */
+/** A strip's height, full or short. Kept until it is drawn again, as measuring stops the browser to lay out the page. */
+function stripHeight(el, w, short) {
+  const key = `${Math.round(w)}|${window.innerHeight}|${short}`;
+  let kept = stripHeights.get(el);
+  if (!kept) stripHeights.set(el, (kept = new Map()));
+  if (!kept.has(key)) {
+    el.classList.toggle('short', short);
+    kept.set(key, el.offsetHeight);
+  }
+  return kept.get(key);
+}
+let stripHeights = new WeakMap();
+
+/** Everything the places of the maps follow from. While only pulses move, it stays the same and nothing is measured. */
+function placesKey() {
+  const g = state.graphView;
+  const at = (p) => (p ? `${p.x.toFixed(1)},${p.y.toFixed(1)}` : '-');
+  return [...repoEls.keys()].map((full) => {
+    const rep = state.repos.get(full);
+    return rep && `${at(g.getNodeScreenPos(`ws:${rep.workspaceId}`))}${at(g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short.toLowerCase()}`))}${at(g.getCellScreenRect(rep.workspaceId))}`;
+  }).join('|') + `|${g.camera.zoom}|${g.topInset}|${g.rightInset}|${g.ui}|${window.innerWidth}|${window.innerHeight}`;
+}
+let placedAt = '';
+
+/** Beside the memory ring, inside the project's cell; then the two dotted connector lines. */
 function placeRepoMaps() {
   const g = state.graphView;
   if (!g) return;
-  const logEl = $('tvLog');
-  const logBox = logEl ? logEl.getBoundingClientRect() : null;
-  const topInset = $('tvMapScreen').querySelector('.tv-topbar')?.getBoundingClientRect().bottom || 0;
+  placedAt = placesKey();
+  const top = $('tvHead').getBoundingClientRect().bottom;
+  const u = g.ui || 16;
   for (const [full, el] of repoEls) {
     const rep = state.repos.get(full);
     if (!rep) continue;
     const hub = g.getNodeScreenPos(`ws:${rep.workspaceId}`);
     const node = g.getNodeScreenPos(`repo:${rep.workspaceId}:${rep.short.toLowerCase()}`) || hub;
-    if (!hub) {
-      el.style.visibility = 'hidden';
+    // Beside the ring, or not at all: a map on top of the ring or the next project makes both unreadable.
+    const cell = g.getCellScreenRect(rep.workspaceId) || { x: 0, y: top, w: window.innerWidth - (g.rightInset || 0), h: window.innerHeight - top };
+    const margin = u * 0.8;
+    const headroom = g.cellHeader(cell.h) + u * 0.4;
+    const left = hub ? hub.x + g.getClusterScreenRadius(rep.workspaceId) + margin : 0;
+    const w = Math.min(u * 21, cell.x + cell.w - margin - left);
+    let shown = Boolean(hub) && w >= u * 12;
+    let height = 0;
+    if (shown) {
+      if (el.dataset.w !== String(Math.round(w))) {
+        el.dataset.w = Math.round(w);
+        el.style.width = `${Math.round(w)}px`;
+      }
+      const space = cell.h - headroom - margin;
+      const full = stripHeight(el, w, false);
+      const short = full > space; // the log column has the rows too
+      el.classList.toggle('short', short);
+      height = short ? stripHeight(el, w, true) : full;
+      shown = height <= space;
+    }
+    el.style.visibility = shown ? '' : 'hidden';
+    if (!shown) {
+      const set = linkEls.get(full);
+      if (set && set.vis1 !== false) {
+        set.vis1 = false;
+        set.g.style.display = 'none';
+      }
       continue;
     }
-    el.style.visibility = '';
-    const cell = g.getCellScreenRect(rep.workspaceId) || { x: 0, y: topInset, w: window.innerWidth, h: window.innerHeight - topInset };
-    const w = el.offsetWidth || MAP_W;
-    const h = el.offsetHeight || 240;
-    const margin = 12;
-    const reach = Math.max(g.getClusterScreenRadius(rep.workspaceId), 120) + 16;
-    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-    const y = clamp(hub.y - 160, cell.y + 70, cell.y + cell.h - h - margin);
-    const spots = [clamp(hub.x + reach, cell.x + margin, cell.x + cell.w - w - margin), clamp(hub.x - reach - w, cell.x + margin, cell.x + cell.w - w - margin)];
-    const hits = (x) => logBox && x < logBox.right && x + w > logBox.left && y < logBox.bottom && y + h > logBox.top;
-    const x = hits(spots[0]) && !hits(spots[1]) ? spots[1] : spots[0];
+    const x = left;
+    const y = Math.max(cell.y + headroom, Math.min(hub.y - height / 2, cell.y + cell.h - height - margin));
     const tx = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
     if (el.dataset.tx !== tx) {
       el.dataset.tx = tx;
@@ -1032,7 +1221,7 @@ function placeRepoMaps() {
     }
 
     const set = linkSet(full);
-    const marker = el.classList.contains('active') ? el.querySelector('.rs-mark') : null;
+    const marker = el.classList.contains('active') && !el.classList.contains('short') ? el.querySelector('.rs-mark') : null;
     if (!marker || !node) {
       if (set.vis1 !== false) {
         set.vis1 = false;
@@ -1093,10 +1282,12 @@ function placeRepoMaps() {
   }
 }
 
-setInterval(() => {
+function tick() {
+  watchConnection();
+  renderBanner();
   if (state.repos.size) {
     let activeChanged = false;
-    const nowMs = Date.now();
+    const nowMs = serverNow();
     for (const [full, el] of repoEls) {
       const rep = state.repos.get(full);
       if (rep && el.classList.contains('active') !== repoActive(rep)) activeChanged = true;
@@ -1106,13 +1297,13 @@ setInterval(() => {
     if (activeChanged) renderRepoMaps();
   }
   if (live.size) {
-    const now = Date.now();
+    const now = serverNow();
     for (const entry of live.values()) {
       const el = entry.el.querySelector('.elapsed');
-      if (el) el.textContent = `${Math.max(0, Math.floor((now - entry.startedAt) / 1000))}s`;
+      if (el) el.textContent = duration(now - entry.startedAt);
     }
   }
-}, 1000);
+}
 
 function renderFeed() {
   placeLog();
@@ -1130,12 +1321,68 @@ window.addEventListener('resize', () =>
 function seedActivity(events) {
   const g = state.graphView;
   if (!g?.activity) return;
+  g.seedActivity(); // again, now that the hub's clock is known
   for (const ev of events) {
     const t = Date.parse(ev.created_at || '');
     if (ev.workspace_id && Number.isFinite(t) && t > (g.activity.get(ev.workspace_id) || 0)) g.activity.set(ev.workspace_id, t);
   }
   g.refreshCells?.();
   if (g.cellMode) g.computeCells();
+}
+
+// ── Connection ───────────────────────────────────────────────
+const HELLO_TIMEOUT_MS = 20_000;
+
+function noteAlive() {
+  state.heardAt = performance.now();
+  if (!state.downAt) return;
+  state.downAt = 0;
+  setLiveStatus(true, 'LIVE');
+}
+
+function noteDown(label) {
+  if (!state.downAt) state.downAt = performance.now();
+  setLiveStatus(false, label);
+}
+
+/**
+ * A dead connection often gives no error at all: the socket just goes quiet. So
+ * LIVE holds only while something arrives, and a silent stream is closed and
+ * opened again.
+ */
+function watchConnection() {
+  const es = state.liveSource;
+  if (!es) return;
+  const now = performance.now();
+  if (state.downAt) {
+    if (es.readyState !== EventSource.CLOSED && now - Math.max(state.downAt, state.openedAt || 0) > HELLO_TIMEOUT_MS) reopen();
+    if (now - state.downAt >= LOST_AFTER_MS && state.llm.size) {
+      // Whether these still run is unknown; the next hello says.
+      state.llm.clear();
+      state.graphView?.llmReset([]);
+      liveReset([]);
+      renderLlmPill();
+    }
+  } else if (beatsMissed(state.heartbeatMs, now - state.heardAt)) {
+    state.downAt = state.heardAt; // it went silent back then, not now
+    reopen();
+  }
+}
+
+function reopen() {
+  state.liveSource?.close();
+  state.reconnectAttempt++;
+  noteDown('NO CONNECTION');
+  reconnectLater();
+}
+
+/** The project list can change while a TV is on: pick up new ones, and leave one that is gone. */
+async function refreshProjects() {
+  const { workspaces } = await api('/api/v1/workspaces');
+  state.workspaces = workspaces || [];
+  const before = state.selectedWorkspace;
+  populateProjectDropdown();
+  return state.selectedWorkspace !== before;
 }
 
 /**
@@ -1147,7 +1394,12 @@ function reconnectLater() {
   state.reconnectTimer = setTimeout(async () => {
     try {
       const status = await api('/api/v1/auth/status');
-      if (status.authenticated) return connectStream();
+      if (status.authenticated) {
+        await refreshProjects();
+        connectStream();
+        loadGraphOrRetry();
+        return;
+      }
       state.liveSource?.close();
       state.liveSource = null;
       if (EMBED) return tellHub({ type: 'trail-signed-out' });
@@ -1159,129 +1411,126 @@ function reconnectLater() {
   }, retryDelay(state.reconnectAttempt));
 }
 
-function connectStream() {
-  clearTimeout(state.reconnectTimer);
-  if (state.liveSource) {
-    state.liveSource.close();
-    state.liveSource = null;
-  }
-  const ws = state.selectedWorkspace || 'all';
-  setLiveStatus(false, 'CONNECTING');
-
-  // A new stream starts from what the server says is running.
-  state.llm = new Map();
+function clearProjectView() {
+  state.events = [];
   state.llmLog = [];
   state.repos = new Map();
   for (const el of repoEls.values()) el.remove();
   repoEls.clear();
   for (const set of linkEls.values()) set.g.remove();
   linkEls.clear();
+  renderLog();
+}
+
+function connectStream() {
+  clearTimeout(state.reconnectTimer);
+  state.liveSource?.close();
+  const ws = state.selectedWorkspace || 'all';
+  noteDown('CONNECTING');
+  state.openedAt = performance.now();
+  state.heartbeatMs = 0;
+
+  // The same project keeps its log and maps over a reconnect; what is running comes with the hello.
+  if (state.streamFor !== ws) clearProjectView();
+  state.streamFor = ws;
+  attempt(() => renderAiStats(state.ai));
+  attempt(() => renderToday(state.ai?.worker));
   loadRepos();
   const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}${state.verbose ? '&verbose=1' : ''}`);
   state.liveSource = es;
+  let greeted = false;
 
-  es.addEventListener('open', () => {
-    const wasReconnect = state.reconnectAttempt > 0;
-    state.reconnectAttempt = 0;
-    setLiveStatus(true, 'LIVE');
-    if (wasReconnect) {
-      loadGraph().catch(() => {});
-    }
-  });
+  /** Every message proves the hub is there; one that cannot be read or drawn must not stop the next. */
+  const on = (type, handle) =>
+    es.addEventListener(type, (msg) => {
+      if (es !== state.liveSource) return;
+      noteAlive();
+      attempt(() => handle(JSON.parse(msg.data)));
+    });
 
   es.addEventListener('error', () => {
+    if (es !== state.liveSource) return;
+    noteDown('RECONNECTING');
+    if (es.readyState !== EventSource.CLOSED) return; // the browser tries again by itself
     state.reconnectAttempt++;
-    setLiveStatus(false, 'RECONNECTING');
-    if (es === state.liveSource && es.readyState === EventSource.CLOSED) reconnectLater();
+    reconnectLater();
   });
 
-  es.addEventListener('hello', (msg) => {
-    setLiveStatus(true, 'LIVE');
-    try {
-      const data = JSON.parse(msg.data);
-      state.events = data.history || [];
-      for (const ev of [...state.events].reverse()) noteRepoEvent(ev);
-      state.llm = new Map((data.llm_active || []).map((c) => [c.id, c]));
-      state.graphView?.llmReset(data.llm_active || []);
-      liveReset(data.llm_active || []);
-      renderLlmPill();
-      renderFeed();
-      seedActivity(state.events);
-    } catch {
-      /* ignore */
+  on('heartbeat', (data) => noteServerTime(data.at));
+  on('viewers', () => {});
+
+  on('hello', (data) => {
+    noteServerTime(data.connected_at);
+    state.heartbeatMs = Number(data.heartbeat_ms) || 0;
+    state.reconnectAttempt = 0;
+    state.events = mergeEvents(data.history, state.events);
+    for (const ev of [...state.events].reverse()) attempt(() => noteRepoEvent(ev));
+    const calls = data.llm_active || [];
+    state.llm = new Map(calls.map((c) => [c.id, c]));
+    for (const draw of [
+      () => state.graphView?.llmReset(calls),
+      () => liveReset(calls),
+      renderLlmPill,
+      renderFeed,
+      renderBanner,
+      () => seedActivity(state.events),
+      renderRepoMaps,
+    ]) attempt(draw);
+    refreshAiPanel();
+    if (greeted) {
+      // The browser reopened this stream by itself: things may have changed while it was away.
+      refreshProjects()
+        .catch(() => false)
+        .then((moved) => {
+          if (moved) connectStream();
+          loadGraphOrRetry();
+        });
     }
+    greeted = true;
   });
 
-  es.addEventListener('llm_start', (msg) => {
-    try {
-      const call = JSON.parse(msg.data);
-      state.llm.set(call.id, call);
-      state.graphView?.llmStart(call);
-      renderLlmPill();
-      liveUpdate(call);
-      if (call.repo) renderRepoMaps();
-    } catch {
-      /* ignore */
-    }
+  on('llm_start', (call) => {
+    state.llm.set(call.id, call);
+    for (const draw of [() => state.graphView?.llmStart(call), renderLlmPill, () => liveUpdate(call), renderBanner, () => call.repo && renderRepoMaps()]) attempt(draw);
+    if (call.kind !== 'embed') queueAiRefresh();
   });
 
-  es.addEventListener('llm_delta', (msg) => {
-    try {
-      const delta = JSON.parse(msg.data);
-      const call = state.llm.get(delta.id);
-      if (!call) return;
-      Object.assign(call, delta);
-      liveUpdate(call);
-    } catch {
-      /* ignore */
-    }
+  on('llm_delta', (delta) => {
+    const call = state.llm.get(delta.id);
+    if (!call) return;
+    Object.assign(call, delta);
+    liveUpdate(call);
   });
 
-  es.addEventListener('llm_end', (msg) => {
-    try {
-      const call = JSON.parse(msg.data);
-      const started = state.llm.get(call.id);
-      state.llm.delete(call.id);
-      liveDone(call.id);
-      state.graphView?.llmEnd(call);
-      if (call.kind === 'chat') {
-        // The end event carries the answer; the question came with the start.
-        state.llmLog.unshift({ ...call, prompt_excerpt: started?.prompt_excerpt || '', endedAt: Date.now() });
-        state.llmLog.length = Math.min(state.llmLog.length, 30);
-        if (call.ok && call.tokens_per_s) state.llmTps = call.tokens_per_s;
-        renderFeed();
-      }
-      renderLlmPill();
-      if (call.repo) renderRepoMaps();
-    } catch {
-      /* ignore */
+  on('llm_end', (call) => {
+    const started = state.llm.get(call.id);
+    state.llm.delete(call.id);
+    if (call.kind === 'chat') {
+      state.lastCallEndedAt = serverNow();
+      // The end event carries the answer; the question came with the start.
+      state.llmLog.unshift({ ...call, prompt_excerpt: started?.prompt_excerpt || '', endedAt: serverNow() });
+      state.llmLog.length = Math.min(state.llmLog.length, 60);
+      if (call.ok && call.tokens_per_s) state.llmTps = call.tokens_per_s;
     }
+    for (const draw of [() => liveDone(call.id), () => state.graphView?.llmEnd(call), renderFeed, renderLlmPill, renderBanner, () => call.repo && renderRepoMaps()]) attempt(draw);
+    if (call.kind !== 'embed') queueAiRefresh();
   });
 
-  es.addEventListener('memory_event', async (msg) => {
-    setLiveStatus(true, 'LIVE');
-    try {
-      const ev = JSON.parse(msg.data);
-      state.events = [ev, ...state.events.filter((x) => x.id !== ev.id)].slice(0, 40);
-      noteRepoEvent(ev);
-      renderFeed();
-      renderRepoMaps();
-      if (String(ev.tool || '').startsWith('ai_')) queueAiRefresh();
-      if (ev.meta?.graphChanged) scheduleGraphReload();
-      state.graphView.triggerLiveEvent(ev);
-      if (ev.tool !== 'ai_working' && !isGithubEvent(ev)) showCallout(ev);
-    } catch {
-      /* ignore */
-    }
+  on('memory_event', (ev) => {
+    const seen = ev.replay || state.events.some((x) => x.id === ev.id);
+    state.events = mergeEvents([ev], state.events);
+    for (const draw of [() => noteRepoEvent(ev), renderFeed, renderRepoMaps, renderBanner]) attempt(draw);
+    if (String(ev.tool || '').startsWith('ai_')) queueAiRefresh();
+    if (ev.meta?.graphChanged) scheduleGraphReload();
+    if (seen) return attempt(() => seedActivity([ev])); // it happened while we were away: no show for it now
+    attempt(() => state.graphView?.triggerLiveEvent(ev));
+    if (ev.tool !== 'ai_working' && !isGithubEvent(ev)) attempt(() => showCallout(ev));
   });
 }
 
 async function startLiveMap() {
   $('tvAuthScreen').hidden = true;
   $('tvMapScreen').hidden = false;
-
-  const { workspaces } = await api('/api/v1/workspaces');
-  state.workspaces = workspaces || [];
 
   const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
   const queryParams = new URLSearchParams(window.location.search);
@@ -1292,8 +1541,8 @@ async function startLiveMap() {
   } catch {
     /* ignore */
   }
-  state.selectedWorkspace = requested || saved || state.workspaces[0]?.slug || 'all';
-  populateProjectDropdown();
+  state.selectedWorkspace = requested || saved || '';
+  await refreshProjects();
 
   if (!state.graphView) {
     state.graphView = new MemoryGraphView($('tvGraphCanvas'), {
@@ -1310,10 +1559,15 @@ async function startLiveMap() {
         }
       },
     });
+    state.graphView.now = serverNow;
     state.graphView.setTvDisplayMode(true);
+    // The graph lays itself out again on any new header or column size, whatever caused it.
+    const sizes = new ResizeObserver(() => syncTopInset());
+    sizes.observe($('tvHead'));
+    sizes.observe($('tvSide'));
     state.graphView.onFrame = (geometryChanged = true) => {
       followCallout();
-      if (geometryChanged) placeRepoMaps();
+      if (geometryChanged && placesKey() !== placedAt) placeRepoMaps();
     };
     state.graphView.setLayout('constellation');
     state.graphView.setAutoFollow(true);
@@ -1322,16 +1576,20 @@ async function startLiveMap() {
     $('tvLayoutBtn').textContent = 'Layout: Constellation';
   }
 
-  await loadGraph();
+  state.downAt = 0; // the time spent on the pairing screen was no lost connection
+  renderToday(null);
+  renderBanner();
   syncTopInset();
+  fitNext = true;
+  loadGraphOrRetry();
   connectStream();
   refreshAiPanel();
-  setTimeout(() => state.graphView.fitToScreen(), 240);
 
   // Keep clock & relative timestamps fresh on long-running TV displays
   updateClock();
   if (!startLiveMap._timersStarted) {
     startLiveMap._timersStarted = true;
+    setInterval(tick, 1000);
     setInterval(updateClock, 10000);
     setInterval(() => {
       if (state.events.length) renderFeed();
@@ -1351,16 +1609,16 @@ function updateClock() {
   $('tvClock').textContent = `${hh}:${mm}`;
 }
 
-$('tvProjectSelect').addEventListener('change', async (e) => {
+$('tvProjectSelect').addEventListener('change', (e) => {
   state.selectedWorkspace = e.target.value || 'all';
   try {
     localStorage.setItem(STORAGE_KEY_WS, state.selectedWorkspace);
   } catch {
     /* ignore */
   }
-  await loadGraph();
   connectStream();
-  setTimeout(() => state.graphView.fitToScreen(), 220);
+  fitNext = true;
+  loadGraphOrRetry();
 });
 
 $('tvAutoFollowBtn').addEventListener('click', () => {
@@ -1449,7 +1707,7 @@ window.addEventListener('keydown', (e) => {
 if (EMBED) {
   window.addEventListener('message', (e) => {
     if (e.source !== window.parent || e.origin !== window.location.origin) return;
-    if (e.data?.type === 'trail-reload' && state.graphView) loadGraph().catch(() => {});
+    if (e.data?.type === 'trail-reload' && state.graphView) loadGraphOrRetry();
   });
   window.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k') return;
@@ -1459,7 +1717,8 @@ if (EMBED) {
 }
 
 async function boot() {
-  await exchangeHashTokenIfPresent();
+  readHash();
+  await signInWithHashToken();
   const status = await api('/api/v1/auth/status');
   if (!status.authenticated) {
     if (EMBED) return tellHub({ type: 'trail-signed-out' });

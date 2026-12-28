@@ -1,5 +1,6 @@
 import { esc } from './esc.js';
-import { MemoryGraphView } from './graph.js?v=20261228b';
+import { MemoryGraphView } from './graph.js?v=20261228h';
+import { retryDelay } from './retry.js?v=20261227a';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';
 import { ACCOUNT_MENU, PAGES, PROJECT_MENU, pageById } from './nav.js';
@@ -1565,7 +1566,11 @@ function renderLiveFeeds() {
   renderTvSpotlight(events[0] || null);
 }
 
+let liveRetryTimer = null;
+let liveRetries = 0;
+
 function connectLiveStream() {
+  clearTimeout(liveRetryTimer);
   if (state.liveSource) {
     state.liveSource.close();
     state.liveSource = null;
@@ -1577,8 +1582,17 @@ function connectLiveStream() {
   const es = new EventSource(`/api/v1/live/stream?workspace=${encodeURIComponent(ws)}`);
   state.liveSource = es;
 
-  es.addEventListener('open', () => setLiveStatus(true));
-  es.addEventListener('error', () => setLiveStatus(false));
+  es.addEventListener('open', () => {
+    liveRetries = 0;
+    setLiveStatus(true);
+  });
+  es.addEventListener('error', () => {
+    setLiveStatus(false);
+    // The browser retries a dropped connection, but gives up for good on any answer that is not 200.
+    if (es !== state.liveSource || es.readyState !== EventSource.CLOSED || $('appShell').hidden) return;
+    clearTimeout(liveRetryTimer);
+    liveRetryTimer = setTimeout(connectLiveStream, retryDelay(++liveRetries));
+  });
 
   es.addEventListener('hello', (msg) => {
     setLiveStatus(true);
