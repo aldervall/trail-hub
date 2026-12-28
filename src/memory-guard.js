@@ -110,8 +110,8 @@ export function trailTerms(text, max = 0) {
     if (parts.length > 1) {
       push(token.toLowerCase());
       for (const p of parts) push(p);
-    } else {
-      push(token);
+    } else if (parts.length) {
+      push(parts[0]);
     }
     if (max > 0 && out.length >= max) break;
   }
