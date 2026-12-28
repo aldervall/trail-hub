@@ -58,11 +58,25 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
       },
       {
         name: 'read_repo_file',
-        description: `Read one file from ${repo}.`,
-        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-        async run({ path }) {
+        description: `Read one file from ${repo}. Long files are cut: pass start_line (1-based) to read on from that line.`,
+        parameters: {
+          type: 'object',
+          properties: { path: { type: 'string' }, start_line: { type: 'integer', minimum: 1 } },
+          required: ['path'],
+        },
+        async run({ path, start_line: startLine }) {
           const file = await client.getFile(installationId, repo, String(path || ''), ref);
-          return file ? clip(file.text) : 'There is no file at that path.';
+          if (!file) return 'There is no file at that path.';
+          const lines = String(file.text ?? '').split('\n');
+          const start = Math.max(1, Math.trunc(Number(startLine)) || 1);
+          if (start > lines.length) return `The file has only ${lines.length} lines.`;
+          const text = lines.slice(start - 1).join('\n');
+          if (text.length <= MAX_RESULT_CHARS) return text;
+          // Leave room for the note, so the whole result stays within the limit.
+          const part = text.slice(0, MAX_RESULT_CHARS - 100);
+          // The last line may be cut in half, so the next page starts with it.
+          const next = Math.max(start + 1, start + part.split('\n').length - 1);
+          return `${part} …(truncated; continue with start_line ${next})`;
         },
       },
     );
