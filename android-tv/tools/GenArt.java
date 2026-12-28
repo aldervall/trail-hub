@@ -165,7 +165,7 @@ public class GenArt {
 
         drawConstellation(g, w * 0.24, h * 0.50, h * 0.36);
 
-        float titleSize = h * 0.24f;
+        float titleSize = h * 0.16f;
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, Math.round(titleSize)));
         float tx = w * 0.46f;
         float ty = h * 0.51f;
@@ -175,7 +175,7 @@ public class GenArt {
         g.setColor(CORAL);
         g.drawString("Live", tx + trailW, ty);
 
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, Math.round(h * 0.105f)));
+        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, Math.round(h * 0.08f)));
         g.setColor(MUTED);
         g.drawString("LIVE MEMORY MAP", tx, ty + h * 0.18f);
 
