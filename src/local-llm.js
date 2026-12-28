@@ -260,7 +260,7 @@ function switchesFor(config) {
   const key = chatConfig(config);
   let state = switchState.get(key);
   if (!state) {
-    state = { off: new Set(), inflight: new Map() };
+    state = { off: new Set(), inflight: new Map(), silent: new Map() };
     switchState.set(key, state);
   }
   return state;
@@ -332,6 +332,17 @@ export function setTargetEnabled(config, id, enabled) {
   return localTargets(config);
 }
 
+const SILENT_MS = 5 * 60_000; // how long a server that did not answer goes last
+const serverKey = (t) => `${t.baseUrl}|${t.model}`;
+const isConnectionError = (err) => /^(E[A-Z]|UND_ERR)/.test(String(err?.cause?.code || err?.code || '')) || (err instanceof TypeError && /fetch failed|terminated/.test(err.message));
+
+/** Servers that just timed out go last, so each call does not wait for them again. They stay in the pool. */
+function answeringFirst(config, targets) {
+  const { silent } = switchesFor(config);
+  const quiet = (t) => silent.get(serverKey(t)) > Date.now();
+  return [...targets.filter((t) => !quiet(t)), ...targets.filter(quiet)];
+}
+
 function targetsFor(config, purpose = null) {
   const { off } = switchesFor(config);
   const pool = poolOf(config);
@@ -341,10 +352,10 @@ function targetsFor(config, purpose = null) {
       return off.has('claude-code') ? [] : [claude];
     }
     turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
-    return orderedTargets(config, turn).filter((t) => t.id !== 'claude-code' && !off.has(t.id));
+    return answeringFirst(config, orderedTargets(config, turn).filter((t) => t.id !== 'claude-code' && !off.has(t.id)));
   }
   turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
-  return orderedTargets(config, turn).filter((t) => !off.has(t.id));
+  return answeringFirst(config, orderedTargets(config, turn).filter((t) => !off.has(t.id)));
 }
 
 /**
@@ -376,6 +387,7 @@ export async function callLocalChat({
     Number.parseInt(maxTimeoutMs || config?.ai?.localChat?.maxTimeoutMs || 0, 10) ||
     Math.max(limit * 6, 15 * 60_000);
   const failed = [];
+  let unusable = false; // a model answered, but with nothing to use
   const activeClaudeRunner = claudeRunner || config?.ai?.localChat?.claudeRunner || runLocalClaude;
 
   const switches = switchesFor(config);
@@ -581,6 +593,7 @@ export async function callLocalChat({
         },
         body: JSON.stringify(payload),
       });
+      switches.silent.delete(serverKey(target));
       const data = r.ok
         ? await readChatReply(
             r,
@@ -619,6 +632,7 @@ export async function callLocalChat({
       seenText = result;
       if (!result) {
         const used = data?.usage?.total_tokens ? `, ${data.usage.total_tokens} tokens used` : '';
+        unusable = true;
         throw new Error(`Empty chat completion (finish: ${choice.finish_reason || 'unknown'}${used})`);
       }
       let structured_output = null;
@@ -649,6 +663,7 @@ export async function callLocalChat({
         provider: { name: 'local', baseUrl: target.baseUrl, model: target.model },
       };
     } catch (err) {
+      if (timedOut || isConnectionError(err)) switches.silent.set(serverKey(target), Date.now() + SILENT_MS);
       const reason =
         timedOut === 'max'
           ? `max timeout after ${maxLimit}ms`
@@ -665,5 +680,5 @@ export async function callLocalChat({
   }
 
   if (allTargetsOff(config)) throw new LocalAiOffError();
-  throw new Error(`All local chat endpoints failed — ${failed.join('; ')}`);
+  throw Object.assign(new Error(`All local chat endpoints failed — ${failed.join('; ')}`), { unusable });
 }

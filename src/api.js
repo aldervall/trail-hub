@@ -37,6 +37,7 @@ import { allTargetsOff, localTargets } from './local-llm.js';
 import { aiOptions, projectAiOptions, saveAiOption, saveProjectAiOption } from './ai-options.js';
 import { saveAiSchedule } from './ai-schedules.js';
 import { saveLocalAiSwitch } from './local-ai-switches.js';
+import { workerView } from './ai-status.js';
 import {
   clearClaudeGateway,
   getClaudeGatewayStatus,
@@ -280,6 +281,7 @@ export async function handleApiRequest(
     if (path === '/api/v1/auth/logout' && method === 'POST') {
       const cookies = parseCookies(req.headers.cookie);
       deleteSession(db, cookies[SESSION_COOKIE]);
+      liveHub?.recheck();
       return sendJson(
         res,
         200,
@@ -430,6 +432,7 @@ export async function handleApiRequest(
         .prepare('DELETE FROM api_tokens WHERE id = ? AND user_id = ?')
         .run(decodeURIComponent(tokenMatch[1]), user.id);
       if (!info.changes) return sendJson(res, 404, { error: 'Token not found' });
+      liveHub?.recheck();
       return sendJson(res, 200, { ok: true });
     }
 
@@ -616,19 +619,13 @@ export async function handleApiRequest(
       return handleGitHubSetup(db, config, res, url, user, { fetchImpl });
     }
 
-    /** Worker status with the "Up next" list cut to the user's own projects. */
-    const workerFor = (who) => {
-      const worker = improvements?.status?.() || null;
-      if (!worker) return null;
-      const slugs = new Set(getAccessibleWorkspaces(db, who).map((w) => w.slug));
-      return { ...worker, queue: (worker.queue || []).filter((q) => slugs.has(q.slug)) };
-    };
+    /** Worker status as this user may see it: only their own projects. */
+    const workerFor = (who) => workerView(improvements?.status?.(), getAccessibleWorkspaces(db, who));
 
     // Local AI status for the TV panel: what the worker is doing across the user's projects
     if (path === '/api/v1/ai/status' && method === 'GET') {
       const accessible = getAccessibleWorkspaces(db, user);
       const ids = new Set(accessible.map((w) => w.id));
-      const slugs = new Set(accessible.map((w) => w.slug));
       const counts = { pending: 0, auto_applied: 0 };
       if (ids.size) {
         const placeholders = [...ids].map(() => '?').join(',');
@@ -684,19 +681,6 @@ export async function handleApiRequest(
         totals.reviewedPct = pct(totals.reviewed, totals.memories);
         totals.embeddedPct = pct(totals.embedded, totals.memories);
       }
-      const worker = improvements?.status?.() || null;
-      // Never leak other teams' project names through the shared worker state.
-      const visible = (slug) => !slug || slugs.has(slug);
-      const safeWorker = worker
-        ? {
-            ...worker,
-            last: undefined,
-            lastError: worker.lastError ? 'One or more projects failed in the last pass' : null,
-            current: worker.current && visible(worker.current.workspaceSlug) ? worker.current : worker.current ? { phase: worker.current.phase } : null,
-            recent: (worker.recent || []).filter((r) => visible(r.workspaceSlug)),
-            queue: (worker.queue || []).filter((q) => visible(q.slug)),
-          }
-        : null;
       return sendJson(res, 200, {
         enabled: {
           embeddings: Boolean(config.ai?.embeddings?.enabled),
@@ -710,7 +694,7 @@ export async function handleApiRequest(
         suggestions: counts,
         embedded,
         totals,
-        worker: safeWorker,
+        worker: workerFor(user),
       });
     }
 
@@ -725,7 +709,7 @@ export async function handleApiRequest(
       }
       const body = await readJsonBody(req, config.maxBodyBytes);
       const claude = saveClaudeGateway(db, config, body, user);
-      improvements?.reschedule?.();
+      improvements?.wake?.();
       return sendJson(res, 200, { claude });
     }
 
@@ -734,6 +718,7 @@ export async function handleApiRequest(
         return sendJson(res, 403, { error: 'Only an admin can configure the AI gateway Claude Code token' });
       }
       const claude = clearClaudeGateway(db, config, user);
+      improvements?.wake?.(); // the other models take over its work
       return sendJson(res, 200, { ok: true, claude });
     }
 
@@ -903,6 +888,14 @@ export async function handleApiRequest(
         userId: user.id,
         workspaceIds: workspaces.map((w) => w.id),
         lastEventId,
+        // Asked on every beat: still signed in, with the same projects?
+        stillAllowed: () => {
+          const now = authenticateRequest(db, req, config)?.user;
+          if (now?.id !== user.id) return false;
+          if (wsParam && wsParam !== 'all') return Boolean(findAccessibleWorkspace(db, now, workspaces[0].id));
+          const ids = getAccessibleWorkspaces(db, now).map((w) => w.id);
+          return ids.length === workspaces.length && workspaces.every((w) => ids.includes(w.id));
+        },
         verbose: url.searchParams.get('verbose') === '1',
       });
       return;
@@ -962,6 +955,7 @@ export async function handleApiRequest(
         // removes memories, links, decks, brand kit, media, events and tokens.
         deleteWorkspaceUploads(db, config, ws.id);
         db.prepare('DELETE FROM workspaces WHERE id = ?').run(ws.id);
+        liveHub?.recheck();
         return sendJson(res, 200, { ok: true, slug: ws.slug });
       }
 
@@ -1151,6 +1145,7 @@ export async function handleApiRequest(
         } catch (err) {
           return sendJson(res, err.status || 500, { error: err.message });
         }
+        if (body.enabled) improvements?.wake?.(); // start what waited for it
         db.prepare('INSERT INTO activity (id, workspace_id, user_id, kind, target_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), ws.id, user.id, 'local_ai_switch', targetId, `${body.enabled ? 'Switched on' : 'Switched off'} local AI: ${targetId}`, nowIso());
         return sendJson(res, 200, { targets, paused: allTargetsOff(config) });
@@ -1208,7 +1203,13 @@ export async function handleApiRequest(
       if (sub === '/curation/run' && method === 'POST') {
         if (allTargetsOff(config)) return sendJson(res, 409, { error: 'AI is switched off. Turn it on first.' });
         if (!improvements?.runWorkspace) return sendJson(res, 503, { error: 'AI worker is not running' });
-        const result = await improvements.runWorkspace(ws);
+        let result;
+        try {
+          result = await improvements.runWorkspace(ws);
+        } catch (err) {
+          if (err?.name === 'LocalAiOffError') return sendJson(res, 409, { error: 'AI was switched off during the check. Turn it on first.' });
+          throw err;
+        }
         if (liveHub) {
           liveHub.recordEvent({
             workspaceId: ws.id,

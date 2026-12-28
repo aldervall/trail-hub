@@ -189,6 +189,97 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(JSON.parse(toolResultText(await pool.call(ws.id, id, 'echo', { text: 'over http' }))).echo, 'over http');
   });
 
+  it('survives a command that exits at once or closes its input', async () => {
+    const uncaught = [];
+    const note = (err) => uncaught.push(err);
+    process.on('uncaughtException', note);
+    try {
+      const script = join(dir, 'closes-stdin.mjs');
+      // Its input is closed before it answers, so the hub's next write always fails.
+      writeFileSync(
+        script,
+        `import { closeSync, readSync, writeSync } from 'node:fs';
+readSync(0, Buffer.alloc(4096));
+closeSync(0);
+writeSync(1, JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\\n');
+setTimeout(() => {}, 20000);`,
+      );
+      for (const command of [['true'], [process.execPath, script]]) {
+        const own = createMcpPool(db, config);
+        const id = saveMcpServer(db, config, ws.id, admin, { name: `gone ${command.length}`, transport: 'stdio', command });
+        const started = Date.now();
+        const server = await own.test(id);
+        assert.equal(server.status, 'error');
+        assert.match(server.last_error, /MCP process/);
+        assert.ok(Date.now() - started < 10_000, 'waiting calls are rejected, not left to time out');
+        own.close();
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(uncaught, []);
+    } finally {
+      process.off('uncaughtException', note);
+    }
+  });
+
+  it('keeps a server after a bad argument, and reconnects after a lost connection without repeating the call', async () => {
+    let mode = 'ok';
+    const seen = [];
+    const fetchImpl = async (url, init) => {
+      const m = JSON.parse(init.body);
+      seen.push(m.method);
+      const answer = (more, status = 200) => Response.json({ jsonrpc: '2.0', id: m.id, ...more }, { status });
+      if (m.method === 'tools/list') return answer({ result: { tools: [{ name: 'q', annotations: { readOnlyHint: true } }] } });
+      if (m.method !== 'tools/call') return answer({ result: {} });
+      if (mode === 'down') throw new TypeError('fetch failed');
+      if (mode === 'ok' && !m.params.arguments.q) return answer({ error: { code: -32602, message: 'Invalid params' } }, m.params.arguments.status);
+      return answer({ result: { content: [{ type: 'text', text: 'hi' }] } });
+    };
+    const own = createMcpPool(db, config, { fetchImpl });
+    const id = saveMcpServer(db, config, ws.id, admin, { name: 'flaky', transport: 'http', url: 'https://m.test' });
+    await own.test(id);
+    const row = () => db.prepare('SELECT status, last_error FROM workspace_mcp_servers WHERE id = ?').get(id);
+    const offered = () => own.allowedTools(ws.id).filter((t) => t.server.id === id).length;
+    const count = (method) => seen.filter((x) => x === method).length;
+
+    for (const args of [{}, { status: 400 }]) await assert.rejects(own.call(ws.id, id, 'q', args), /Invalid params/);
+    assert.deepEqual([row().status, offered(), count('initialize')], ['ok', 1, 1]);
+
+    mode = 'down';
+    const calls = count('tools/call');
+    await assert.rejects(own.call(ws.id, id, 'q', { q: 1 }), /fetch failed/);
+    assert.equal(count('tools/call') - calls, 1, 'a tool may write: never sent twice');
+    assert.equal(row().status, 'error');
+    assert.equal(offered(), 1, 'still offered, or nothing would ever try it again');
+
+    mode = 'ok';
+    await own.call(ws.id, id, 'q', { q: 1 });
+    assert.equal(count('initialize'), 2, 'on a new connection');
+    assert.deepEqual({ ...row() }, { status: 'ok', last_error: '' });
+    db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+    own.close();
+  });
+
+  it('starts a stdio server again when it exited between two calls', async () => {
+    const script = join(dir, 'one-call.mjs');
+    writeFileSync(
+      script,
+      `${SERVER_SOURCE}
+import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: reply(msg) }) + '\\n', () => msg.method === 'tools/call' && process.exit(0));
+});`,
+    );
+    const id = saveMcpServer(db, config, ws.id, admin, { name: 'one call', transport: 'stdio', command: [process.execPath, script] });
+    await pool.test(id);
+    for (let i = 0; i < 2; i += 1) {
+      assert.match(toolResultText(await pool.call(ws.id, id, 'echo', { text: `n${i}` })), new RegExp(`n${i}`));
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+  });
+
   it('tells the model when tools are gone, and still asks once for JSON on the last step', async () => {
     const bodies = [];
     const model = async (url, init) => {

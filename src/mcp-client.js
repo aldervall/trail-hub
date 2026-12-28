@@ -76,6 +76,9 @@ export function validPackage(spec) {
   return /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*@\d+\.\d+\.\d+([-+][\w.-]+)?$/i.test(String(spec || '').trim());
 }
 
+/** The server answered, and said no to this one call: the connection itself works. */
+const rpcError = (method, error) => Object.assign(new Error(`MCP ${method}: ${error.message || 'error'}`), { rpc: true });
+
 function httpConnection(server, { headers = {}, fetchImpl }) {
   let sessionId = '';
   let nextId = 1;
@@ -99,7 +102,11 @@ function httpConnection(server, { headers = {}, fetchImpl }) {
       const sid = r.headers?.get?.('mcp-session-id');
       if (sid) sessionId = sid;
       if (!expectReply) return null;
-      if (!r.ok) throw new Error(`MCP HTTP ${r.status}`);
+      if (!r.ok) {
+        const msg = parse(await r.text(), null);
+        if (msg?.error && msg.id === message.id) return msg;
+        throw new Error(`MCP HTTP ${r.status}`);
+      }
       const type = String(r.headers?.get?.('content-type') || '');
       const text = await r.text();
       if (type.includes('text/event-stream')) {
@@ -124,7 +131,7 @@ function httpConnection(server, { headers = {}, fetchImpl }) {
     async request(method, params = {}) {
       const msg = await send({ jsonrpc: '2.0', id: nextId++, method, params });
       if (!msg) throw new Error(`MCP ${method}: empty reply`);
-      if (msg.error) throw new Error(`MCP ${method}: ${msg.error.message || 'error'}`);
+      if (msg.error) throw rpcError(method, msg.error);
       return msg.result;
     },
     notify: (method, params = {}) => send({ jsonrpc: '2.0', method, params }, { expectReply: false }),
@@ -185,6 +192,13 @@ function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
   };
   child.on('error', (err) => fail(`MCP process failed to start: ${err.message}`));
   child.on('exit', (code) => fail(`MCP process exited (${code})`));
+  // Writing to a process that is gone fails here (EPIPE), and unheard it would stop the hub.
+  // An exit usually follows at once and says more, so it gets a moment to be the reason.
+  child.stdin.on('error', (err) => {
+    setTimeout(() => {
+      if (!exited) fail(`MCP process closed its input: ${err.message}`);
+    }, 100);
+  });
 
   const write = (msg) => {
     if (exited) throw new Error(exited);
@@ -203,7 +217,7 @@ function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
           timer,
           reject,
           resolve: (msg) =>
-            msg.error ? reject(new Error(`MCP ${method}: ${msg.error.message || 'error'}`)) : resolve(msg.result),
+            msg.error ? reject(rpcError(method, msg.error)) : resolve(msg.result),
         });
         try {
           write({ jsonrpc: '2.0', id, method, params });
@@ -228,6 +242,9 @@ function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
     get stderr() {
       return stderr;
     },
+    get dead() {
+      return Boolean(exited);
+    },
   };
 }
 
@@ -247,7 +264,7 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
   async function connect(row) {
     const version = row.updated_at;
     const existing = live.get(row.id);
-    if (existing && existing.version === version) {
+    if (existing && existing.version === version && !existing.conn.dead) {
       existing.lastUsed = Date.now();
       return existing.conn;
     }
@@ -305,10 +322,13 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
     }
   }
 
-  /** Tools the local AI may use on this project, as [{ server, tool }]. */
+  /**
+   * Tools the local AI may use on this project, as [{ server, tool }]. A server whose last
+   * call failed is included: the next call connects again, and nothing else would.
+   */
   function allowedTools(workspaceId) {
     const rows = db
-      .prepare("SELECT * FROM workspace_mcp_servers WHERE workspace_id = ? AND enabled = 1 AND status = 'ok'")
+      .prepare("SELECT * FROM workspace_mcp_servers WHERE workspace_id = ? AND enabled = 1 AND status IN ('ok', 'error')")
       .all(workspaceId);
     return rows.flatMap((row) => {
       const allowed = new Set(parse(row.allowed_tools_json, []));
@@ -324,11 +344,16 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
     if (!parse(row.allowed_tools_json, []).includes(toolName)) {
       throw new Error(`Tool ${toolName} is not allowed for the local AI on this project`);
     }
+    let conn = null;
     try {
-      const conn = await connect(row);
-      return await conn.request('tools/call', { name: toolName, arguments: args || {} });
+      conn = await connect(row);
+      const result = await conn.request('tools/call', { name: toolName, arguments: args || {} });
+      db.prepare("UPDATE workspace_mcp_servers SET status = 'ok', last_error = '' WHERE id = ? AND status = 'error'").run(serverId);
+      return result;
     } catch (err) {
-      evict(serverId);
+      if (conn && err.rpc) throw err;
+      // Never sent again from here: the tool may have done its work before the connection broke.
+      if (live.get(serverId)?.conn === conn) evict(serverId);
       setStatus(serverId, 'error', err.message);
       throw err;
     }

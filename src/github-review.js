@@ -42,6 +42,8 @@ const LEARN_DIFF_BUDGET = 5000;
 const FIX_FILE_BUDGET = 7000;
 const FIX_TRIES = 3; // a model or network failure is tried again before a person gets the issue
 const BACKLOG_CHECKS = 40; // waiting findings looked at per repo and pass
+const REVIEW_TRIES = 3; // the same commit could not be reviewed this often: leave it until a new one
+const LEARN_PER_PASS = 3; // merged PRs looked at for a lesson per repo and pass
 const RECHECK_FILES = 5; // files whose uncertain findings are read again per pass
 const RECHECK_PER_FILE = 4;
 const RECHECK_TRIES = 3; // the model gave no usable answer this often: stop asking
@@ -68,6 +70,7 @@ const REVIEW_WAIT_MS = 24 * 60 * 60_000; // how long a green fix PR waits for th
 const CHECK_OK = new Set(['success', 'neutral', 'skipped']);
 const SOURCE = '[trail.aldervall.se](https://trail.aldervall.se)';
 const HEADER = `🤖 **Trail AI** — generated from ${SOURCE}. It can be wrong, so check it before you act on it.`;
+const OWN_REVIEW = HEADER.slice(0, HEADER.indexOf('**', 5)); // how its reviews start, with or without a model name
 // Ends every comment the AI leaves on an issue or PR.
 const SIGNATURE = `<sub>🤖 Generated from ${SOURCE}</sub>`;
 
@@ -236,6 +239,51 @@ const FIX_SCHEMA = {
 };
 
 const sha = (...parts) => createHash('sha256').update(parts.join('\u0000')).digest('hex');
+/** Nobody answered (the model or GitHub is out or busy): that says nothing about the work itself. */
+const isOutage = (err) => {
+  const text = String(err?.message || '');
+  return (
+    err?.name === 'LocalAiOffError' ||
+    Boolean(err?.timeout || err?.network || err?.limitedUntil) ||
+    err?.status >= 500 ||
+    /No AI endpoint|No local chat endpoint/.test(text) ||
+    (/All local chat endpoints failed/.test(text) && !err.unusable)
+  );
+};
+/** The model was asked and stayed silent: an outage, or a prompt too big for it. */
+const isModelTimeout = (err) => /All local chat endpoints failed/.test(String(err?.message)) && /timeout after/.test(err.message);
+/** For a `.catch`: notes the error, but lets "every model is switched off" stop the pass. */
+const noteError = (errors, prefix) => (err) => {
+  if (err?.name === 'LocalAiOffError') throw err;
+  errors.push(`${prefix}${err.message}`);
+};
+
+/**
+ * Creates something on GitHub at most once. When the answer to `create` was lost, `find` looks
+ * whether GitHub has it before it is made again; `unsure` starts with that look. An error that
+ * is still `ambiguous` means it may exist.
+ */
+async function createOnce(create, find, unsure = false) {
+  let error = null;
+  for (let tries = 0; ; tries += 1) {
+    if (error || unsure) {
+      const made = await find().catch((err) => {
+        throw Object.assign(error || err, { ambiguous: true });
+      });
+      if (made) return made;
+      // GitHub did answer, and has it not: a gateway error was a real failure.
+      if (tries === 2 && error.status) error.ambiguous = false;
+      if (tries === 2) throw error;
+    }
+    try {
+      return await create();
+    } catch (err) {
+      if (!err.ambiguous && !error && !unsure) throw err;
+      error = err;
+    }
+  }
+}
+
 const sevRank = (s) => SEVERITIES.indexOf(s);
 const hostOf = (url) => {
   try {
@@ -389,7 +437,7 @@ export function handoffMention(mention, owner) {
 
 /** Minimal unified diff for checking a full-file replacement against memories. */
 function replacementDiff(path, before, after) {
-  const a = String(before).split('\n');
+  const a = before ? String(before).split('\n') : []; // a new file
   const b = String(after).split('\n');
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
@@ -441,9 +489,17 @@ export const needsPerson = (gh, repoRow, row) => {
 export function createGitHubReviewer(
   db,
   config,
-  { client, mcpPool = null, fetchImpl = fetch, publish = () => {}, count = () => {}, semgrep = createSemgrep(config) } = {},
+  { client, mcpPool = null, fetchImpl = fetch, publish = () => {}, count = () => {}, onProgress = () => {}, serverAnswered = () => false, semgrep = createSemgrep(config) } = {},
 ) {
   const gh = config.github || {};
+  /** Tells the worker what is being worked on now. For the screen only, so it may never stop the work. */
+  const progress = (ws, repo, intent, number = null) => {
+    try {
+      onProgress(ws, { repo, number: Number(number) || null, intent });
+    } catch {
+      /* the screen's problem */
+    }
+  };
   /** Every comment the AI leaves goes through here, so each one says where it came from. */
   const postComment = (installationId, repo, number, body) => client.createIssueComment(installationId, repo, number, `${body}\n\n${SIGNATURE}`);
 
@@ -523,7 +579,7 @@ export function createGitHubReviewer(
       };
       readFile.run = async ({ path, start_line: startLine }) => {
         const file = await client.getFile(repoRow.installation_id, repoRow.full_name, String(path || ''), ref);
-        return file ? clipFileRange(file.text, startLine, FIX_FILE_BUDGET) : 'Not a file.';
+        return file ? clipFileRange(file.text, startLine, FIX_FILE_BUDGET) : 'There is no file at that path.';
       };
     }
     return tools;
@@ -553,17 +609,60 @@ export function createGitHubReviewer(
     });
   };
 
+  const reviewTries = new Map(); // review hash (repo, PR and commit) -> failed tries since the hub started
+  const unsentReviews = new Map(); // review hash -> finishes a review GitHub may already have
+  const nothingToReview = new Set(); // review hashes of commits without a readable diff
+  const reviewHash = (repo, number, headSha) => sha('pr_summary', repo, number, headSha);
+  /** Reviewed, given up on, or nothing to read in it: no reason to look at this commit again. */
+  const reviewSettled = (hash) =>
+    nothingToReview.has(hash) || (reviewTries.get(hash) || 0) >= REVIEW_TRIES || Boolean(db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(hash));
+
+  const failReview = (hash) => reviewTries.set(hash, (reviewTries.get(hash) || 0) + 1);
+  /**
+   * Reviews that timed out in this pass: review hash -> workspace id. If the server answers anything
+   * else in the pass it was the review, not an outage. Reviews go first, so that shows later.
+   */
+  const timedOut = new Map();
+  const judgeTimeouts = (ws) => {
+    for (const [hash, wsId] of timedOut) {
+      if (wsId !== ws.id || !serverAnswered()) continue;
+      timedOut.delete(hash);
+      failReview(hash);
+    }
+  };
+  const forgetTimeouts = (ws) => {
+    for (const [hash, wsId] of timedOut) if (!ws || wsId === ws.id) timedOut.delete(hash);
+  };
+
+  /** Reviews one PR, unless its last commit is settled. A commit that keeps failing is left alone; an outage does not count. */
   async function reviewPull(ws, repoRow, number) {
     const repo = repoRow.full_name;
     const pr = await client.getPull(repoRow.installation_id, repo, number);
     if (!pr || pr.state !== 'open' || pr.draft) return { skipped: true };
-    const headSha = pr.head?.sha || '';
-    const summaryHash = sha('pr_summary', repo, number, headSha);
-    if (db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(summaryHash)) return { skipped: true };
+    const summaryHash = reviewHash(repo, number, pr.head?.sha || '');
+    if (reviewSettled(summaryHash)) return { skipped: true };
+    progress(ws, repo, TASK.review, number);
+    try {
+      const unsent = unsentReviews.get(summaryHash);
+      const done = await (unsent ? unsent() : reviewCommit(ws, repoRow, pr, number, summaryHash));
+      unsentReviews.delete(summaryHash);
+      return done;
+    } catch (err) {
+      if (!isOutage(err)) failReview(summaryHash);
+      else if (isModelTimeout(err)) timedOut.set(summaryHash, ws.id);
+      throw err;
+    }
+  }
 
+  async function reviewCommit(ws, repoRow, pr, number, summaryHash) {
+    const repo = repoRow.full_name;
+    const headSha = pr.head?.sha || '';
     const files = (await client.getPullFiles(repoRow.installation_id, repo, number)) || [];
     const { diff, patches } = buildDiff(files);
-    if (!diff) return { skipped: true };
+    if (!diff) {
+      nothingToReview.add(summaryHash);
+      return { skipped: true };
+    }
 
     // Deterministic first: does the change contradict the team's own rules?
     const learnings = listLearnings(db, ws.id, { status: 'active', excludePersonal: true });
@@ -617,16 +716,37 @@ export function createGitHubReviewer(
       .filter(Boolean)
       .join('\n\n');
 
-    let review;
+    const post = (fields, unsure) =>
+      createOnce(
+        () => client.createPullReview(repoRow.installation_id, repo, number, { commitId: headSha, ...fields }),
+        () => client.findReview(repoRow.installation_id, repo, number, { commitId: headSha, starts: OWN_REVIEW }),
+        unsure,
+      );
     const comments = inline.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**${f.severity.toUpperCase()}: ${f.title}**\n\n${findingText(f)}` }));
+    const send = async (unsure) => {
+      try {
+        return await post({ body, comments }, unsure);
+      } catch (err) {
+        if (err.status !== 422 || !comments.length) throw err;
+        // A line GitHub refuses: fall back to one review with the findings in the body.
+        const listed = inline.map((f) => `- **${f.severity.toUpperCase()}** \`${f.path}:${f.line}\` ${f.title} — ${f.body}`).join('\n');
+        return post({ body: `${body}\n\n${listed}`, comments: [] });
+      }
+    };
+    const record = (review) => recordReview(ws, repoRow, pr, number, { review, output, findings, inline, guard, patches, toolCalls, summaryHash });
     try {
-      review = await client.createPullReview(repoRow.installation_id, repo, number, { commitId: headSha, body, comments });
+      return await record(await send());
     } catch (err) {
-      if (err.status !== 422 || !comments.length) throw err;
-      // A line GitHub refuses: fall back to one review with the findings in the body.
-      const listed = inline.map((f) => `- **${f.severity.toUpperCase()}** \`${f.path}:${f.line}\` ${f.title} — ${f.body}`).join('\n');
-      review = await client.createPullReview(repoRow.installation_id, repo, number, { commitId: headSha, body: `${body}\n\n${listed}`, comments: [] });
+      // It may be there already: next time look for it first, and do not ask the model again.
+      if (err.ambiguous) unsentReviews.set(summaryHash, async () => record(await send(true)));
+      throw err;
     }
+  }
+
+  /** Saves a posted review with its findings, and opens issues for the confident ones it could not comment on. */
+  async function recordReview(ws, repoRow, pr, number, { review, output, findings, inline, guard, patches, toolCalls, summaryHash }) {
+    const repo = repoRow.full_name;
+    const headSha = pr.head?.sha || '';
     const url = review?.html_url || pr.html_url || '';
     saveFinding(ws, repo, 'pr_summary', `pr#${number}@${headSha}`, { title: pr.title, body: String(output?.summary || ''), severity: 'low' }, summaryHash, 'posted', url);
     const inlineSet = new Set(inline);
@@ -775,6 +895,11 @@ export function createGitHubReviewer(
       }
       const title = bareTitle(row.title);
       const file = row.line ? await client.getFile(repoRow.installation_id, repo, row.path, ref) : null;
+      if (row.line && !file) {
+        markOutdated(row.id); // the file is gone
+        result.outdated += 1;
+        continue;
+      }
       if (titles.has(title) || alreadyReported(known, row, file?.text)) {
         markFinding(row.id, 'duplicate');
         continue;
@@ -889,6 +1014,7 @@ export function createGitHubReviewer(
           return `Finding ${i + 1} (${row.kind === 'cleanup' ? 'cleanup' : row.kind === 'research' ? 'improvement' : 'bug'}, ${row.severity})${row.line ? ` at line ${row.line}` : ''}: ${row.title}\n${findingText({ ...row.extra, body: row.body })}${sources}\nThe code now:\n${code}`;
         })
         .join('\n\n');
+      progress(ws, repo, TASK.recheck);
       let checks = [];
       let answered = true;
       try {
@@ -1003,6 +1129,7 @@ export function createGitHubReviewer(
     const inst = repoRow.installation_id;
     const base = repoRow.default_branch || 'main';
     if (openReadmePull(repoRow)) return { skipped: 'a README pull request is already open' };
+    progress(ws, repo, TASK.readme);
     const done = (note, patch = {}, wait = README_AGAIN_MS) => {
       saveReadmeState(repoRow, { requested: false, checkedAt: new Date().toISOString(), nextAt: new Date(Date.now() + wait).toISOString(), note, ...patch });
       publish(ws, 'ai_github_readme', `README of ${repo}: ${note}`, { nodeIds: memNodes(ws, repo), meta: { repo, path: 'README.md', note, score: patch.score, after: patch.after, url: patch.url || '' } });
@@ -1109,7 +1236,7 @@ export function createGitHubReviewer(
       }
       const list = (title, rows) => (rows.length ? `**${title}**\n${rows.map((r) => `- ${r}`).join('\n')}` : '');
       const fixed = before.checks.filter((c) => !c.ok && after.checks.find((a) => a.id === c.id)?.ok).map((c) => c.label);
-      pr = await client.createPull(inst, repo, {
+      pr = await openPull(repoRow, {
         title: `${TITLE_TAG} Improve the README`,
         head: branch,
         base,
@@ -1171,6 +1298,7 @@ export function createGitHubReviewer(
     const next = topics.find((t) => t > (repoRow.last_research_path || '')) || topics[0];
     result.topic = next;
     const task = taskLabel(TASK.research, next);
+    progress(ws, repo, TASK.research);
     const tools = agentTools(ws, repoRow, ref);
     const openTitles = new Set(
       ((await client.listIssues(repoRow.installation_id, repo, { labels: ISSUE_LABEL, state: 'all' }).catch(() => [])) || []).map((i) => bareTitle(i.title)),
@@ -1240,9 +1368,14 @@ export function createGitHubReviewer(
     let found = 0;
     let opened = 0;
     const errors = [];
+    const passed = (path) => db.prepare('UPDATE github_repos SET last_sweep_path = ? WHERE workspace_id = ? AND full_name = ?').run(path, ws.id, repoRow.full_name);
     for (const path of batch) {
       const file = await client.getFile(repoRow.installation_id, repoRow.full_name, path, ref);
-      if (!file?.text) continue;
+      if (!file?.text) {
+        passed(path); // empty: a batch of these must not hold the sweep here
+        continue;
+      }
+      progress(ws, repoRow.full_name, TASK.sweep);
       publish(ws, 'ai_github_scan', `Local AI audited ${path} — ${repoRow.full_name}`, {
         nodeIds: memNodes(ws, repoRow.full_name),
         meta: { repo: repoRow.full_name, path, bytes: file.size || file.text.length },
@@ -1274,7 +1407,7 @@ export function createGitHubReviewer(
         if (err?.name === 'LocalAiOffError' || /All local chat endpoints failed/.test(String(err?.message))) throw err;
         // One file the model could not answer must not stall the sweep on it forever: note it and move on.
         errors.push(`${path}: ${String(err?.message || err).slice(0, 200)}`);
-        db.prepare('UPDATE github_repos SET last_sweep_path = ? WHERE workspace_id = ? AND full_name = ?').run(path, ws.id, repoRow.full_name);
+        passed(path);
         continue;
       }
       for (const raw of (output?.findings || []).slice(0, 3)) {
@@ -1327,7 +1460,7 @@ export function createGitHubReviewer(
           opened += 1;
         }
       }
-      db.prepare('UPDATE github_repos SET last_sweep_path = ? WHERE workspace_id = ? AND full_name = ?').run(path, ws.id, repoRow.full_name);
+      passed(path);
     }
     db.prepare('UPDATE github_repos SET last_sweep_at = ? WHERE workspace_id = ? AND full_name = ?').run(new Date().toISOString(), ws.id, repoRow.full_name);
     if (found) {
@@ -1420,25 +1553,27 @@ export function createGitHubReviewer(
     const prepared = [];
     for (const patch of candidates) {
       const original = await client.getFile(repoRow.installation_id, repo, patch.path, ref);
-      if (!original?.sha || !original.text) return { prepared, reason: `could not read ${patch.path} on ${ref}` };
-      if (patch.edits.length) {
+      if (original && (!original.sha || !original.text)) return { prepared, reason: `could not read ${patch.path} on ${ref}` };
+      if (!original && !patch.content) return { prepared, reason: `${patch.path} does not exist on ${ref}, so there is nothing to edit` };
+      const before = original?.text || ''; // no original: a new file
+      if (original && patch.edits.length) {
         const applied = applyEdits(original.text, patch.edits);
         if (applied.error) return { prepared, reason: `edit to ${patch.path} ${applied.error}` };
         patch.content = applied.text;
       }
       delete patch.edits;
-      if (patch.content === original.text) continue; // Already fixed or a no-op.
-      if (patch.content.length < original.text.length * 0.5 || patch.content.length > MAX_FILE_BYTES) {
+      if (patch.content === before) continue; // Already fixed or a no-op.
+      if (patch.content.length < before.length * 0.5 || patch.content.length > MAX_FILE_BYTES) {
         return { prepared, reason: `replacement for ${patch.path} looks truncated or too large` };
       }
       const guard = checkDiffAgainstMemories({
-        diff: replacementDiff(patch.path, original.text, patch.content),
+        diff: replacementDiff(patch.path, before, patch.content),
         files: [patch.path],
         learnings,
         repo: repoShortName(repo),
       });
       if (!guard.passed) return { prepared, reason: `would break team rules: ${guard.conflicts.map((c) => c.title).join(', ')}` };
-      prepared.push({ ...patch, sha: original.sha, before: original.text });
+      prepared.push({ ...patch, sha: original?.sha, before });
     }
     return { prepared, reason: prepared.length ? '' : 'the file was already fixed' };
   }
@@ -1459,8 +1594,7 @@ export function createGitHubReviewer(
         const own = prepared.find((p) => p.path === path); // the fix itself edits this file
         return own ? { text: own.content, sha: own.sha } : get(path, ref);
       },
-      // A file missing on the base is a new package; any other failure must not pass as one.
-      readBase: (path) => get(path, base).catch((err) => (err.status === 404 ? null : Promise.reject(err))),
+      readBase: (path) => get(path, base), // null when it is missing there: a new package
     });
     const note = files.length
       ? `Version raised: ${files.map((f) => `\`${f.path}\` ${f.from} → ${f.to}`).join(', ')}.`
@@ -1499,6 +1633,16 @@ export function createGitHubReviewer(
   /** The fix's files plus the raised version files; a file in both is written once. */
   const withBumps = (prepared, bumps) => [...prepared.filter((p) => !bumps.some((b) => b.path === p.path)), ...bumps];
 
+  /** Opens a PR from one of the AI's branches, or finds the one a lost answer already made. */
+  const openPull = (repoRow, fields, unsure = false) =>
+    createOnce(
+      () => client.createPull(repoRow.installation_id, repoRow.full_name, fields),
+      () => client.findPull(repoRow.installation_id, repoRow.full_name, fields.head),
+      unsure,
+    );
+  const unsentPulls = new Map(); // issue hash -> a fix whose PR GitHub may already have
+  const unsureBranches = new Set(); // repo:branch GitHub may have made for us: the answer was lost
+
   /**
    * One issue: a fix PR when the model is confident, else a handoff comment.
    * `force` (an @AI-vall request) tries again even if the issue was handled before;
@@ -1517,15 +1661,18 @@ export function createGitHubReviewer(
     if (!force && handled(hash)) return {};
 
     result.attempted += 1;
+    progress(ws, repo, TASK.fix, number);
     let pr = null;
+    let branch = ''; // set once this fix certainly made it: only then may it be deleted
     let branched = false;
+    let fields = null; // the PR to open from it
     let comment = null;
     let reason = '';
     let files = [];
     let summary = '';
     let confidence = 0;
     let model = '';
-    try {
+    const attempt = async () => {
       const { output, provider } = await runToolAgent({
         db,
         config,
@@ -1565,27 +1712,39 @@ export function createGitHubReviewer(
           const baseRef = await client.getRef(repoRow.installation_id, repo, base);
           const baseSha = baseRef?.object?.sha;
           if (!baseSha) throw new Error(`could not read ref ${base}`);
-          const branch = `${BRANCH_PREFIX}issue-${number}-${String(baseSha).slice(0, 7)}`;
-          const existing = await client.getRef(repoRow.installation_id, repo, branch).catch(() => null);
-          if (existing) {
-            reason = `a fix branch already exists (${branch})`;
+          const name = `${BRANCH_PREFIX}issue-${number}-${String(baseSha).slice(0, 7)}`;
+          const existing = await client.getRef(repoRow.installation_id, repo, name).catch((err) => {
+            if (err.status === 404) return null;
+            throw err; // no answer does not mean no branch
+          });
+          // Ours after all, and nothing is on it yet.
+          const reuse = Boolean(existing) && unsureBranches.has(`${repo}:${name}`) && existing.object?.sha === baseSha;
+          if (existing && !reuse) {
+            reason = `a fix branch already exists (${name})`;
           } else {
             const version = await versionBumps(repoRow, { changed: files, ref: baseSha, base: baseSha, prepared });
-            await client.createRef(repoRow.installation_id, repo, { branch, sha: baseSha });
+            if (!reuse) {
+              await client.createRef(repoRow.installation_id, repo, { branch: name, sha: baseSha }).catch((err) => {
+                if (err.ambiguous) unsureBranches.add(`${repo}:${name}`);
+                throw err;
+              });
+              branch = name;
+            }
+            unsureBranches.delete(`${repo}:${name}`);
             branched = true;
             for (const patch of withBumps(prepared, version.files)) {
               await client.putFile(repoRow.installation_id, repo, {
                 path: patch.path,
                 content: patch.content,
                 sha: patch.sha,
-                branch,
+                branch: name,
                 message: `Fix #${number}: ${issue.title}`.slice(0, 200),
               });
             }
             const details = prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n');
-            pr = await client.createPull(repoRow.installation_id, repo, {
+            fields = {
               title: `${TITLE_TAG} Fix #${number}: ${issue.title}`.slice(0, 150),
-              head: branch,
+              head: name,
               base,
               body: [
                 HEADER.replace('Trail AI**', `Trail AI${model}**`),
@@ -1599,21 +1758,37 @@ export function createGitHubReviewer(
               ]
                 .filter(Boolean)
                 .join('\n\n'),
-            });
-            result.prs += 1;
-            count('fixes', 1);
+            };
+            pr = await openPull(repoRow, fields);
           }
         }
+      }
+    };
+    try {
+      const unsent = unsentPulls.get(hash);
+      if (unsent) {
+        ({ branch, fields, files, summary, confidence, model } = unsent);
+        pr = await openPull(repoRow, fields, true);
+      } else await attempt();
+      if (pr) {
+        unsentPulls.delete(hash);
+        result.prs += 1;
+        count('fixes', 1);
       }
     } catch (err) {
       if (err?.name === 'LocalAiOffError') return { stop: true }; // switched off: try again when a model is on
       const tries = (fixTries.get(hash) || 0) + 1;
       fixTries.set(hash, tries);
-      if (!branched && tries < FIX_TRIES && !force) {
+      const maybeMade = Boolean(fields && err.ambiguous);
+      if (!maybeMade) unsentPulls.delete(hash);
+      else if (!force) unsentPulls.set(hash, { branch, fields, files, summary, confidence, model });
+      // Ours, and no PR refers to it: left behind, it would block every later try.
+      if (branch && !maybeMade) await client.deleteBranch(repoRow.installation_id, repo, branch).catch(() => {});
+      if ((!branched || maybeMade) && tries < FIX_TRIES && !force) {
         result.errors.push(`issue #${number}: ${err.message}`);
         return {};
       }
-      reason = `fix failed: ${err.message}`;
+      reason = maybeMade ? `GitHub did not say whether it opened my pull request from \`${fields.head}\`, so look there first` : `fix failed: ${err.message}`;
     }
 
     try {
@@ -1676,6 +1851,7 @@ export function createGitHubReviewer(
     const own = headRef.startsWith(BRANCH_PREFIX) && (!pull.head?.repo?.full_name || pull.head.repo.full_name === repo);
     const files = ((await client.getPullFiles(repoRow.installation_id, repo, number).catch(() => [])) || []).map((f) => f.filename).filter(Boolean);
     const task = `${TASK.change} #${number}`;
+    progress(ws, repo, TASK.change, number);
     let reason = '';
     let summary = '';
     let prepared = [];
@@ -1849,11 +2025,13 @@ export function createGitHubReviewer(
     const target = ready.find((r) => r.pr.head.ref.startsWith(COMBINED_PREFIX));
     const branch = target?.pr.head.ref || `${COMBINED_PREFIX}${Date.now().toString(36)}`;
     let pr = target?.pr || null;
+    let branched = false;
     const joined = [];
     try {
       if (!target) {
         const baseRef = await client.getRef(inst, repo, base);
         await client.createRef(inst, repo, { branch, sha: baseRef.object.sha });
+        branched = true;
       }
       for (const item of ready) {
         if (item === target) continue;
@@ -1873,9 +2051,9 @@ export function createGitHubReviewer(
           rows.map((r) => `Fixes ${r.ref.replace('issue', '')}: ${r.title}${r.body ? `\n${r.body}` : ''}`).join('\n\n'),
         ].join('\n\n'),
       };
-      pr = target ? { ...target.pr, ...(await client.updatePull(inst, repo, target.number, fields)) } : await client.createPull(inst, repo, { ...fields, head: branch, base });
+      pr = target ? { ...target.pr, ...(await client.updatePull(inst, repo, target.number, fields)) } : await openPull(repoRow, { ...fields, head: branch, base });
     } finally {
-      if (!pr) await client.deleteBranch(inst, repo, branch).catch(() => {});
+      if (!pr && branched) await client.deleteBranch(inst, repo, branch).catch(() => {});
     }
     refreshedAt.set(`${repo}#${pr.number}`, Date.now());
     // Not markFinding: a new updated_at would count these fixes against today's limit again.
@@ -1921,6 +2099,7 @@ export function createGitHubReviewer(
         mark(rows, status);
         await postComment(repoRow.installation_id, repo, number, `${mention} I am not merging this automatically: ${why} Please review and merge it yourself.`).catch(() => {});
       };
+      progress(ws, repo, TASK.merge, number);
       try {
         const pr = await client.getPull(repoRow.installation_id, repo, number);
         if (!pr) continue;
@@ -2013,25 +2192,36 @@ export function createGitHubReviewer(
     return result;
   }
 
-  /** Merged PRs the AI reviewed become a proposed (held) memory, once. */
-  async function learnFromMerged(ws, repoRow) {
+  /** Merged PRs the AI reviewed become a proposed (held) memory, once. `open`: the PRs known to be open still. */
+  async function learnFromMerged(ws, repoRow, open = []) {
     const rows = db
       .prepare(
-        "SELECT * FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'pr_summary' AND status = 'posted' ORDER BY created_at DESC LIMIT 3",
+        // One row per PR, its newest: SQLite takes the other columns from the MAX row.
+        `SELECT *, MAX(created_at) FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'pr_summary' AND status = 'posted'
+          GROUP BY substr(ref, 1, instr(ref, '@')) ORDER BY MAX(created_at) DESC`,
       )
-      .all(ws.id, repoRow.full_name);
+      .all(ws.id, repoRow.full_name)
+      .filter((row) => !open.includes(Number(String(row.ref).match(/^pr#(\d+)/)?.[1])))
+      .slice(0, LEARN_PER_PASS);
+    const settle = (number) =>
+      db
+        .prepare("UPDATE github_findings SET status = 'learned', updated_at = ? WHERE workspace_id = ? AND repo = ? AND kind = 'pr_summary' AND status = 'posted' AND ref LIKE ?")
+        .run(new Date().toISOString(), ws.id, repoRow.full_name, `pr#${number}@%`);
     let learned = 0;
     for (const row of rows) {
       const number = Number(String(row.ref).match(/^pr#(\d+)/)?.[1]);
       if (!number) continue;
       const pr = await client.getPull(repoRow.installation_id, repoRow.full_name, number);
       if (!pr || pr.state === 'open') continue;
-      markFinding(row.id, 'learned', row.github_url);
-      if (!pr.merged) continue;
+      if (!pr.merged) {
+        settle(number);
+        continue;
+      }
+      progress(ws, repoRow.full_name, TASK.learn, number);
 
       // What actually changed, what static analysis and the review found, and
       // what the team already remembers: the model judges instead of guessing.
-      const files = (await client.getPullFiles(repoRow.installation_id, repoRow.full_name, number).catch(() => null)) || [];
+      const files = (await client.getPullFiles(repoRow.installation_id, repoRow.full_name, number).catch((err) => (isOutage(err) ? Promise.reject(err) : null))) || [];
       const { diff, patches } = buildDiff(files, LEARN_DIFF_BUDGET);
       const headSha = pr.head?.sha || '';
       const staticHits = diff ? semgrepPrompt((await staticFindings(repoRow, files, patches, headSha).catch(() => ({ hits: [] }))).hits) : '';
@@ -2072,7 +2262,11 @@ export function createGitHubReviewer(
         ]
           .filter(Boolean)
           .join('\n\n'),
+      }).catch((err) => {
+        if (!isOutage(err)) settle(number); // it answered, with nothing to use: asking again costs the same
+        throw err;
       });
+      settle(number);
       const l = output?.learning;
       if (!l?.title || !l?.body || !(Number(l.confidence) >= 0.8)) continue;
       const proposal = {
@@ -2110,24 +2304,33 @@ export function createGitHubReviewer(
    */
   async function runWorkspaceInner(ws, { phase = 'all' } = {}) {
     const results = [];
+    if (phase !== 'work') forgetTimeouts(ws);
     for (const repoRow of reposFor(ws.id)) {
       const result = { repo: repoRow.full_name, reviewed: 0, swept: 0, errors: [] };
       try {
         ensureRepoOnWorkspace(db, ws.id, repoShortName(repoRow.full_name));
         if (phase !== 'work' && repoRow.review_prs) {
           const queued = [...queue.values()].filter((q) => q.workspaceId === ws.id && q.repo === repoRow.full_name).map((q) => q.number);
-          const open = ((await client.listOpenPulls(repoRow.installation_id, repoRow.full_name)) || []).map((p) => p.number);
-          const numbers = [...new Set([...queued, ...open])].slice(0, gh.maxPRsPerPass ?? DEFAULT_MAX_PRS_PER_PASS);
-          for (const number of numbers) {
+          const listed = (await client.listOpenPulls(repoRow.installation_id, repoRow.full_name)) || [];
+          const settled = new Set(listed.filter((p) => p.draft || (p.head?.sha && reviewSettled(reviewHash(repoRow.full_name, p.number, p.head.sha)))).map((p) => p.number));
+          const open = listed.map((p) => p.number);
+          let room = gh.maxPRsPerPass ?? DEFAULT_MAX_PRS_PER_PASS;
+          for (const number of new Set([...queued, ...open])) {
+            if (room <= 0) break;
             queue.delete(`${ws.id}|${repoRow.full_name}|${number}`);
+            if (settled.has(number)) continue;
             try {
               const r = await reviewPull(ws, repoRow, number);
-              if (r.reviewed) result.reviewed += 1;
+              if (r.skipped) continue; // cost no model call, so the next one gets its turn
+              result.reviewed += 1;
             } catch (err) {
-              result.errors.push(`#${number}: ${err.message}`);
+              // Switched off: a queued PR keeps its place for when a model is on again.
+              if (err?.name === 'LocalAiOffError' && queued.includes(number)) enqueueFor(ws.id, repoRow.full_name, number);
+              noteError(result.errors, `#${number}: `)(err);
             }
+            room -= 1;
           }
-          await learnFromMerged(ws, repoRow).catch((err) => result.errors.push(`learn: ${err.message}`));
+          await learnFromMerged(ws, repoRow, open).catch(noteError(result.errors, 'learn: '));
         }
         if (phase !== 'reviews') {
           const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= aiSchedules(db, config).github.intervalMs;
@@ -2135,7 +2338,7 @@ export function createGitHubReviewer(
           const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
           result.merged = merges.merged;
           result.errors.push(...merges.errors);
-          await recheckFindings(ws, repoRow).then((r) => result.errors.push(...r.errors), (err) => result.errors.push(`recheck: ${err.message}`));
+          await recheckFindings(ws, repoRow).then((r) => result.errors.push(...r.errors), noteError(result.errors, 'recheck: '));
           await openWaitingFindings(ws, repoRow).catch((err) => result.errors.push(`findings: ${err.message}`));
           if (gh.autoFix !== false && repoRow.auto_fix) {
             try {
@@ -2144,15 +2347,16 @@ export function createGitHubReviewer(
               result.handoffs = fixes.handoffs;
               result.errors.push(...fixes.errors);
             } catch (err) {
-              result.errors.push(`fix: ${err.message}`);
+              noteError(result.errors, 'fix: ')(err);
             }
           }
         }
       } catch (err) {
-        result.errors.push(err.message);
+        noteError(result.errors, '')(err);
       }
       results.push(result);
     }
+    judgeTimeouts(ws);
     return results;
   }
 
@@ -2215,11 +2419,12 @@ export function createGitHubReviewer(
         result.errors.push(...fixes.errors);
       }
     } catch (err) {
-      result.errors.push(err.message);
+      noteError(result.errors, '')(err);
     }
     return result;
   }
-  const runTask = (ws, task, repo) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runTaskInner(ws, task, repo));
+  const runTask = (ws, task, repo) =>
+    runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runTaskInner(ws, task, repo)).finally(() => judgeTimeouts(ws));
 
   // Every model call made for this project is traced against it (TV view).
   const runWorkspace = (ws, opts) => runWithLlmContext({ workspaceId: ws.id, workspaceSlug: ws.slug }, () => runWorkspaceInner(ws, opts));
@@ -2242,11 +2447,19 @@ export function createGitHubReviewer(
     return { repo: repoRow.full_name, branch: ref, cursor, ...folderCoverage(hit.paths, cursor) };
   }
 
+  const enqueueFor = (workspaceId, repo, number) => queue.set(`${workspaceId}|${repo}|${number}`, { workspaceId, repo, number });
+  /** PRs waiting for a review. Drops those of a repo that is no longer reviewed: nothing would ever take them. */
+  function pending() {
+    const reviewed = db.prepare('SELECT 1 FROM github_repos WHERE workspace_id = ? AND full_name = ? AND enabled = 1 AND review_prs = 1');
+    for (const [key, q] of queue) if (!reviewed.get(q.workspaceId, q.repo)) queue.delete(key);
+    return queue.size;
+  }
+
   function enqueue(repo, number) {
     const rows = db.prepare('SELECT workspace_id FROM github_repos WHERE full_name = ? AND enabled = 1 AND review_prs = 1').all(repo);
-    for (const r of rows) queue.set(`${r.workspace_id}|${repo}|${number}`, { workspaceId: r.workspace_id, repo, number });
+    for (const r of rows) enqueueFor(r.workspace_id, repo, number);
     return rows.length;
   }
 
-  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, recheckFindings, improveReadme, openReadmePull, repoFolders, enqueue, pending: () => queue.size };
+  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, recheckFindings, improveReadme, openReadmePull, repoFolders, enqueue, pending, startPass: () => forgetTimeouts() };
 }

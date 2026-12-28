@@ -33,15 +33,14 @@ function setup(t, { status = 429, reset, remaining = '0', succeedAfter = Infinit
   return { client, delays, requests: () => requests };
 }
 
-// These tests characterize the existing retry policy. In particular, NaN is
-// not bounded by Math.min/Math.max: removing the wait guard changes behavior.
+// A short wait is slept through; a long one is remembered instead, so one limited
+// installation never holds up the worker. NaN is not bounded by Math.min/Math.max.
 describe('GitHub client rate-limit retries', () => {
   for (const status of [403, 429]) {
     for (const { name, reset, delay } of [
       { name: 'missing reset', reset: undefined, delay: 1000 },
       { name: 'past reset', reset: String(now / 1000 - 10), delay: 1000 },
       { name: 'near reset', reset: String(now / 1000 + 5), delay: 5000 },
-      { name: 'far reset', reset: String(now / 1000 + 120), delay: 60_000 },
     ]) {
       it(`${status}: ${name} retries twice with a bounded delay, then preserves the API error`, async (t) => {
         const { client, delays, requests } = setup(t, { status, reset });
@@ -53,6 +52,17 @@ describe('GitHub client rate-limit retries', () => {
         assert.deepEqual(delays, [delay, delay]);
       });
     }
+
+    it(`${status}: far reset fails at once, and is remembered until then`, async (t) => {
+      const until = now + 120_000;
+      const { client, delays, requests } = setup(t, { status, reset: String(until / 1000), succeedAfter: 1 });
+      await assert.rejects(client.getInstallation('123'), { status, limitedUntil: until });
+      await assert.rejects(client.getInstallation('123'), { status: 429, limitedUntil: until, message: /rate limited until/ });
+      assert.equal(requests(), 1, 'GitHub is not asked again before the reset');
+      assert.deepEqual(delays, []);
+      Date.now.mock.mockImplementation(() => until + 1);
+      assert.deepEqual(await client.getInstallation('123'), { id: 123 });
+    });
 
     it(`${status}: a malformed reset fails immediately without scheduling a NaN delay`, async (t) => {
       const { client, delays, requests } = setup(t, { status, reset: 'not-a-number' });
@@ -84,4 +94,21 @@ describe('GitHub client rate-limit retries', () => {
       assert.deepEqual(delays, []);
     });
   }
+
+  it('one limited installation does not stop another', async () => {
+    const calls = [];
+    const client = createGitHubClient(github, {
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url.includes('access_tokens')) return Response.json({ token: url.includes('/1/') ? 'one' : 'two', expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+        if (!url.includes('/a/')) return Response.json({ full_name: 'b/b' });
+        return Response.json({ message: 'slow down' }, { status: 403, headers: { 'retry-after': '90' } });
+      },
+    });
+    await assert.rejects(client.getRepo('1', 'a/a'), (err) => err.status === 403 && err.limitedUntil > Date.now() + 80_000);
+    const before = calls.length;
+    await assert.rejects(client.getRepo('1', 'a/a'), { status: 429 });
+    assert.equal(calls.length, before);
+    assert.deepEqual(await client.getRepo('2', 'b/b'), { full_name: 'b/b' });
+  });
 });

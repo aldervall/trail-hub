@@ -57,11 +57,11 @@ export async function embedTexts(texts, { config, fetchImpl = fetch } = {}) {
       body: JSON.stringify({ model: cfg.model, input }),
     });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data?.error?.message || data?.message || `Embeddings HTTP ${r.status}`);
+    if (!r.ok) throw Object.assign(new Error(data?.error?.message || data?.message || `Embeddings HTTP ${r.status}`), { status: r.status });
     const rows = Array.isArray(data?.data) ? [...data.data].sort((a, b) => (a.index || 0) - (b.index || 0)) : [];
     const vectors = rows.map((row) => row.embedding).filter((v) => Array.isArray(v) && v.length);
     if (vectors.length !== input.length) {
-      throw new Error(`Embedder returned ${vectors.length} vectors for ${input.length} inputs`);
+      throw Object.assign(new Error(`Embedder returned ${vectors.length} vectors for ${input.length} inputs`), { status: r.status });
     }
     trace.end({ promptTokens: Number(data?.usage?.prompt_tokens || 0) });
     return vectors;
@@ -87,12 +87,36 @@ export function cosine(a = [], b = []) {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-/** Embeds new or changed active learnings; returns counts instead of throwing. */
+const MAX_REJECTED_IN_A_ROW = 8;
+// Answers every text would get: a wrong key or model, a busy or missing server. A 500 can be about one text.
+const REFUSES_ALL = new Set([401, 403, 404, 429, 502, 503, 504]);
+const refusesAll = (err) => !err?.status || REFUSES_ALL.has(err.status);
+
+/**
+ * Embeds new or changed active learnings; returns counts instead of throwing.
+ * A batch the embedder rejects is tried note by note, so one bad note does not
+ * keep the rest out. `error` is the first problem met; `unreachable` says the
+ * server itself did not work, which ends the run early.
+ */
 export async function indexLearnings(db, config, { workspaceId, fetchImpl = fetch, force = false, limit = 100 } = {}) {
   const cfg = embedConfig(config);
   if (!cfg.enabled) return { indexed: 0, skipped: 0, enabled: false };
+  const ids = [];
+  let total = 0;
+  let failed = 0;
+  let error = '';
+  let unreachable = false;
+  const counts = () => ({
+    indexed: ids.length,
+    ids,
+    skipped: Math.max(0, total - ids.length - failed),
+    failed,
+    enabled: true,
+    ...(error ? { error, unreachable } : {}),
+  });
   try {
     const all = listLearnings(db, workspaceId, { status: 'active', excludePersonal: true });
+    total = all.length;
     const existing = new Map(
       db
         .prepare('SELECT learning_id, model, content_hash FROM learning_embeddings WHERE workspace_id = ?')
@@ -108,8 +132,6 @@ export async function indexLearnings(db, config, { workspaceId, fetchImpl = fetc
       stale.push({ id: item.id, text, hash });
     }
     const todo = stale.slice(0, limit);
-    let indexed = 0;
-    const ids = [];
     const ts = new Date().toISOString();
     const upsert = db.prepare(
       `INSERT INTO learning_embeddings (learning_id, workspace_id, model, content_hash, dim, vector_json, updated_at)
@@ -119,19 +141,49 @@ export async function indexLearnings(db, config, { workspaceId, fetchImpl = fetc
          content_hash = excluded.content_hash, dim = excluded.dim,
          vector_json = excluded.vector_json, updated_at = excluded.updated_at`,
     );
-    for (let i = 0; i < todo.length; i += cfg.batchSize) {
-      const batch = todo.slice(i, i + cfg.batchSize);
+    const exists = db.prepare('SELECT 1 FROM learnings WHERE id = ?');
+    const embed = async (batch) => {
       const vectors = await embedTexts(batch.map((entry) => entry.text), { config, fetchImpl });
       batch.forEach((entry, j) => {
+        if (!exists.get(entry.id)) return; // deleted while the embedder worked
         const vector = vectors[j];
         upsert.run(entry.id, workspaceId, cfg.model, entry.hash, vector.length, JSON.stringify(vector), ts);
-        indexed += 1;
         ids.push(entry.id);
       });
+    };
+    let inARow = 0;
+    for (let i = 0; i < todo.length && !unreachable; i += cfg.batchSize) {
+      const batch = todo.slice(i, i + cfg.batchSize);
+      try {
+        await embed(batch);
+        inARow = 0;
+        continue;
+      } catch (err) {
+        error ||= String(err?.message || err);
+        unreachable = refusesAll(err);
+      }
+      for (const entry of batch) {
+        if (unreachable) break;
+        if (batch.length > 1) {
+          try {
+            await embed([entry]);
+            inARow = 0;
+            continue;
+          } catch (err) {
+            unreachable = refusesAll(err);
+            if (unreachable) break;
+          }
+        }
+        failed += 1;
+        inARow += 1;
+        unreachable = inARow >= MAX_REJECTED_IN_A_ROW;
+      }
     }
-    return { indexed, ids, skipped: all.length - indexed, enabled: true };
+    return counts();
   } catch (err) {
-    return { indexed: 0, ids: [], skipped: 0, enabled: true, error: String(err?.message || err) };
+    error = String(err?.message || err);
+    unreachable = false;
+    return counts();
   }
 }
 

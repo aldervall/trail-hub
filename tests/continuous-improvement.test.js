@@ -578,6 +578,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
       const b = note(tvWs, 'Ocelot metrics');
       curationReply = () => ({ suggestions: [] });
       const worker = createImprovementWorker(app.db, app.config, { fetchImpl, liveHub });
+      const before = worker.status().today.links; // today's numbers are the hub's, from every worker before this one
       const result = await worker.runWorkspace(tvWs);
       assert.equal(result.semantic.links, 1);
       assert.ok(events.length >= 3);
@@ -591,13 +592,17 @@ describe('Continuous improvement with self-hosted local AI', () => {
       const linkEvent = events.find((e) => e.tool === 'ai_link');
       assert.ok(linkEvent.nodeIds.includes(`mem:${a.id}`) && linkEvent.nodeIds.includes(`mem:${b.id}`));
       const status = worker.status();
-      assert.equal(status.today.links, 1);
+      assert.equal(status.today.links - before, 1);
       assert.ok(status.recent.length >= 1);
 
       const ai = await (await fetch(`${base}/api/v1/ai/status`, { headers: { cookie } })).json();
       assert.equal(ai.models.embeddings, 'snowflake-arctic-embed2:latest');
       assert.ok(ai.embedded >= 2);
       assert.ok(ai.worker);
+      assert.deepEqual(Object.keys(ai.worker.lanes), ['embeddings', 'memory', 'github']);
+      assert.ok(ai.worker.projects.some((p) => p.slug === tvWs.slug && p.state && 'reason' in p));
+      assert.equal(ai.worker.slow, false);
+      assert.ok(!('last' in ai.worker) && !('works' in ai.worker));
       assert.equal(typeof ai.suggestions.pending, 'number');
       // All-time totals for the TV top bar.
       assert.ok(ai.totals.memories >= 2);
@@ -737,7 +742,13 @@ describe('Continuous improvement with self-hosted local AI', () => {
     });
     assert.equal(shared.status, 503);
 
+    assert.equal((await (await fetch(`${base}/api/v1/ai/status`, { headers: { cookie } })).json()).worker.state, 'paused');
+    let woken = 0;
+    const { wake } = app.improvements;
+    app.improvements.wake = () => (woken++, wake());
     const back = await (await post('/switch', { target: 'all', enabled: true })).json();
+    app.improvements.wake = wake;
+    assert.equal(woken, 1, 'work that waited for the switch starts soon');
     assert.deepEqual(back.targets.map((t) => t.enabled), [true, true]);
     assert.equal((await status()).worker.chatPaused, false);
   });

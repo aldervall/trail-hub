@@ -215,3 +215,50 @@ describe('AI gateway', () => {
     assert.deepEqual(call, { url: 'https://ai.aldervall.se/v1/chat/completions', auth: 'Bearer k' });
   });
 });
+
+describe('a model server that does not answer', () => {
+  const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { headers: { 'content-type': 'application/json' } });
+  const setup = (fail) => {
+    const cfg = { ai: { localChat: { primary: { baseUrl: 'http://dead', model: 'm' }, peers: [{ baseUrl: 'http://b', model: 'm' }], timeoutMs: 40 } } };
+    const hits = { dead: 0, b: 0 };
+    const state = { fail };
+    const fetchImpl = async (url, init) => {
+      const name = new URL(url).hostname;
+      hits[name] += 1;
+      return state.fail[name] ? state.fail[name](init) : ok();
+    };
+    return { cfg, hits, state, call: () => callLocalChat({ prompt: 'x', config: cfg, fetchImpl }) };
+  };
+  const hang = (init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('x'), { name: 'AbortError' }))));
+  const refuse = async () => {
+    throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+  };
+
+  for (const [name, how] of [['times out', hang], ['refuses the connection', refuse]]) {
+    it(`goes last for a while when it ${name}, but stays in the pool`, async () => {
+      const { cfg, hits, state, call } = setup({ dead: how });
+      for (let i = 0; i < 8; i += 1) assert.equal((await call()).result, 'ok');
+      assert.equal(hits.dead, 1, 'tried once, then only when the others fail');
+      assert.equal(localTargets(cfg).filter((t) => t.enabled).length, 2);
+      state.fail = { b: refuse };
+      assert.equal((await call()).provider.baseUrl, 'http://dead', 'it is still there to fall back on');
+    });
+  }
+
+  it('takes its turn again after five minutes', async (t) => {
+    const { hits, state, call } = setup({ dead: refuse });
+    for (let i = 0; i < 2; i += 1) await call();
+    state.fail = {};
+    const later = Date.now() + 5 * 60_000 + 1;
+    t.mock.method(Date, 'now', () => later);
+    const before = hits.dead;
+    for (let i = 0; i < 4; i += 1) await call();
+    assert.equal(hits.dead - before, 2);
+  });
+
+  it('keeps its turn after an answer that is only wrong', async () => {
+    const { hits, call } = setup({ dead: async () => new Response('{"error":{"message":"bad"}}', { status: 400 }) });
+    for (let i = 0; i < 4; i += 1) await call();
+    assert.equal(hits.dead, 2);
+  });
+});
