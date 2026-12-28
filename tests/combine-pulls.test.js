@@ -74,7 +74,7 @@ describe('combining the AI\'s own PRs', () => {
     assert.deepEqual(gh.merges, [], 'the combined PR needs its own CI run first');
     assert.equal(gh.created.length, 1);
     assert.match(gh.created[0].head, /^trail-local-ai\/combined-/);
-    assert.equal(gh.created[0].title, '[local AI] 2 fixes: #1, #2');
+    assert.equal(gh.created[0].title, '[Trail AI] 2 fixes: #1, #2');
     assert.match(gh.created[0].body, /Fixes #1: Problem 1\nwhy\n\nFixes #2: Problem 2/);
     assert.deepEqual([1, 2, 3].map((n) => gh.pulls.get(n).state), ['closed', 'closed', 'open']);
     assert.ok(gh.comments.some(([n, body]) => n === 1 && /Combined into #50/.test(body)));
@@ -94,7 +94,7 @@ describe('combining the AI\'s own PRs', () => {
     add(4);
     await pass();
     assert.equal(gh.created.length, 1);
-    assert.equal(gh.pulls.get(50).title, '[local AI] 3 fixes: #1, #2, #4');
+    assert.equal(gh.pulls.get(50).title, '[Trail AI] 3 fixes: #1, #2, #4');
     assert.equal(gh.pulls.get(4).state, 'closed');
     await pass();
     assert.deepEqual(gh.merges, []);
