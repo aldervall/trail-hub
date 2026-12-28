@@ -22,6 +22,24 @@ const clip = (text, n = MAX_RESULT_CHARS) => {
 };
 const toolName = (s) => String(s).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 64);
 
+/** Numbered whole lines from `startLine`, as many as fit in one tool result. */
+function filePage(text, startLine) {
+  const lines = String(text ?? '').split('\n');
+  const start = Math.max(1, Math.trunc(Number(startLine)) || 1);
+  if (start > lines.length) return `The file has only ${lines.length} lines.`;
+  // Leave room for the note: the agent loop clips every result to MAX_RESULT_CHARS again.
+  const room = MAX_RESULT_CHARS - 100;
+  let page = '';
+  let next = start;
+  while (next <= lines.length) {
+    const line = `${next}: ${lines[next - 1]}`;
+    if (page && page.length + line.length + 1 > room) break;
+    page += `${clip(line, room)}\n`;
+    next += 1;
+  }
+  return next <= lines.length ? `${page}…(truncated: continue with start_line ${next} of ${lines.length})` : page;
+}
+
 /** Built-in tools plus the allowed MCP tools for one project. */
 export function projectTools({ db, config, workspace, mcpPool = null, github = null, fetchImpl = fetch }) {
   const tools = [
@@ -58,11 +76,11 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
       },
       {
         name: 'read_repo_file',
-        description: `Read one file from ${repo}.`,
-        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-        async run({ path }) {
+        description: `Read one file from ${repo}, one page at a time from start_line (default 1). Each line starts with its number and ": ", which are not part of the file.`,
+        parameters: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'integer', minimum: 1 } }, required: ['path'] },
+        async run({ path, start_line: startLine = 1 }) {
           const file = await client.getFile(installationId, repo, String(path || ''), ref);
-          return file ? clip(file.text) : 'There is no file at that path.';
+          return file ? filePage(file.text, startLine) : 'There is no file at that path.';
         },
       },
     );
