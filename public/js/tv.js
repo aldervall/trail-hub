@@ -2,7 +2,7 @@ import { esc } from './esc.js';
 import { MemoryGraphView, modelName } from './graph.js?v=20261228i';
 import { retryDelay } from './retry.js?v=20261227a';
 import { baseName, githubUrls, layoutTreemap, topFolder } from './repo-map.js?v=20261130i';
-import { bannerState, beatsMissed, duration, foldLog, headline, LOST_AFTER_MS, mergeEvents, projectState, stripProject, todayItems } from './tv-status.js?v=20261228c';
+import { bannerState, beatsMissed, duration, foldLog, headline, LOST_AFTER_MS, mergeEvents, projectState, stripProject, todayItems } from './tv-status.js?v=20261228d';
 
 const STORAGE_KEY_WS = 'trail_tv_project';
 const STORAGE_KEY_VERBOSE = 'trail_tv_verbose';

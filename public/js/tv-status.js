@@ -262,5 +262,6 @@ export function projectState(slug, { worker = null, busy = new Set(), lost = fal
   const row = (worker?.projects || []).find((p) => p.slug === slug);
   if (row?.state === 'attention') return make('attention', row.reason || '');
   if (row?.state === 'working' || (!row && worker?.current?.workspaceSlug === slug)) return make('working');
-  return make(hubState(worker) === 'paused' ? 'paused' : 'waiting');
+  if (hubState(worker) === 'paused') return make('paused');
+  return make('waiting', row?.reason || ''); // such as open issues that wait for the daily limit
 }

@@ -106,6 +106,12 @@ describe('TV helpers', () => {
     assert.equal(todayItems(null)[0].value, null);
   });
 
+  it('says why a waiting project does not get on with its issues', () => {
+    const worker = { state: 'waiting', projects: [{ slug: 'games', state: 'waiting', reason: '55 open issues · daily limit reached' }] };
+    assert.deepEqual(projectState('games', { worker }), { state: 'waiting', label: 'Waiting', reason: '55 open issues · daily limit reached' });
+    assert.equal(projectState('games', { worker, busy: new Set(['games']) }).reason, '');
+  });
+
   it('shows no counts of a day that is over', () => {
     const at = (iso) => Date.parse(iso);
     const w = { today: { date: '2026-12-27', files: 7 } };

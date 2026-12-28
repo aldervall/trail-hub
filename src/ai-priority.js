@@ -13,9 +13,17 @@ export const ROTATION = 0.4; // the task done last on a project counts for less 
 export const BUSY_REPO_ISSUES = 5;
 export const FIX_FIRST = 100; // above any other task's best score
 const BUSY_FIX_LIMIT = 3;
+const LONG_BACKLOG = 20;
+export const SOLVE_FIRST = 10; // with more open issues than this, no new problems are looked for in the repo
 
-/** Issue fixes a repo may get in a day: more when its backlog is long. */
-export const fixLimit = (open, base = 1) => (open >= BUSY_REPO_ISSUES ? Math.max(base, BUSY_FIX_LIMIT) : base);
+/**
+ * Issue fixes a repo may get in a day: more when its backlog is long, three times as many when it
+ * is very long. Today's fixes count as backlog too, so the limit does not fall as the list gets shorter.
+ */
+export function fixLimit(open, base = 1, today = 0) {
+  if (open + today >= LONG_BACKLOG) return Math.max(base * 3, BUSY_FIX_LIMIT);
+  return open >= BUSY_REPO_ISSUES ? Math.max(base, BUSY_FIX_LIMIT) : base;
+}
 
 /** Name of one task on one repo in `signals.held`. */
 export const heldKey = (task, repo = '') => `${task}:${repo}`;
@@ -29,9 +37,10 @@ const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
  *   now, lastTask,
  *   held: { 'fix:owner/repo': timestamp }  (this task failed here: leave it alone until then),
  *   memory: { enabled, total, changed, lastRunAt, intervalMs },
- *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, recheck: { enabled, waiting }, readme: { enabled, due, requested }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
+ *   repos: [{ repo, fix: { enabled, open, today, base }, recheck: { enabled, waiting }, readme: { enabled, due, requested }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
  * }
  * Returns every candidate, best first: { task, repo, intent, score, why }. Score 0: nothing to do.
+ * `stuck` marks open issues that must wait for the daily limit.
  */
 export function rankProject(signals = {}) {
   const now = signals.now ?? Date.now();
@@ -60,21 +69,14 @@ export function rankProject(signals = {}) {
   }
 
   for (const r of signals.repos || []) {
+    const open = r.fix?.enabled ? Number(r.fix.open) || 0 : 0;
+    const solveFirst = open > SOLVE_FIRST ? `solving ${open} open issues first` : '';
     if (r.fix?.enabled) {
-      const open = Number(r.fix.open) || 0;
-      const limit = fixLimit(open, r.fix.base ?? 1);
-      const left = (Number(r.fix.today) || 0) < limit;
-      // The fixer hands off no more than this a day either: ranking it then would only idle.
-      const handoffRoom = !r.fix.handoffLimit || (Number(r.fix.handoffs) || 0) < r.fix.handoffLimit;
-      const score = open && left && handoffRoom ? FIX_FIRST + 8 * Math.min(open, 10) : 0;
-      const why = !open
-        ? 'no open issues'
-        : !left
-          ? `${plural(open, 'open issue')} · daily limit reached`
-          : !handoffRoom
-            ? `${plural(open, 'open issue')} · daily handoff limit reached`
-            : plural(open, 'open issue');
-      out.push({ task: 'fix', repo: r.repo, intent: TASK.fix, score, why });
+      const today = Number(r.fix.today) || 0;
+      const left = today < fixLimit(open, r.fix.base ?? 1, today);
+      const score = open && left ? FIX_FIRST + 8 * Math.min(open, 10) : 0;
+      const why = !open ? 'no open issues' : left ? plural(open, 'open issue') : `${plural(open, 'open issue')} · daily limit reached`;
+      out.push({ task: 'fix', repo: r.repo, intent: TASK.fix, score, why, ...(open && !left ? { stuck: true } : {}) });
     }
     if (r.recheck?.enabled) {
       const waiting = Number(r.recheck.waiting) || 0;
@@ -88,16 +90,16 @@ export function rankProject(signals = {}) {
     }
     if (r.sweep?.enabled) {
       const age = since(r.sweep.lastSweepAt, now);
-      const due = age >= (r.sweep.intervalMs || 0);
+      const due = !solveFirst && age >= (r.sweep.intervalMs || 0);
       const score = due ? 30 + Math.min(Number.isFinite(age) ? Math.floor(age / HOUR_MS) : 30, 30) : 0;
-      const why = Number.isFinite(age) ? `last swept ${ago(age)}` : 'never swept';
+      const why = solveFirst || (Number.isFinite(age) ? `last swept ${ago(age)}` : 'never swept');
       out.push({ task: 'sweep', repo: r.repo, intent: TASK.sweep, score, why });
     }
     if (r.research?.enabled) {
       const age = since(r.research.lastAt, now);
-      const due = age >= (r.research.intervalMs || 0);
+      const due = !solveFirst && age >= (r.research.intervalMs || 0);
       const score = due ? 25 + Math.min(Number.isFinite(age) ? Math.floor(age / HOUR_MS) : 30, 30) : 0;
-      const why = Number.isFinite(age) ? `last researched ${ago(age)}` : 'never researched';
+      const why = solveFirst || (Number.isFinite(age) ? `last researched ${ago(age)}` : 'never researched');
       out.push({ task: 'research', repo: r.repo, intent: TASK.research, score, why });
     }
   }

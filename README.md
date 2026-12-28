@@ -294,8 +294,10 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   reads the affected files and memories; if it is confident it writes complete
   replacement files to a new `trail-local-ai/issue-*` branch and opens a PR that
   says `Fixes #N`. It never commits to the default branch, and caps work with
-  `GITHUB_MAX_FIXES_PER_PASS` and `GITHUB_MAX_FIXES_PER_DAY`. Every patch is
-  checked against always-follow rules before any file is written. Issues labelled
+  `GITHUB_MAX_FIXES_PER_PASS` and `GITHUB_MAX_FIXES_PER_DAY`. A repo with 20
+  or more open issues gets three times that daily limit, serious issues go first, and with
+  more than 10 the AI looks for no new problems there. A patch that touches the subject
+  of an always-follow rule is compared with that rule by the AI before any file is written. Issues labelled
   `needs-human` are skipped.
 - **Merging its own PRs.** On a later pass the AI squash-merges a fix PR it
   opened, once every check run and commit status on the head commit has passed
@@ -327,9 +329,10 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   issues the AI opened (default), or also unassigned issues from people with access
   to the repo. Issues from strangers are never attempted.
 - **Retries.** If a model or the network fails, the issue is tried 3 times before
-  it is handed over. At most 5 issues per repo are handed over each day.
+  it is handed over. After 5 handoffs in a repo in one day, the next ones
+  mention and assign nobody.
 - **Handoff.** When the local AI cannot solve such an issue safely, it assigns the
-  repo owner if GitHub allows it, always mentions the owner, and comments
+  repo owner if GitHub allows it, mentions the owner, and comments
   on the issue with a ready-to-run handoff prompt for Claude Code or Antigravity
   CLI. Both fix PRs and handoffs @mention everyone in `GITHUB_MENTION`
   (comma-separated, default: the repo owner). Each issue is only attempted once
