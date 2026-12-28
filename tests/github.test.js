@@ -1089,7 +1089,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(on.out.found, 1, 'the finding with an invented source is dropped');
     assert.equal(on.created.length, 1);
     assert.deepEqual(on.created[0].labels, ['trail-local-ai', 'improvement']);
-    assert.match(on.created[0].body, /\*\*IMPROVEMENT\*\*[\s\S]*\*\*Sources\*\*\n- https:\/\/nodejs\.org/);
+    assert.match(on.created[0].body, /\*\*IMPROVEMENT\*\*[\s\S]*### Sources\n- https:\/\/nodejs\.org/);
     const off = await sweepOnce(false);
     assert.equal(off.out.found, 0, 'without web search there are no improvement findings');
     assert.equal(off.created.length, 0);
@@ -1152,7 +1152,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(created[0].title, '[Trail AI] Replace node-fetch with the built-in fetch');
     assert.deepEqual(created[0].labels, ['trail-local-ai', 'improvement']);
     assert.match(created[0].body, /\*\*IMPROVEMENT\*\*/);
-    assert.match(created[0].body, /\*\*Sources\*\*\n- https:\/\/nodejs\.org\/api\/globals\.html#fetch/);
+    assert.match(created[0].body, /### Sources\n- https:\/\/nodejs\.org\/api\/globals\.html#fetch/);
   });
 
   it('counts the issues the AI may solve for the ranking, and allows more fixes for a busy repo', async () => {
