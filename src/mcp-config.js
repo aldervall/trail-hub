@@ -190,8 +190,9 @@ function parseCodexToml(text) {
   const servers = new Map();
   let current = null;
   for (const line of String(text).split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
+    // Drop comments, but keep a # inside quotes.
+    const trimmed = (splitTopLevel(line, '#')[0] ?? '').trim();
+    if (!trimmed) continue;
     const header = trimmed.match(/^\[mcp_servers\.(.+?)\]$/);
     if (header) {
       const parts = splitTopLevel(header[1], '.').map(tomlKey);
