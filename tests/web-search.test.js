@@ -68,6 +68,21 @@ describe('web search for the local AI', () => {
     await assert.rejects(readWebPage(config, 'https://example.com/a.png', { fetchImpl: binary, lookup: publicLookup }), /Not a text page/);
   });
 
+  it('drops page chrome, and keeps the words after a tag that is never closed', () => {
+    assert.equal(htmlToText('a<NAV class="x">menu</nav>b<!-- <p>hidden</p> -->c<svg><path/></svg>d'), 'a b c d');
+    assert.equal(htmlToText('<p>one</p><nav>two <form>gone</form> three'), 'one\ntwo three');
+    assert.equal(htmlToText('1 < 2 and <b>bold</b> <i'), '1 bold <i');
+  });
+
+  it('stays fast on pages made to be slow', () => {
+    for (const part of ['<svg ', '<script>', '<!--', '<', '<br ', '<nav></svg>', '</nav <nav>']) {
+      const page = part.repeat(Math.ceil((1024 * 1024) / part.length));
+      const started = performance.now();
+      htmlToText(page);
+      assert.ok(performance.now() - started < 1500, `${part}: ${Math.round(performance.now() - started)} ms`);
+    }
+  });
+
   it('gives the model the web tools only when search is set up, and remembers the links it saw', async () => {
     const workspace = { id: 'w1', slug: 'w', name: 'W' };
     const db = { prepare: () => ({ all: () => [] }) };

@@ -32,7 +32,10 @@ describe('combining the AI\'s own PRs', () => {
       getCheckRuns: async (i, r, sha) => ({ check_runs: gh.ci[sha] === 'none' ? [] : [{ status: 'completed', conclusion: gh.ci[sha] || 'success' }] }),
       getCombinedStatus: async () => ({ statuses: [] }),
       getRef: async () => ({ object: { sha: 'mainsha' } }),
-      createRef: async (i, r, ref) => gh.refs.push(ref),
+      createRef: async (i, r, ref) => {
+        if (gh.refuseRef) throw Object.assign(new Error('Reference already exists'), { status: 422 });
+        gh.refs.push(ref);
+      },
       mergeInto: async (i, r, { head }) => (gh.joins++, !gh.conflicts.has(head)),
       createPull: async (i, r, p) => {
         const number = gh.next++;
@@ -121,6 +124,14 @@ describe('combining the AI\'s own PRs', () => {
     add(2, { ci: 'none' });
     await pass();
     assert.deepEqual(rows(), { f1: ['needs_merge', 50], f2: ['posted', 50] });
+  });
+
+  it('does not delete a combined branch it could not make', async () => {
+    add(1);
+    add(2);
+    gh.refuseRef = true;
+    assert.equal((await reviewer.runTask(ws, 'merge', 'acme/w')).errors.length, 1);
+    assert.deepEqual(gh.deleted, []);
   });
 
   it('combines without CI too, but never merges that by itself', async () => {

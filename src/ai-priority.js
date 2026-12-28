@@ -17,6 +17,9 @@ const BUSY_FIX_LIMIT = 3;
 /** Issue fixes a repo may get in a day: more when its backlog is long. */
 export const fixLimit = (open, base = 1) => (open >= BUSY_REPO_ISSUES ? Math.max(base, BUSY_FIX_LIMIT) : base);
 
+/** Name of one task on one repo in `signals.held`. */
+export const heldKey = (task, repo = '') => `${task}:${repo}`;
+
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 const ago = (ms) => (ms < HOUR_MS ? 'just now' : ms < DAY_MS ? `${Math.round(ms / HOUR_MS)} h ago` : `${Math.round(ms / DAY_MS)} d ago`);
 const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
@@ -24,6 +27,7 @@ const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
 /**
  * signals: {
  *   now, lastTask,
+ *   held: { 'fix:owner/repo': timestamp }  (this task failed here: leave it alone until then),
  *   memory: { enabled, total, changed, lastRunAt, intervalMs },
  *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, recheck: { enabled, waiting }, readme: { enabled, due, requested }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
  * }
@@ -96,6 +100,15 @@ export function rankProject(signals = {}) {
       const why = Number.isFinite(age) ? `last researched ${ago(age)}` : 'never researched';
       out.push({ task: 'research', repo: r.repo, intent: TASK.research, score, why });
     }
+  }
+
+  // A task that failed here steps aside for a while, so the project's next one gets its turn.
+  for (const c of out) {
+    const until = signals.held?.[heldKey(c.task, c.repo)];
+    if (!c.score || !(until > now)) continue;
+    c.score = 0;
+    c.why = `did not work · trying again in ${Math.max(1, Math.ceil((until - now) / 60_000))} min`;
+    c.heldUntil = until;
   }
 
   // Other tasks take turns; solving issues never steps aside for them.

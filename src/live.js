@@ -4,6 +4,13 @@ import { nowIso, parseJson } from './db.js';
 import { onLlmEvent } from './llm-trace.js';
 
 const MAX_EVENTS_PER_WORKSPACE = 250;
+// The AI's tool steps come by the dozen: they have their own, smaller room, so useful events stay.
+const MAX_TOOL_STEPS_PER_WORKSPACE = 50;
+const HELLO_EVENTS = 30;
+const HELLO_TOOL_STEPS = 8;
+const REPLAY_EVENTS = 50;
+const HEARTBEAT_MS = 15_000;
+const MAX_UNREAD_BYTES = 1024 * 1024; // a viewer this far behind is not reading any more
 const LLM_ACTIVE_TTL_MS = 10 * 60 * 1000; // a call whose end never arrived stops showing after this
 const PAIRING_TTL_MS = 5 * 60 * 1000;
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -54,6 +61,7 @@ export function createLiveHub(db) {
 
   function writeSse(res, eventName, payload, id = null) {
     try {
+      if (res.writableLength > MAX_UNREAD_BYTES) return false;
       if (id) res.write(`id: ${id}\n`);
       res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
       return true;
@@ -61,6 +69,9 @@ export function createLiveHub(db) {
       return false;
     }
   }
+
+  /** The id a page sends back when it reconnects. The time is in it because the event itself may be gone by then. */
+  const streamId = (event) => `${event.id}@${event.created_at}`;
 
   function countViewersForWorkspace(workspaceId) {
     let count = 0;
@@ -90,9 +101,7 @@ export function createLiveHub(db) {
           }
         }
       }
-      if (!writeSse(sub.res, 'viewers', { active_viewers: viewers })) {
-        subscribers.delete(sub);
-      }
+      if (!writeSse(sub.res, 'viewers', { active_viewers: viewers })) sub.drop();
     }
   }
 
@@ -135,16 +144,18 @@ export function createLiveHub(db) {
     );
 
     // Keep table bounded per workspace
+    const isStep = String(tool) === 'ai_tool';
+    const kind = isStep ? "tool = 'ai_tool'" : "tool != 'ai_tool'";
     db.prepare(
       `DELETE FROM memory_events
-       WHERE workspace_id = ?
+       WHERE workspace_id = ? AND ${kind}
          AND id NOT IN (
            SELECT id FROM memory_events
-           WHERE workspace_id = ?
-           ORDER BY created_at DESC
+           WHERE workspace_id = ? AND ${kind}
+           ORDER BY created_at DESC, rowid DESC
            LIMIT ?
          )`,
-    ).run(workspaceId, workspaceId, MAX_EVENTS_PER_WORKSPACE);
+    ).run(workspaceId, workspaceId, isStep ? MAX_TOOL_STEPS_PER_WORKSPACE : MAX_EVENTS_PER_WORKSPACE);
 
     const event = {
       id,
@@ -164,38 +175,45 @@ export function createLiveHub(db) {
 
     for (const sub of [...subscribers]) {
       if (!sub.workspaceIds.has(workspaceId)) continue;
-      if (!writeSse(sub.res, 'memory_event', event, event.id)) {
-        subscribers.delete(sub);
-      }
+      if (!writeSse(sub.res, 'memory_event', event, streamId(event))) sub.drop();
     }
 
     return event;
   }
 
-  function listRecentEvents(workspaceIds, limit = 40) {
+  /** Newest first. `maxToolSteps` leaves room for other events when the AI has just taken many steps. */
+  function listRecentEvents(workspaceIds, limit = 40, { maxToolSteps = Infinity } = {}) {
     const ids = [...new Set((workspaceIds || []).filter(Boolean))];
     if (!ids.length) return [];
     const safeLimit = Math.max(1, Math.min(200, Number(limit) || 40));
     const placeholders = ids.map(() => '?').join(',');
-    const rows = db
-      .prepare(
-        `SELECT e.*, w.slug AS workspace_slug, w.name AS workspace_name
-         FROM memory_events e
-         JOIN workspaces w ON w.id = e.workspace_id
-         WHERE e.workspace_id IN (${placeholders})
-         ORDER BY e.created_at DESC
-         LIMIT ?`,
-      )
-      .all(...ids, safeLimit);
+    const newest = (where, max) =>
+      db
+        .prepare(
+          `SELECT e.*, e.rowid AS seq, w.slug AS workspace_slug, w.name AS workspace_name
+           FROM memory_events e
+           JOIN workspaces w ON w.id = e.workspace_id
+           WHERE e.workspace_id IN (${placeholders}) ${where}
+           ORDER BY e.created_at DESC, e.rowid DESC
+           LIMIT ?`,
+        )
+        .all(...ids, max);
+    const rows =
+      maxToolSteps >= safeLimit
+        ? newest('', safeLimit)
+        : [...newest("AND e.tool != 'ai_tool'", safeLimit), ...newest("AND e.tool = 'ai_tool'", maxToolSteps)]
+            .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.seq - a.seq)
+            .slice(0, safeLimit);
     return rows.map(serializeMemoryEvent);
   }
 
+  /** The newest events after the last one a page saw, oldest first. That one may be pruned: then its time counts. */
   function listEventsSince(workspaceIds, lastEventId) {
     if (!lastEventId) return [];
-    const anchor = db
-      .prepare('SELECT created_at FROM memory_events WHERE id = ?')
-      .get(String(lastEventId));
-    if (!anchor) return [];
+    const [id, time = ''] = String(lastEventId).split('@');
+    const row = db.prepare('SELECT created_at, rowid AS seq FROM memory_events WHERE id = ?').get(id);
+    if (!row && !Number.isFinite(Date.parse(time))) return [];
+    const since = row?.created_at || time;
     const ids = [...new Set((workspaceIds || []).filter(Boolean))];
     if (!ids.length) return [];
     const placeholders = ids.map(() => '?').join(',');
@@ -205,12 +223,12 @@ export function createLiveHub(db) {
          FROM memory_events e
          JOIN workspaces w ON w.id = e.workspace_id
          WHERE e.workspace_id IN (${placeholders})
-           AND e.created_at > ?
-         ORDER BY e.created_at ASC
-         LIMIT 50`,
+           AND (e.created_at > ? OR (e.created_at = ? AND e.rowid > ?))
+         ORDER BY e.created_at DESC, e.rowid DESC
+         LIMIT ?`,
       )
-      .all(...ids, anchor.created_at);
-    return rows.map(serializeMemoryEvent);
+      .all(...ids, since, since, row?.seq ?? 0, REPLAY_EVENTS);
+    return rows.reverse().map(serializeMemoryEvent);
   }
 
   function activeLlmFor(workspaceIds, verbose) {
@@ -236,11 +254,12 @@ export function createLiveHub(db) {
     } else activeLlm.delete(ev.id);
     for (const sub of [...subscribers]) {
       if (!sub.workspaceIds.has(ev.workspace_id)) continue;
-      if (!writeSse(sub.res, ev.type, sub.verbose ? ev : withoutText(ev))) subscribers.delete(sub);
+      if (!writeSse(sub.res, ev.type, sub.verbose ? ev : withoutText(ev))) sub.drop();
     }
   });
 
-  function subscribe(req, res, { userId, workspaceIds, lastEventId = '', verbose = false }) {
+  /** `stillAllowed` is asked on every beat; false ends the stream, and the page signs in or reconnects. */
+  function subscribe(req, res, { userId, workspaceIds, lastEventId = '', verbose = false, stillAllowed = null }) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -250,16 +269,38 @@ export function createLiveHub(db) {
     res.flushHeaders?.();
     res.write('retry: 2500\n\n');
 
+    const wsList = [...new Set(workspaceIds || [])];
+    let heartbeat = null;
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      if (subscribers.delete(sub)) broadcastViewers(wsList);
+    };
     const sub = {
       res,
       userId,
-      workspaceIds: new Set(workspaceIds || []),
+      workspaceIds: new Set(wsList),
       verbose: Boolean(verbose),
+      /** Ends the stream if its viewer lost access. True when it goes on. */
+      check() {
+        try {
+          if (!stillAllowed || stillAllowed()) return true;
+        } catch {
+          return true; // a check that breaks (a busy database) must not cut a valid viewer
+        }
+        cleanup();
+        res.end();
+        return false;
+      },
+      /** Gone or not reading: free what waits for it. A live page reconnects and catches up. */
+      drop() {
+        cleanup();
+        res.destroy();
+      },
     };
     subscribers.add(sub);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
 
-    const wsList = [...sub.workspaceIds];
-    const history = listRecentEvents(wsList, 30);
     const activeViewers = wsList.reduce(
       (max, wid) => Math.max(max, countViewersForWorkspace(wid)),
       1,
@@ -267,42 +308,28 @@ export function createLiveHub(db) {
 
     writeSse(res, 'hello', {
       connected_at: nowIso(),
+      heartbeat_ms: HEARTBEAT_MS,
       workspaces: wsList,
       active_viewers: activeViewers,
-      history,
+      history: listRecentEvents(wsList, HELLO_EVENTS, { maxToolSteps: HELLO_TOOL_STEPS }),
       llm_active: activeLlmFor(sub.workspaceIds, sub.verbose),
     });
 
     // If reconnecting with Last-Event-ID, replay missed events in chronological order
-    if (lastEventId) {
-      const missed = listEventsSince(wsList, lastEventId);
-      for (const ev of missed) {
-        writeSse(res, 'memory_event', ev, ev.id);
-      }
-    }
+    for (const ev of listEventsSince(wsList, lastEventId)) writeSse(res, 'memory_event', { ...ev, replay: true }, streamId(ev));
 
     broadcastViewers(wsList);
 
-    const heartbeat = setInterval(() => {
-      try {
-        res.write(': ping\n\n');
-      } catch {
-        clearInterval(heartbeat);
-        subscribers.delete(sub);
-        broadcastViewers(wsList);
-      }
-    }, 18000);
+    heartbeat = setInterval(() => {
+      if (sub.check() && !writeSse(res, 'heartbeat', { at: nowIso() })) sub.drop();
+    }, HEARTBEAT_MS);
     heartbeat.unref?.();
-
-    const cleanup = () => {
-      clearInterval(heartbeat);
-      if (subscribers.delete(sub)) {
-        broadcastViewers(wsList);
-      }
-    };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
     return cleanup;
+  }
+
+  /** Access was taken away somewhere: end the streams it concerns now, not at their next beat. */
+  function recheck() {
+    for (const sub of [...subscribers]) sub.check();
   }
 
   // ---- Zero-typing TV Pairing ----
@@ -399,6 +426,7 @@ export function createLiveHub(db) {
     listRecentEvents,
     listEventsSince,
     subscribe,
+    recheck,
     createTvPairing,
     approveTvPairing,
     claimTvPairing,

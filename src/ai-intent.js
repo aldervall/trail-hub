@@ -44,6 +44,9 @@ export const TASK = Object.freeze({
   learn: 'Learning from PR',
   change: 'Changing PR',
   research: 'Researching improvements',
+  request: 'Answering a request',
+  merge: 'Checking its own PRs',
+  rank: 'Planning',
 });
 
 /** "Improving GitHub code · src/x.js" */

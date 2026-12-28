@@ -110,14 +110,45 @@ export async function fetchPublic(url, init = {}, { fetchImpl = fetch, lookup = 
   throw new Error('Too many redirects');
 }
 
+const BLOCKS = 'script|style|noscript|svg|nav|header|footer|form|iframe';
+
+/**
+ * Drops comments and the blocks above with everything in them. One pass: a closing tag that is
+ * not further on is looked for once, or a page of unclosed tags would hold up the whole hub.
+ */
+function dropBlocks(html) {
+  const open = new RegExp(`<(${BLOCKS})\\b|<!--`, 'gi');
+  const unclosed = new Set();
+  let out = '';
+  let at = 0;
+  for (let m = open.exec(html); m; m = open.exec(html)) {
+    const name = m[1]?.toLowerCase() || '';
+    if (unclosed.has(name)) continue;
+    const close = new RegExp(name ? `</${name}>` : '-->', 'gi');
+    close.lastIndex = open.lastIndex;
+    if (!close.test(html)) {
+      unclosed.add(name);
+      continue;
+    }
+    out += `${html.slice(at, m.index)} `;
+    at = close.lastIndex;
+    open.lastIndex = at;
+  }
+  return out + html.slice(at);
+}
+
+/** Tags to spaces. After the last '>' no tag can end, so it is not searched there. */
+function dropTags(html) {
+  const end = html.lastIndexOf('>') + 1;
+  return html.slice(0, end).replace(/<[^>]+>/g, ' ') + html.slice(end);
+}
+
 /** HTML to plain text: drops scripts, styles and page chrome, keeps the words. */
 export function htmlToText(html) {
-  return String(html || '')
-    .replace(/<(script|style|noscript|svg|nav|header|footer|form|iframe)\b[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
+  const lines = dropBlocks(String(html || ''))
     .replace(/<\/(p|div|li|h[1-6]|pre|tr|br|section|article)>/gi, '\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
+    .replace(/<br\s*\/?>/gi, '\n');
+  return dropTags(lines)
     .replace(/&nbsp;/g, ' ')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')

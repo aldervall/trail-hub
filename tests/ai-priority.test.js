@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ROTATION, fixLimit, issuesWaiting, rankProject, rankProjects } from '../src/ai-priority.js';
+import { ROTATION, fixLimit, heldKey, issuesWaiting, rankProject, rankProjects } from '../src/ai-priority.js';
 
 const HOUR = 3_600_000;
 const now = Date.parse('2026-12-15T12:00:00Z');
@@ -97,5 +97,18 @@ describe('local AI task ranking', () => {
       { ws: { slug: 'notes' }, signals: { now, memory: memory({ changed: 3 }), repos: [] } },
     ]).map((p) => p.ws.slug);
     assert.deepEqual(order, ['busy', 'notes', 'quiet']);
+  });
+});
+
+describe('a task that failed on a project', () => {
+  it('steps aside until its time, and lets the next task run', () => {
+    const held = { [heldKey('fix', 'acme/widget')]: now + 5 * 60_000 };
+    const signals = { now, held, repos: [repo({ fix: { open: 2, base: 10 } })] };
+    const ranked = rankProject(signals);
+    assert.equal(ranked[0].task, 'sweep');
+    const fix = ranked.find((c) => c.task === 'fix');
+    assert.deepEqual([fix.score, fix.why, fix.heldUntil], [0, 'did not work · trying again in 5 min', now + 5 * 60_000]);
+    assert.equal(issuesWaiting([{ ranked }]), false);
+    assert.equal(rankProject({ ...signals, now: now + 6 * 60_000 })[0].task, 'fix');
   });
 });

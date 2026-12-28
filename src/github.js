@@ -48,36 +48,80 @@ export function readState(secret, state, now = Date.now()) {
   }
 }
 
-export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
+const TIMEOUT_MS = 30_000; // per attempt, the body included
+const MAX_WAIT_MS = 5000; // a longer rate limit is remembered, not slept through
+const MAX_LIMIT_MS = 60 * 60_000; // GitHub's limits last an hour at most
+
+/**
+ * Errors carry what a caller needs to know: `status` (GitHub answered), `limitedUntil` (rate
+ * limited, ms), `timeout` or `network` (no answer), and `ambiguous`: a write GitHub may have done.
+ */
+export function createGitHubClient(github, { fetchImpl = fetch, timeoutMs = TIMEOUT_MS } = {}) {
+  const limits = new Map(); // installationId ('' for the app itself) -> rate limited until
   const tokens = new Map(); // installationId -> { token, expiresAt }
   const api = github.apiUrl || 'https://api.github.com';
 
-  async function request(method, path, { token, body, accept } = {}) {
+  /** One attempt: { r, text }. Throws when no complete answer came. */
+  async function send(url, init, what) {
+    try {
+      const r = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      return { r, text: await r.text() };
+    } catch (cause) {
+      const timeout = cause?.name === 'TimeoutError' || cause?.name === 'AbortError';
+      const why = timeout ? `timed out after ${timeoutMs} ms` : `did not answer (${cause?.cause?.code || cause?.message || cause})`;
+      throw Object.assign(new Error(`GitHub ${what}: ${why}`, { cause }), timeout ? { timeout } : { network: true });
+    }
+  }
+
+  // `safe`: doing it twice changes nothing, so a lost answer is asked for once more.
+  async function request(method, path, { token, body, accept, installation = '', safe = method === 'GET' } = {}) {
     const url = path.startsWith('http') ? path : `${api}${path}`;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const r = await fetchImpl(url, {
-        method,
-        headers: {
-          Accept: accept || 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'trail-hub-local-ai',
-          Authorization: `Bearer ${token}`,
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      const limited =
-        (r.status === 403 || r.status === 429) && String(r.headers?.get?.('x-ratelimit-remaining') ?? '') === '0';
-      if (limited || r.status === 429) {
-        const reset = Number(r.headers?.get?.('x-ratelimit-reset') || 0) * 1000;
-        const wait = Math.min(60_000, Math.max(1000, reset - Date.now()));
+    const what = `${method} ${path}`;
+    let lost = 0;
+    let limited = 0;
+    while (true) {
+      const until = limits.get(installation);
+      if (until > Date.now()) {
+        throw Object.assign(new Error(`GitHub ${what}: rate limited until ${new Date(until).toISOString()}`), { status: 429, limitedUntil: until });
+      }
+      let answer;
+      try {
+        answer = await send(
+          url,
+          {
+            method,
+            headers: {
+              Accept: accept || 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'trail-hub-local-ai',
+              Authorization: `Bearer ${token}`,
+              ...(body ? { 'Content-Type': 'application/json' } : {}),
+            },
+            body: body ? JSON.stringify(body) : undefined,
+          },
+          what,
+        );
+      } catch (err) {
+        if (!safe) throw Object.assign(err, { ambiguous: true });
+        lost += 1;
+        if (lost > 1) throw err;
+        continue;
+      }
+      const { r, text } = answer;
+      const header = (name) => r.headers?.get?.(name) || '';
+      let limitedUntil = 0;
+      if (r.status === 429 || (r.status === 403 && (header('x-ratelimit-remaining') === '0' || header('retry-after')))) {
+        const reset = header('retry-after') ? Date.now() + Number(header('retry-after')) * 1000 : Number(header('x-ratelimit-reset') || 0) * 1000;
+        const wait = Math.min(MAX_LIMIT_MS, Math.max(1000, reset - Date.now()));
         // A reset header that is not a number gives NaN, which a timer treats as "at once".
-        if (attempt < 2 && Number.isFinite(wait)) {
+        limitedUntil = Date.now() + (Number.isFinite(wait) ? wait : 60_000);
+        if (wait > MAX_WAIT_MS) limits.set(installation, limitedUntil);
+        else if (limited < 2 && Number.isFinite(wait)) {
+          limited += 1;
           await new Promise((resolve) => setTimeout(resolve, wait).unref?.());
           continue;
         }
       }
-      const text = await r.text();
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -85,13 +129,16 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
         data = text;
       }
       if (!r.ok) {
-        const err = new Error(`GitHub ${method} ${path} → ${r.status}: ${data?.message || String(text).slice(0, 200)}`);
+        const err = new Error(`GitHub ${what} → ${r.status}: ${data?.message || String(text).slice(0, 200)}`);
         err.status = r.status;
+        err.reason = data?.message || '';
+        if (limitedUntil) err.limitedUntil = limitedUntil;
+        // A gateway error says nothing about whether the write behind it went through.
+        if (r.status >= 500 && !safe) err.ambiguous = true;
         throw err;
       }
       return data;
     }
-    throw new Error(`GitHub ${method} ${path}: rate limited`);
   }
 
   async function installationToken(installationId) {
@@ -99,13 +146,14 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
     if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
     const data = await request('POST', `/app/installations/${installationId}/access_tokens`, {
       token: appJwt(github),
+      safe: true,
     });
     tokens.set(String(installationId), { token: data.token, expiresAt: Date.parse(data.expires_at) || Date.now() + 3_000_000 });
     return data.token;
   }
 
   const as = async (installationId, method, path, opts = {}) =>
-    request(method, path, { ...opts, token: await installationToken(installationId) });
+    request(method, path, { ...opts, installation: String(installationId), token: await installationToken(installationId) });
   const repoPath = (fullName) => `/repos/${String(fullName).split('/').map(encodeURIComponent).join('/')}`;
   // GitHub ref URLs keep slashes as path separators (heads/feature/fix).
   const refPath = (ref) => String(ref).split('/').map(encodeURIComponent).join('/');
@@ -127,12 +175,13 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       const data = await as(installationId, 'GET', `${repoPath(fullName)}/git/trees/${encodeURIComponent(ref)}?recursive=1`);
       return (data?.tree || []).filter((t) => t.type === 'blob');
     },
+    /** Null when there is no such file. A missing branch or commit is an error: it says nothing about the file. */
     async getFile(installationId, fullName, path, ref) {
       const data = await as(
         installationId,
         'GET',
         `${repoPath(fullName)}/contents/${path.split('/').map(encodeURIComponent).join('/')}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
-      );
+      ).catch((err) => (err.status === 404 && err.reason === 'Not Found' ? null : Promise.reject(err)));
       if (!data || Array.isArray(data) || data.type !== 'file') return null;
       let content = data.content;
       // The contents API leaves `content` empty (encoding "none") for files over 1 MB;
@@ -148,7 +197,7 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
     changedSince: async (installationId, fullName, { path, ref, since }) =>
       Boolean((await as(installationId, 'GET', `${repoPath(fullName)}/commits?per_page=1&sha=${encodeURIComponent(ref)}&path=${encodeURIComponent(path)}&since=${encodeURIComponent(since)}`))?.length),
     listOpenPulls: (installationId, fullName) =>
-      as(installationId, 'GET', `${repoPath(fullName)}/pulls?state=open&per_page=20&sort=updated&direction=desc`),
+      as(installationId, 'GET', `${repoPath(fullName)}/pulls?state=open&per_page=100&sort=updated&direction=desc`),
     getPull: (installationId, fullName, number) => as(installationId, 'GET', `${repoPath(fullName)}/pulls/${number}`),
     getPullFiles: (installationId, fullName, number) =>
       as(installationId, 'GET', `${repoPath(fullName)}/pulls/${number}/files?per_page=100`),
@@ -159,6 +208,11 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       as(installationId, 'POST', `${repoPath(fullName)}/pulls/${number}/reviews`, {
         body: { commit_id: commitId, event: 'COMMENT', body, comments },
       }),
+    /** The review on this commit whose text begins with `starts`, or null: after a lost answer to createPullReview. */
+    findReview: async (installationId, fullName, number, { commitId, starts }) =>
+      ((await as(installationId, 'GET', `${repoPath(fullName)}/pulls/${number}/reviews?per_page=100`)) || []).find(
+        (r) => r.commit_id === commitId && String(r.body || '').startsWith(starts),
+      ) || null,
     createIssue: (installationId, fullName, { title, body, labels = [] }) =>
       as(installationId, 'POST', `${repoPath(fullName)}/issues`, { body: { title, body, labels } }),
     getIssue: (installationId, fullName, number) => as(installationId, 'GET', `${repoPath(fullName)}/issues/${number}`),
@@ -192,6 +246,11 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       }),
     createPull: (installationId, fullName, { title, head, base, body }) =>
       as(installationId, 'POST', `${repoPath(fullName)}/pulls`, { body: { title, head, base, body } }),
+    /** The open PR from this branch, or null: after a lost answer to createPull. */
+    findPull: async (installationId, fullName, branch) =>
+      ((await as(installationId, 'GET', `${repoPath(fullName)}/pulls?state=open&head=${encodeURIComponent(`${String(fullName).split('/')[0]}:${branch}`)}`)) || []).find(
+        (p) => p.head?.ref === branch,
+      ) || null,
 
     // Merge flow: the reviewer merges only its own PRs, only when every check on
     // the head commit passed, and pins the head SHA so a moved head is refused.

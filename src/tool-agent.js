@@ -62,7 +62,7 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
         parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
         async run({ path }) {
           const file = await client.getFile(installationId, repo, String(path || ''), ref);
-          return file ? clip(file.text) : 'Not a file.';
+          return file ? clip(file.text) : 'There is no file at that path.';
         },
       },
     );
