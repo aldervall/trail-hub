@@ -313,7 +313,9 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
 - **Combining its own PRs.** When two or more fix PRs the AI opened are ready (CI
   passed or the repo has none, and its own review found nothing serious), it merges
   them into one PR that says `Fixes #N` for each issue, and closes the originals with
-  a link. Later fixes join the same PR while it is open. A PR that conflicts with the
+  a link. With automatic merging on, a
+  finished combined PR is merged first and later fixes make the next one; otherwise
+  later fixes join it while it is open. A PR that conflicts with the
   others stays on its own. CI and the review run on the combined PR before it can be
   merged. This also works with automatic merging off.
 - **Raising the version.** Turn on **Raise the version in its PRs** for a repo that

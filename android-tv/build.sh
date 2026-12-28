@@ -4,7 +4,7 @@
 #   ./build.sh                                    -> dist/trail-tv.apk
 #   TV_URL=https://trail.aldervall.se/tv ./build.sh
 #   TV_TOKEN=trl_... ./build.sh                   -> bake a personal auto-login token into the TV URL
-#   VERSION_CODE=2 VERSION_NAME=1.1 ./build.sh    -> bump version for an update
+#   VERSION_CODE=4 VERSION_NAME=1.3 ./build.sh    -> bump version for an update
 #   PUBLISH=1 ./build.sh                          -> also copy to ../public/download/trail-tv.apk
 #   REQUIRE_KEYSTORE=1 ./build.sh                 -> fail instead of creating a new signing key (CI)
 #
@@ -24,8 +24,8 @@ if [ -n "${TV_TOKEN:-}" ]; then
 else
   FULL_TV_URL="$BASE_TV_URL"
 fi
-VERSION_CODE=${VERSION_CODE:-2}
-VERSION_NAME=${VERSION_NAME:-1.1}
+VERSION_CODE=${VERSION_CODE:-3}
+VERSION_NAME=${VERSION_NAME:-1.2}
 BUILD_TOOLS_VERSION=34.0.0
 PLATFORM_VERSION=android-34
 
