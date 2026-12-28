@@ -1,23 +1,41 @@
-# Trail Hub
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+    <img src=".github/assets/banner-light.svg" alt="Trail Hub" width="860">
+  </picture>
+</h1>
 
-Self-hosted, single-container **Team Memory Hub, Interactive Memory Knowledge Graph, Brand Kit Manager, Marketing Slide Studio, and Remote MCP Server**.
+<p align="center"><strong>Self-hosted hub for team memory, brand kits and slide decks, shared with AI coding tools over MCP.</strong></p>
 
-Built on **Node.js 24+ ESM** with **zero external npm dependencies** (`node:http`, `node:sqlite`, `node:crypto`). Everything persists in one portable `./data` folder (`trail.db` + `uploads/`), so moving hosts later is just copying `./data` and running `docker compose up -d`.
+<p align="center">
+  <a href="https://github.com/aldervall/trail-hub/actions/workflows/test.yml"><img src="https://github.com/aldervall/trail-hub/actions/workflows/test.yml/badge.svg?branch=main" alt="Status of test"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/Node.js-e5534b?logo=nodedotjs&amp;logoColor=white" alt="Node.js"></a>
+  <a href="Dockerfile"><img src="https://img.shields.io/badge/Docker-e5534b?logo=docker&amp;logoColor=white" alt="Docker"></a>
+</p>
 
----
+<p align="center">
+  <a href="#quick-start">Quick start</a> •
+  <a href="#connect-your-dev-machines--projects">Connect Your Dev Machines &amp; Projects</a> •
+  <a href="#features">Features</a> •
+  <a href="#github--tools-for-the-local-ai">GitHub &amp; Tools for the Local AI</a> •
+  <a href="#local-development--tests">Local Development &amp; Tests</a>
+</p>
 
-## Features
+Trail Hub is a self-hosted home for what your team knows about its projects. Coding tools such as Claude Code, Cursor and Codex read and save that knowledge over MCP, so it follows you across all your dev machines.
 
-- **Remote MCP Server (`/mcp` & `/v1/mcp`):** Streamable HTTP JSON-RPC 2.0 with per-device Bearer tokens (`trl_...`) for Antigravity, Claude Code, Cursor, Codex, etc. across all your dev machines.
-  - Tools: `list_workspaces`, `switch_workspace`, `get_context`, `search_learnings`, `save_learning`, `use_skill`, `edit_skill`, `finish_skill`, `get_brand`, `make_collateral`, `save_deck`.
-- **Team-Scoped Workspaces:** Group projects under teams; admins manage users and team membership. Admins and team owners can permanently delete a project from the project bar (after typing its name), removing its memories, brand kit, decks, media uploads and activity.
-- **Interactive Memory Graph:** Zoomable force-directed visualization connecting workspaces, repos, learnings, always-follow rules, skills, shared tags, shared files, superseding history, brand kits, and slide decks.
-- **Project Brand Kit:** Website, tagline, logo upload + **Auto-Fetch from Website** (extracts logos, colors, fonts, tagline), color palette with share proportions, typography, voice traits, and off-brand rules — automatically returned by `get_brand` and applied live to each workspace's **Always-Prepared Presentation**.
-- **Marketing Slide Studio & AI Slide Co-Pilot:** Create and iterate on multi-slide decks per project (`cover`, `bullets`, `two-col`, `metrics`, `quote`, `cta`), plug in your own **encrypted API keys** (**Anthropic Claude**, **Google Gemini**, **OpenAI**, **OpenRouter**, or local **GPUStack / Ollama**), or generate 1-click handoff commands for **Claude Code** / **Antigravity CLI** over MCP, present fullscreen, and export standalone HTML / print-to-PDF decks.
+One container gives you:
 
----
+- **Team Memory Hub:** shared learnings, rules and skills per project.
+- **Interactive Memory Knowledge Graph:** see how memories, repos and tags connect.
+- **Brand Kit Manager:** logo, colors, fonts and voice for each project.
+- **Marketing Slide Studio:** create, present and export slide decks.
+- **Remote MCP Server:** one server URL for all your coding tools.
 
-## Deploy with Docker (e.g. `10.10.0.21:/opt/trail`)
+It is built on **Node.js 24+ ESM** with **zero external npm dependencies** (`node:http`, `node:sqlite`, `node:crypto`). Everything is stored in one `./data` folder (`trail.db` + `uploads/`). To move to another host, copy `./data` and run `docker compose up -d`.
+
+## Quick start
+
+You need Docker with Docker Compose. Run this in a copy of this repo on the Docker host (the examples use `10.10.0.21:/opt/trail`):
 
 ```bash
 cp .env.example .env
@@ -27,7 +45,9 @@ docker compose up -d --build
 curl -fsS http://127.0.0.1:3400/health
 ```
 
-Open `https://trail.aldervall.se` in your browser to complete the one-step Admin + First Workspace setup (or pre-seed via `ADMIN_USERNAME` / `ADMIN_PASSWORD` in `.env`).
+The last command is the health check. It fails if the hub is not up yet.
+
+Then open `https://trail.aldervall.se` in your browser. You should see a one-step setup screen for the Admin and the First Workspace. To create the admin without that screen, set `ADMIN_USERNAME` / `ADMIN_PASSWORD` in `.env` before the first start.
 
 ### Reverse Proxy Example
 
@@ -55,6 +75,70 @@ server {
     }
 }
 ```
+
+## Connect Your Dev Machines & Projects
+
+1. Go to **Connect & Access** in the web UI and create a named **Device API Token** for each computer (e.g. `MacBook Pro`, `Linux Desktop`, `Travel Laptop`).
+2. Open **Connect & Access**, choose your client, and copy the ready-made config. The same server URL works everywhere:
+
+```
+https://trail.aldervall.se/mcp?workspace=your-project-slug
+```
+
+   Config formats: Claude Code / Antigravity / Cursor / VS Code (`.mcp.json`), OpenCode (`opencode.json`), and Codex (`.codex/config.toml`). Use a device token in the `Authorization` header; the hub never writes the token into your repo.
+
+```json
+{
+  "mcpServers": {
+    "trail-hub": {
+      "type": "http",
+      "url": "https://trail.aldervall.se/mcp?workspace=your-project-slug",
+      "headers": {
+        "Authorization": "Bearer <YOUR_DEVICE_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+3. Copy the project instruction snippet from **Connect & Access** into your repo's `AGENTS.md` / `CLAUDE.md`.
+
+---
+
+## Import Existing `.trail/learnings/` Repositories
+
+Pull all existing `.trail/learnings/*.md` files from `/opt` (or any project directory) into Trail Hub — safe to re-run anytime (deduplicated by title):
+
+```bash
+# From any dev machine (uses a Device API Token):
+node scripts/import-trail.js --scan /opt --url https://trail.aldervall.se --token trl_your_token
+
+# Or directly on the Docker host (mounting /opt read-only into a one-off container):
+docker run --rm -v /opt:/scan:ro -v /opt/trail/data:/data trail-trail-hub \
+  node scripts/import-trail.js --scan /scan --db /data/trail.db
+```
+
+---
+
+## Features
+
+- **Remote MCP Server (`/mcp` & `/v1/mcp`):** Streamable HTTP JSON-RPC 2.0 with per-device Bearer tokens (`trl_...`) for Antigravity, Claude Code, Cursor, Codex, etc. across all your dev machines.
+  - Tools: `list_workspaces`, `switch_workspace`, `get_context`, `search_learnings`, `save_learning`, `use_skill`, `edit_skill`, `finish_skill`, `get_brand`, `make_collateral`, `save_deck`.
+- **Team-Scoped Workspaces:** Group projects under teams; admins manage users and team membership. Admins and team owners can permanently delete a project from the project bar (after typing its name), removing its memories, brand kit, decks, media uploads and activity.
+- **Interactive Memory Graph:** Zoomable force-directed visualization connecting workspaces, repos, learnings, always-follow rules, skills, shared tags, shared files, superseding history, brand kits, and slide decks.
+- **Project Brand Kit:** Website, tagline, logo upload + **Auto-Fetch from Website** (extracts logos, colors, fonts, tagline), color palette with share proportions, typography, voice traits, and off-brand rules — automatically returned by `get_brand` and applied live to each workspace's **Always-Prepared Presentation**.
+- **Marketing Slide Studio & AI Slide Co-Pilot:** Create and iterate on multi-slide decks per project (`cover`, `bullets`, `two-col`, `metrics`, `quote`, `cta`), plug in your own **encrypted API keys** (**Anthropic Claude**, **Google Gemini**, **OpenAI**, **OpenRouter**, or local **GPUStack / Ollama**), or generate 1-click handoff commands for **Claude Code** / **Antigravity CLI** over MCP, present fullscreen, and export standalone HTML / print-to-PDF decks.
+
+---
+
+## Cleaning up project repos in memory
+
+Admins and project owners can remove repos that no longer belong in a project's
+memory module. Use **Manage repos** in the project header, or select a repo node in
+the Memory Knowledge Graph. Memories are kept: choose whether their repo tag moves
+to another repo (for example `smallhours`) or is cleared. The repo is also removed
+from the project's repo list and GitHub review connection, and it stays removed
+even if the GitHub App still grants it.
 
 ---
 
@@ -87,133 +171,17 @@ The first Zitadel user who signs in automatically becomes an `admin` with a star
 
 ---
 
-## Connect Your Dev Machines & Projects
-
-1. Go to **Connect & Access** in the web UI and create a named **Device API Token** for each computer (e.g. `MacBook Pro`, `Linux Desktop`, `Travel Laptop`).
-2. Open **Connect & Access**, choose your client, and copy the ready-made config. The same server URL works everywhere:
-
-```
-https://trail.aldervall.se/mcp?workspace=your-project-slug
-```
-
-   Config formats: Claude Code / Antigravity / Cursor / VS Code (`.mcp.json`), OpenCode (`opencode.json`), and Codex (`.codex/config.toml`). Use a device token in the `Authorization` header; the hub never writes the token into your repo.
-
-```json
-{
-  "mcpServers": {
-    "trail-hub": {
-      "type": "http",
-      "url": "https://trail.aldervall.se/mcp?workspace=your-project-slug",
-      "headers": {
-        "Authorization": "Bearer <YOUR_DEVICE_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-3. Copy the project instruction snippet from **Connect & Access** into your repo's `AGENTS.md` / `CLAUDE.md`.
-
----
-
-## Cleaning up project repos in memory
-
-Admins and project owners can remove repos that no longer belong in a project's
-memory module. Use **Manage repos** in the project header, or select a repo node in
-the Memory Knowledge Graph. Memories are kept: choose whether their repo tag moves
-to another repo (for example `smallhours`) or is cleared. The repo is also removed
-from the project's repo list and GitHub review connection, and it stays removed
-even if the GitHub App still grants it.
-
----
-
 ## AI gateway (ai.aldervall.se)
 
-The gateway speaks the OpenAI API and needs an API key. Set it up in either place,
-or both:
+The background AI and the slide studio can use an OpenAI-compatible gateway with an API key. For a hub you use alone, admins can instead run the system functions on a Claude Code setup token. The guide covers both.
 
-- **Background AI** (memory cleanup, GitHub review, `/api/llm/v1`): set
-  `LOCAL_LLM_GATEWAY_API_KEY` in `.env`, then run
-  `docker compose up -d --force-recreate trail-hub` (a plain restart keeps the old
-  values). It is the only built-in chat server; self-hosted servers join it only
-  when `LOCAL_LLM_PRIMARY_URL` / `LOCAL_LLM_PEER_URLS` are set. Each has its own
-  Stop/Start button in **AI-vall**.
-- **Slide studio**: **AI providers → Add AI provider** → **Aldervall AI Gateway**, and paste the key.
-
-The default model id is `qwen4-35b-a3b-balanced`. If the gateway lists another id at `/v1/models`,
-set `LOCAL_LLM_GATEWAY_MODEL`, and the Model ID field in the slide studio.
-
-### Claude Code Setup Token inside the app
-
-Admins can also power Trail Hub's system functions directly with a Claude
-subscription — no `.env` edit or container restart needed.
-
-**Only for a hub you use alone.** Anthropic does not allow one person's
-subscription to serve other people ([rules](https://code.claude.com/docs/en/legal-and-compliance)).
-For a team, add an Anthropic API key under **AI providers** for the slides, and
-run the background AI on your own server or gateway.
-
-1. On a machine signed in to Claude Code, run `claude setup-token` and copy the
-   token (`sk-ant-oat01-...`).
-2. In Trail Hub, open **AI providers → Claude Code for the whole hub**.
-3. Paste the token, pick a model (`sonnet`, `haiku`, or `opus`), choose which
-   functions route directly to Claude Code:
-   - **Memory improver** — sharpen, merge, link, and clean up project memories.
-   - **GitHub issue creator & reviewer** — sweep repos for bugs & cleanup
-     issues, review PRs, open fix PRs, and handle `@AI-vall` requests.
-   - **AI Gateway (`/api/llm/v1`)** — serve `trail build --deep` and gateway
-     API calls.
-4. Click **Save Setup Token** and **Test Connection** to run a quick `claude -p`
-   check.
-
-Enabled functions route directly to Claude Code rather than round-robining with
-the gateway pool; unchecked functions fall back to the configured AI gateway.
-The token is encrypted at rest with AES-256-GCM in SQLite and also acts as a
-fallback for Slide Studio **Claude Code CLI** providers that leave their own
-key blank. Use **Remove Token** to delete it or uncheck all functions to pause
-it without deleting the token. You can also supply `CLAUDE_CODE_OAUTH_TOKEN`
-(with `LOCAL_LLM_CLAUDE_ENABLED=1` and optional `LOCAL_LLM_CLAUDE_MODEL=sonnet`)
-via `.env`.
-
----
+➜ [AI gateway (ai.aldervall.se)](docs/ai-gateway.md)
 
 ## Local AI effort
 
-The continuous-improvement worker is tuned through `.env` (no code changes
-needed). Defaults are conservative; these are the higher-effort values used on
-the production hub:
+The local AI merges, links and cleans up memories in the background. You set how often it runs and how much it may change on its own in `.env` or in **Memories & skills → AI suggestions**. Every automatic change can be undone from the web UI.
 
-```bash
-EMBEDDINGS_INTERVAL_MS=120000       # vector refresh every 2 min
-CURATION_INTERVAL_MS=900000         # memory pass every 15 min
-CURATION_BATCH_SIZE=50              # notes reviewed per project per pass
-CURATION_PROMPT_CHARS=16000         # note text budget for the local model
-CURATION_AUTO_CONFIDENCE=0.85       # auto merge threshold (sharpened notes are always applied)
-CURATION_STALE_CONFIDENCE=0.90      # auto archive threshold
-CURATION_LINK_THRESHOLD=0.75        # cosine similarity for auto links
-CURATION_MERGE_THRESHOLD=0.92       # cosine similarity for merge candidates
-CURATION_MAX_AUTO_PER_PASS=10       # auto edits per project per pass
-CURATION_MAX_LINKS_PER_PASS=20      # auto links per project per pass
-```
-
-Admins can turn the memory and GitHub checks on or off, and set how often each
-runs, in **Memories & skills → AI suggestions**. That choice covers the whole hub
-and wins over `CURATION_INTERVAL_MS` and `GITHUB_SWEEP_INTERVAL_MS`. Every check
-that is on also runs when the hub starts.
-
-**Accept improvements** (on by default) also applies suggestions that did not pass
-the strict limits above. Rules, skills and changes that could lose something still
-wait for a person. `CURATION_AUTO_APPLY=0` turns all automatic changes off.
-
-Admins and team owners can also turn **Improve memories** and **Solve GitHub
-issues** off for one project. These switches never turn on something that is off
-for the whole hub.
-
-Every automatic change is recorded in the activity feed and can be undone from
-the web UI. The effective settings are shown in the **Local AI** status line and
-at `GET /api/v1/workspaces/:slug/curation/status`.
-
----
+➜ [Local AI effort](docs/local-ai-effort.md)
 
 ## GitHub & Tools for the Local AI
 
@@ -396,21 +364,6 @@ config or fill in the manual form.
 All of this shows up live on the TV: `AI REVIEW`, `AI ISSUE`, `AI SWEEP` and
 `AI TOOL` events, plus a *PRs* counter in the LOCAL AI panel.
 
-## Import Existing `.trail/learnings/` Repositories
-
-Pull all existing `.trail/learnings/*.md` files from `/opt` (or any project directory) into Trail Hub — safe to re-run anytime (deduplicated by title):
-
-```bash
-# From any dev machine (uses a Device API Token):
-node scripts/import-trail.js --scan /opt --url https://trail.aldervall.se --token trl_your_token
-
-# Or directly on the Docker host (mounting /opt read-only into a one-off container):
-docker run --rm -v /opt:/scan:ro -v /opt/trail/data:/data trail-trail-hub \
-  node scripts/import-trail.js --scan /scan --db /data/trail.db
-```
-
----
-
 ## Moving to Another Server Later
 
 All state lives in `./data`:
@@ -429,3 +382,7 @@ Requires Node.js >= 22.13 (Node 24+ recommended):
 node --test tests/*.test.js
 node src/server.js
 ```
+
+## License
+
+MIT, as stated in `package.json`.
