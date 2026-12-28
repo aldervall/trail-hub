@@ -305,7 +305,12 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   `GITHUB_MAX_OPEN_ISSUES` (10) issues it has not tried to solve yet. The daily caps
   above do not apply here; set `GITHUB_MAX_OPEN_ISSUES=0` to turn it off. When the file
   changed after the finding, the finding is set aside and a later sweep may report it
-  again. Less certain findings stay in the tab for a person.
+  again.
+- **Uncertain findings.** Findings below that confidence, and those from PR reviews once
+  the PR is merged, are read again next to the current code, five files per pass. Real
+  ones join the waiting findings above; the others are set aside with the reason (filter
+  **Set aside by AI**, where you can still open an issue). Only high-severity findings the
+  AI cannot settle show under **Needs you**.
 - **Fixing its own issues.** Open issues labelled `trail-local-ai` are attempted
   on each pass (per-repo **Auto-fix AI issues** toggle in the tab). The local AI
   reads the affected files and memories; if it is confident it writes complete
