@@ -10,7 +10,7 @@ const RESULT = JSON.stringify({
   ],
 });
 
-function fakeSpawn(out, { error = null } = {}) {
+function fakeSpawn(out, { error = null, code = 1 } = {}) {
   return () => {
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
@@ -19,7 +19,7 @@ function fakeSpawn(out, { error = null } = {}) {
     setImmediate(() => {
       if (error) return child.emit('error', error);
       child.stdout.emit('data', out);
-      child.emit('close', 1);
+      child.emit('close', code);
     });
     return child;
   };
@@ -51,6 +51,19 @@ describe('semgrep pre-scan', () => {
     assert.equal((await sg.scan([{ path: 'a.js', text: 'x' }])).available, false);
     assert.equal((await sg.scan([{ path: 'a.js', text: 'x' }])).available, false);
     assert.equal(spawns, 1, 'does not retry a missing binary');
+  });
+
+  it('reports a failed run as unavailable, not as a clean scan', async () => {
+    const clean = JSON.stringify({ results: [] });
+    const scan = (out, code) =>
+      createSemgrep({ semgrep: { enabled: true } }, { spawnImpl: fakeSpawn(out, { code }) }).scan([{ path: 'a.js', text: 'x' }]);
+    for (const [out, code] of [['', 0], ['not json', 1], ['{}', 0], [clean, 2]]) {
+      const r = await scan(out, code);
+      assert.equal(r.available, false);
+      assert.deepEqual(r.findings, []);
+      assert.ok(r.error);
+    }
+    assert.deepEqual(await scan(clean, 0), { available: true, findings: [] });
   });
 
   it('can be disabled', async () => {
