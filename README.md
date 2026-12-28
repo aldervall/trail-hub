@@ -169,6 +169,8 @@ Trail Hub supports standard OIDC Authorization Code + PKCE (`S256`) with JWKS si
 
 The first Zitadel user who signs in automatically becomes an `admin` with a starter team and workspace; subsequent users join the default team (and receive `admin` if they hold the `OIDC_ADMIN_ROLE` role in Zitadel).
 
+A Zitadel sign-in is never matched to an existing account by username, because a name does not prove who owns the account. Someone who already has a password account signs in with the password once and chooses **Connect Zitadel** in the account menu. Do this before you set `OIDC_DISABLE_LOCAL_LOGIN=1`.
+
 ---
 
 ## AI gateway (ai.aldervall.se)

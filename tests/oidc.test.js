@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
+import { createSession, createUserWithStarterWorkspace } from '../src/auth.js';
 
 function b64url(input) {
   return Buffer.from(input).toString('base64url');
@@ -249,5 +250,75 @@ describe('OIDC / Zitadel PKCE end-to-end', () => {
       await fetch(`${appUrl}/api/v1/workspaces`, { headers: { Cookie: sessionCookie } })
     ).json();
     assert.equal(ws.workspaces.length, 1);
+  });
+
+  // A local account with a password, not connected to the provider.
+  const localUser = (username, role = 'member') => {
+    const { user } = createUserWithStarterWorkspace(app.db, { username, password: 'secret-pass', role });
+    return { id: user.id, cookie: `trail_session=${createSession(app.db, user.id, 60_000).token}` };
+  };
+  const identities = (userId) => app.db.prepare('SELECT subject FROM oidc_identities WHERE user_id = ?').all(userId).map((r) => r.subject);
+  const status = async (cookie) => (await fetch(`${appUrl}/api/v1/auth/status`, { headers: { Cookie: cookie } })).json();
+  const errorOf = (cb) => new URL(cb.headers.get('location'), appUrl).searchParams.get('auth_error');
+  const hasSession = (cb) => cb.headers.getSetCookie().some((c) => c.startsWith('trail_session='));
+
+  /** Runs the connect flow; `callbackCookie` is who is signed in when the provider sends the browser back. */
+  async function connect(cookie, { code, sub, username = 'someone', callbackCookie = cookie }) {
+    const start = await fetch(`${appUrl}/api/v1/auth/oidc/link`, { method: 'POST', headers: { Cookie: cookie } });
+    assert.equal(start.status, 200);
+    const to = new URL((await start.json()).url);
+    assert.equal(to.searchParams.get('prompt'), 'select_account');
+    issuedCodes.set(code, { sub, username, name: username, email: '', nonce: to.searchParams.get('nonce'), codeChallenge: to.searchParams.get('code_challenge') });
+    const stateCookie = start.headers.get('set-cookie').split(';')[0];
+    return fetch(`${appUrl}/api/v1/auth/oidc/callback?code=${code}&state=${encodeURIComponent(to.searchParams.get('state'))}`, {
+      redirect: 'manual',
+      headers: { Cookie: [stateCookie, callbackCookie].filter(Boolean).join('; ') },
+    });
+  }
+
+  it('never signs a new identity in to an existing account with the same name', async () => {
+    const admin = localUser('boss', 'admin');
+    const tries = [
+      { code: 'steal-1', sub: 'evil-1', username: 'boss', email: 'x@evil.example' },
+      { code: 'steal-2', sub: 'evil-2', username: undefined, email: 'boss@evil.example' }, // the part before the @
+      { code: 'steal-3', sub: 'evil-3', username: ' BOSS ', email: '', roles: { admin: {} } },
+    ];
+    for (const t of tries) {
+      const cb = await completeLogin({ name: 'Boss', ...t });
+      assert.match(errorOf(cb), /username "-?boss-?" already belongs to a Trail Hub account/, t.code);
+      assert.equal(hasSession(cb), false);
+    }
+    assert.deepEqual(identities(admin.id), []);
+  });
+
+  it('still signs a connected user in, whatever the provider calls them now', async () => {
+    const cb = await completeLogin({ code: 'again', sub: 'zitadel-sub-2', username: 'boss', name: 'Alex', email: '' });
+    assert.equal(cb.headers.get('location'), '/');
+    const cookie = cb.headers.getSetCookie().find((c) => c.startsWith('trail_session=')).split(';')[0];
+    assert.equal((await status(cookie)).user.username, 'alex');
+  });
+
+  it('connects an identity to the account you are signed in to, and then signs in with it', async () => {
+    const anna = localUser('anna');
+    assert.equal((await status(anna.cookie)).oidc.canConnect, true);
+    const cb = await connect(anna.cookie, { code: 'link-1', sub: 'anna-sub', username: 'other-name' });
+    assert.equal(cb.headers.get('location'), '/?oidc_connected=1');
+    assert.deepEqual(identities(anna.id), ['anna-sub']);
+    assert.equal((await status(anna.cookie)).oidc.canConnect, false);
+    const login = await completeLogin({ code: 'link-2', sub: 'anna-sub', username: 'other-name', name: 'Anna', email: '' });
+    assert.equal(login.headers.get('location'), '/');
+    const cookie = login.headers.getSetCookie().find((c) => c.startsWith('trail_session=')).split(';')[0];
+    assert.equal((await status(cookie)).user.id, anna.id);
+  });
+
+  it('does not connect without the session that started it, or an identity someone else has', async () => {
+    const bea = localUser('bea');
+    const carl = localUser('carl');
+    assert.match(errorOf(await connect(bea.cookie, { code: 'l-1', sub: 'bea-sub', callbackCookie: '' })), /Sign in to the account/);
+    assert.match(errorOf(await connect(bea.cookie, { code: 'l-2', sub: 'bea-sub', callbackCookie: carl.cookie })), /Sign in to the account/);
+    assert.match(errorOf(await connect(bea.cookie, { code: 'l-3', sub: 'zitadel-sub-1' })), /already connected to another/);
+    assert.deepEqual([...identities(bea.id), ...identities(carl.id)], []);
+    assert.equal((await fetch(`${appUrl}/api/v1/auth/oidc/link`, { method: 'POST' })).status, 401);
+    assert.equal((await status('')).oidc.canConnect, false);
   });
 });
