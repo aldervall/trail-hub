@@ -64,6 +64,23 @@ http_headers = { "X-Region" = "us-east-1" }
     assert.equal(one.entries[0].name, 'figma');
   });
 
+  it('ignores end-of-line comments in a Codex config but keeps # inside quotes', () => {
+    const { entries } = parseMcpConfig(`# don't import this line
+[mcp_servers.docs] # team docs
+command = "npx" # runner
+args = ["-y", "docs-server#main"] # pinned branch
+
+[mcp_servers.docs.env] # settings
+CHANNEL = "#general" # where to post
+LABEL = 'a#b' # literal string
+`);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].name, 'docs');
+    assert.equal(entries[0].transport, 'stdio');
+    assert.deepEqual(entries[0].command, ['npx', '-y', 'docs-server#main']);
+    assert.deepEqual(entries[0].env, [['CHANNEL', '#general'], ['LABEL', 'a#b']]);
+  });
+
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
