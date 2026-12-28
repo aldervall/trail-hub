@@ -8,11 +8,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 
 function b64url(input) {
-  return Buffer.from(input)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  return Buffer.from(input).toString('base64url');
 }
 
 function signRs256(privateKey, header, payload) {
