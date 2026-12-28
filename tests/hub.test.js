@@ -87,6 +87,13 @@ describe('Trail Hub end-to-end', () => {
     assert.equal(dup.res.status, 409);
   });
 
+  it('keeps a valid session working next to a malformed cookie', async () => {
+    const list = await reqJson('/api/v1/workspaces', {
+      headers: { Cookie: `foo=100%; ${adminCookie}` },
+    });
+    assert.equal(list.res.status, 200);
+  });
+
   it('creates device tokens and enforces auth on protected endpoints', async () => {
     const unauth = await reqJson('/api/v1/workspaces');
     assert.equal(unauth.res.status, 401);
