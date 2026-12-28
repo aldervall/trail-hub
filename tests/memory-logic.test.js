@@ -88,6 +88,17 @@ describe('Trail-Code parity memory logic', () => {
     assert.equal(secretReason('Commit 418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f fixed retries'), null);
   });
 
+  it('detects a real secret that follows a placeholder or git SHA', () => {
+    assert.ok(secretReason('API_KEY=your_api_key_here\nDB_PASSWORD=real_secret_value_123456'));
+    assert.ok(
+      secretReason('TOKEN=418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f\nDB_PASSWORD=real_secret_value_123456'),
+    );
+    assert.ok(
+      secretReason('Authorization: Bearer your_access_token_here\nAuthorization: Bearer real_secret_value_123456'),
+    );
+    assert.equal(secretReason('API_KEY=your_api_key_here\nDB_PASSWORD=<your-password>'), null);
+  });
+
   it('splits camelCase/snake_case identifiers and folds plurals/verbs', () => {
     assert.deepEqual(splitIdentifier('NormalizeBox'), ['Normalize', 'Box']);
     assert.deepEqual(splitIdentifier('max_retries'), ['max', 'retries']);
