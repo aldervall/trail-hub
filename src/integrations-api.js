@@ -8,6 +8,7 @@ import { readJsonBody, sendJson } from './http-utils.js';
 import { createGitHubClient, readState, signState, verifyWebhook } from './github.js';
 import { isProjectRepo, projectRepo, repoIdentity, setProjectRepo } from './memory.js';
 import { needsPerson, repoShortName } from './github-review.js';
+import { findingText } from './issue-template.js';
 import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
 import { decryptSecret } from './ai.js';
 import { CLIENT_OPTIONS, formatClientConfig, parseMcpConfig } from './mcp-config.js';
@@ -375,7 +376,10 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
       .filter((r) => !split || needsPerson(config.github, repoRows.get(r.repo), r) === (asked === 'person'));
     return sendJson(res, 200, {
       total: rows.length,
-      findings: rows.slice(0, 100).map(({ extra_json: extra, ...r }) => ({ ...r, reason: parseJson(extra, {}).reason || '' })),
+      findings: rows.slice(0, 100).map(({ extra_json, ...r }) => {
+        const extra = parseJson(extra_json, {});
+        return { ...r, body: findingText({ ...extra, body: r.body }), reason: extra.reason || '' };
+      }),
     });
   }
 

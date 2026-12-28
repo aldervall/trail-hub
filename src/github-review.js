@@ -24,6 +24,7 @@ import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
 import { changeSystem, checkSystem, fixSystem, learnSystem, readmeSystem, researchSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
 import { normalizeAiBrief, parseJson, serializeBrand } from './db.js';
+import { DETAIL_PROPS, SOURCES_PROP, cleanDetails, cleanSources, codeBlock, findingText, issueBody } from './issue-template.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
 import { README_PASS, assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, logoIn, missingFor, readSections, readTop, screenshotIn } from './readme.js';
@@ -86,7 +87,10 @@ const RESEARCH_SCHEMA = {
           body: { type: 'string' },
           path: { type: 'string' },
           confidence: { type: 'number', minimum: 0, maximum: 1 },
-          sources: { type: 'array', items: { type: 'string' } },
+          sources: SOURCES_PROP,
+          fix: DETAIL_PROPS.fix,
+          files: DETAIL_PROPS.files,
+          done_when: DETAIL_PROPS.done_when,
         },
         required: ['title', 'body', 'path', 'confidence', 'sources'],
       },
@@ -112,7 +116,8 @@ const FINDINGS_SCHEMA = {
           title: { type: 'string' },
           body: { type: 'string' },
           confidence: { type: 'number', minimum: 0, maximum: 1 },
-          sources: { type: 'array', items: { type: 'string' } },
+          sources: SOURCES_PROP,
+          ...DETAIL_PROPS,
         },
         required: ['path', 'severity', 'title', 'body', 'confidence'],
       },
@@ -289,6 +294,9 @@ export function commentableLines(patch) {
   return lines;
 }
 
+/** What a finding carries besides its own columns. */
+const findingExtra = ({ scope, sources, source_facts, example, expected, fix, files, done_when }) => ({ scope, sources, source_facts, example, expected, fix, files, done_when });
+
 function cleanFinding(raw, allowedPaths) {
   const path = String(raw?.path || '').replace(/^\/+/, '').trim();
   const severity = SEVERITIES.includes(raw?.severity) ? raw.severity : 'low';
@@ -299,8 +307,8 @@ function cleanFinding(raw, allowedPaths) {
   if (!title || !body || (allowedPaths && !allowedPaths.has(path))) return null;
   const kind = ['cleanup', 'improvement'].includes(raw?.kind) ? raw.kind : 'bug';
   const scope = raw?.scope === 'wide' ? 'wide' : 'local';
-  const sources = [...new Set((Array.isArray(raw?.sources) ? raw.sources : []).map((u) => String(u).trim()).filter(Boolean))].slice(0, 5);
-  return { path, line, severity, title, body, confidence, kind, scope, sources };
+  const { sources, facts } = cleanSources(raw?.sources);
+  return { path, line, severity, title, body, confidence, kind, scope, sources: sources.slice(0, 5), source_facts: facts, ...cleanDetails(raw) };
 }
 
 /** Semgrep hits as prompt lines for the model. */
@@ -482,7 +490,7 @@ export function createGitHubReviewer(
            (id, workspace_id, repo, kind, ref, path, line, severity, title, body, confidence, status, github_url, source_hash, extra_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, ws.id, repo, kind, ref, f.path || '', f.line ?? null, f.severity || 'low', f.title || '', f.body || '', f.confidence ?? null, status, url, hash, JSON.stringify({ scope: f.scope, sources: f.sources }), ts, ts);
+      .run(id, ws.id, repo, kind, ref, f.path || '', f.line ?? null, f.severity || 'low', f.title || '', f.body || '', f.confidence ?? null, status, url, hash, JSON.stringify(findingExtra(f)), ts, ts);
     return info.changes ? id : null;
   }
   const markFinding = (id, status, url = '') =>
@@ -610,7 +618,7 @@ export function createGitHubReviewer(
       .join('\n\n');
 
     let review;
-    const comments = inline.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**${f.severity.toUpperCase()}: ${f.title}**\n\n${f.body}` }));
+    const comments = inline.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**${f.severity.toUpperCase()}: ${f.title}**\n\n${findingText(f)}` }));
     try {
       review = await client.createPullReview(repoRow.installation_id, repo, number, { commitId: headSha, body, comments });
     } catch (err) {
@@ -647,7 +655,7 @@ export function createGitHubReviewer(
         }
         const title = bareTitle(f.title);
         if (openTitles.has(title)) continue;
-        await openIssue(ws, repoRow, id, f);
+        await openIssue(ws, repoRow, id, f, [ISSUE_LABEL], headSha);
         openTitles.add(title);
         opened += 1;
       }
@@ -688,21 +696,22 @@ export function createGitHubReviewer(
       .get(repo, since).c;
   }
 
-  async function openIssue(ws, repoRow, findingId, f, labels = [ISSUE_LABEL]) {
-    const cleanup = f.kind === 'cleanup';
-    const improvement = f.kind === 'improvement';
-    const body = [
-      HEADER,
-      `**${cleanup ? 'CLEANUP' : improvement ? 'IMPROVEMENT' : f.severity.toUpperCase()}** in \`${f.path}${f.line ? `:${f.line}` : ''}\``,
-      f.body,
-      f.sources?.length ? `**Sources**\n${f.sources.map((u) => `- ${u}`).join('\n')}` : '',
-      labels.includes(HUMAN_LABEL) ? '_This touches more than two files, so the AI leaves it to a person._' : '',
-      improvement
-        ? '_Found by Trail Hub after checking current docs and better ways on the web. Close this issue if it is wrong; the AI will not reopen it._'
-        : '_Found by the Trail Hub repository sweep. Close this issue if it is wrong; the AI will not reopen it._',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+  /** The file of a finding at one fixed commit, to quote and link its line. Best effort: the issue is opened without it too. */
+  async function codeAt(repoRow, f, sha) {
+    const repo = repoRow.full_name;
+    if (!f.line) return {};
+    try {
+      const commit = sha || (await client.getRef(repoRow.installation_id, repo, repoRow.default_branch || 'main'))?.object?.sha;
+      if (!commit) return {};
+      return { repo, sha: commit, fileText: (await client.getFile(repoRow.installation_id, repo, f.path, commit))?.text };
+    } catch {
+      return {};
+    }
+  }
+
+  /** `sha` is the commit the finding was made on, when that is not the default branch. */
+  async function openIssue(ws, repoRow, findingId, f, labels = [ISSUE_LABEL], sha = '') {
+    const body = issueBody(f, { header: HEADER, at: await codeAt(repoRow, f, sha), forPerson: labels.includes(HUMAN_LABEL) });
     let issue;
     try {
       issue = await client.createIssue(repoRow.installation_id, repoRow.full_name, { title: `${TITLE_TAG} ${f.title}`, body, labels });
@@ -721,12 +730,12 @@ export function createGitHubReviewer(
 
   /** Opens the issue for a saved finding, with the labels it would have got when it was found. */
   function openFinding(ws, repoRow, row) {
-    const { scope = '', sources = [] } = parseJson(row.extra_json, {});
+    const extra = parseJson(row.extra_json, {});
     const kind = row.kind === 'research' ? 'improvement' : row.kind;
     const labels = [ISSUE_LABEL];
     if (kind === 'improvement') labels.push(IMPROVEMENT_LABEL);
-    if (kind === 'cleanup') labels.push(CLEANUP_LABEL, ...(scope === 'wide' ? [HUMAN_LABEL] : []));
-    return openIssue(ws, repoRow, row.id, { ...row, kind, sources }, labels);
+    if (kind === 'cleanup') labels.push(CLEANUP_LABEL, ...(extra.scope === 'wide' ? [HUMAN_LABEL] : []));
+    return openIssue(ws, repoRow, row.id, { ...row, ...findingExtra(extra), verdict: extra.verdict, kind }, labels);
   }
 
   /**
@@ -877,7 +886,7 @@ export function createGitHubReviewer(
           const from = Math.max(1, Math.min(row.line || 1, lines.length) - RECHECK_WINDOW);
           const code = clipText(lines.slice(from - 1, from + 2 * RECHECK_WINDOW).map((l, n) => `${from + n}: ${l}`).join('\n'), Math.floor(FILE_BUDGET / rows.length));
           const sources = row.extra.sources?.length ? `\nSources: ${row.extra.sources.join(' ')}` : '';
-          return `Finding ${i + 1} (${row.kind === 'cleanup' ? 'cleanup' : row.kind === 'research' ? 'improvement' : 'bug'}, ${row.severity})${row.line ? ` at line ${row.line}` : ''}: ${row.title}\n${row.body}${sources}\nThe code now:\n${code}`;
+          return `Finding ${i + 1} (${row.kind === 'cleanup' ? 'cleanup' : row.kind === 'research' ? 'improvement' : 'bug'}, ${row.severity})${row.line ? ` at line ${row.line}` : ''}: ${row.title}\n${findingText({ ...row.extra, body: row.body })}${sources}\nThe code now:\n${code}`;
         })
         .join('\n\n');
       let checks = [];
@@ -1189,9 +1198,10 @@ export function createGitHubReviewer(
         const path = String(raw?.path || next).replace(/^\/+/, '').trim() || next;
         const confidence = Math.min(1, Math.max(0, Number(raw?.confidence) || 0));
         // Only links the web tools handed out this run: no invented sources.
-        const sources = [...new Set((Array.isArray(raw?.sources) ? raw.sources : []).map((u) => String(u).trim()))].filter((u) => tools.seenUrls.has(u)).slice(0, 5);
+        const cited = cleanSources(raw?.sources);
+        const sources = cited.sources.filter((u) => tools.seenUrls.has(u)).slice(0, 5);
         if (!title || !body || !sources.length) continue;
-        const f = { kind: 'improvement', title, body, path, line: null, severity: 'low', confidence, sources };
+        const f = { kind: 'improvement', title, body, path, line: null, severity: 'low', confidence, sources, source_facts: cited.facts, ...cleanDetails(raw) };
         const id = saveFinding(ws, repo, 'research', ref, f, sha('research', repo, title.toLowerCase()));
         if (!id) continue;
         result.found += 1;
@@ -1346,7 +1356,7 @@ export function createGitHubReviewer(
     const mcp = `${config.publicUrl}/mcp?workspace=${ws.slug}`;
     return [
       `Fix GitHub issue ${repoRow.full_name}#${issue.number}: ${issue.title}`,
-      String(issue.body || '').slice(0, 1500),
+      String(issue.body || '').slice(0, 3000),
       reason ? `The AI could not solve it: ${reason}` : '',
       files.length ? `Files involved: ${files.join(', ')}` : '',
       'Work like this:',
@@ -1614,7 +1624,7 @@ export function createGitHubReviewer(
         : [
             `${handoffMention(mention, owner)} I could not safely solve this issue: ${reason || 'no confident fix found'}.`,
             'Hand this to a coding AI (Claude Code / Antigravity CLI) with this prompt:',
-            `\`\`\`\n${clipText(handoffPrompt(ws, repoRow, issue, reason, files), 5000)}\n\`\`\``,
+            codeBlock(clipText(handoffPrompt(ws, repoRow, issue, reason, files), 7000)), // the issue quotes code itself
           ].join('\n\n');
       comment = await postComment(repoRow.installation_id, repo, number, body);
       if (!pr) {
