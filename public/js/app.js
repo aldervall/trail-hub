@@ -1,5 +1,5 @@
 import { esc } from './esc.js';
-import { MemoryGraphView } from './graph.js?v=20261228h';
+import { MemoryGraphView } from './graph.js?v=20261228i';
 import { retryDelay } from './retry.js?v=20261227a';
 import { renderSlideCanvas } from './slides-ui.js';
 import { closeMenu, icon, initPalette, runSafely, toggleMenu, togglePopover } from './menu.js';

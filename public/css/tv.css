@@ -11,10 +11,11 @@
 }
 
 /*
- * 1rem is the smallest comfortable text from a sofa: 12 px on a 960x540 TV page, 24 px on 1920x1080, the
- * same size on the wall. Everything on the live screen, canvas text included, is a multiple of it.
+ * 1rem is the usual text size: 10 px on a 960x540 TV page, 20 px on 1920x1080, the same size on the wall.
+ * It was a fifth larger until the first evening on the real TV, where it left too little room for the map.
+ * Everything on the live screen, canvas text included, is a multiple of it.
  */
-html { font-size: clamp(12px, min(1.25vw, 2.222vh), 40px); }
+html { font-size: clamp(10px, min(1.05vw, 1.867vh), 34px); }
 html.embed { font-size: clamp(12px, min(1vw, 1.8vh), 24px); }
 
 * { box-sizing: border-box; }
@@ -354,7 +355,7 @@ a:focus-visible {
   right: 0;
   bottom: 0;
   z-index: 9;
-  width: 34vw;
+  width: 30vw;
   /* TVs crop a few percent of the picture; the newest line is the last one here. */
   padding: 0.7rem 1.6vw max(22px, 4vh) 1.1rem;
   display: flex;

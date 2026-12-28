@@ -102,18 +102,18 @@ describe('TV helpers', () => {
   });
 
   it('gives today as counts, a dash when the hub has none', () => {
-    assert.deepEqual(todayItems({ today: { autoApplied: 1, reviewed: 0, issues: 2, fixes: 1, merges: 0 } }).map((t) => `${t.value} ${t.label}`), ['1 memory improved', '0 PRs reviewed', '2 issues opened', '1 fix', '0 merges']);
+    assert.deepEqual(todayItems({ today: { files: 41, autoApplied: 1, reviewed: 0, issues: 2, fixes: 1, merges: 0 } }).map((t) => `${t.value} ${t.label}`), ['41 files checked', '1 memory improved', '0 PRs reviewed', '2 issues opened', '1 fix', '0 merges']);
     assert.equal(todayItems(null)[0].value, null);
   });
 
   it('shows no counts of a day that is over', () => {
     const at = (iso) => Date.parse(iso);
-    const w = { today: { date: '2026-12-27', autoApplied: 7 } };
+    const w = { today: { date: '2026-12-27', files: 7 } };
     const value = (now, asked) => todayItems(w, at(now), at(asked))[0].value;
     assert.equal(value('2026-12-27T23:59:59Z', '2026-12-27T23:59:50Z'), 7);
     assert.equal(value('2026-12-28T00:00:01Z', '2026-12-27T23:59:50Z'), null); // not asked yet today
     assert.equal(value('2026-12-28T00:00:20Z', '2026-12-28T00:00:10Z'), 0); // asked today: the hub has counted nothing since
-    assert.equal(todayItems({ today: { date: '', autoApplied: 7 } }, at('2026-12-28T00:00:00Z'))[0].value, 7);
+    assert.equal(todayItems({ today: { date: '', files: 7 } }, at('2026-12-28T00:00:00Z'))[0].value, 7);
   });
 
   it('names each project state in words', () => {

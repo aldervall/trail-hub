@@ -281,7 +281,7 @@ export class MemoryGraphView {
     this.rightInset = nextRight;
     if (this.cellMode) {
       this.computeCells();
-      if (!this.focusedWs) this.fitToScreen();
+      this.fitToScreen();
     }
     this.markDirty();
   }
@@ -332,7 +332,7 @@ export class MemoryGraphView {
     this.applyPixelRatio();
     if (this.cellMode) {
       this.computeCells();
-      if (!this.focusedWs) this.fitToScreen();
+      this.fitToScreen();
     }
     this.markDirty();
   }
@@ -464,25 +464,9 @@ export class MemoryGraphView {
     const hot = this.clusters.size >= 4 && lead && this.now() - lead[1] < HOT_MS ? lead[0] : null;
     if (hot !== this.hotWs) {
       this.computeCells();
-      if (!this.focusedWs) this.fitToScreen();
+      this.fitToScreen();
     }
     this.markDirty();
-  }
-
-  focusCell(wsId) {
-    const cl = this.clusters.get(wsId);
-    if (!cl?.cell) return false;
-    const { x, y, w, h } = cl.cell;
-    const H = this.height - this.topInset;
-    const left = this.leftInset || 0;
-    const right = this.rightInset || 0;
-    const zoom = Math.max(0.6, Math.min(2.2, Math.min((this.width - left - right) / (w * 1.3), H / (h * 1.3))));
-    const cx = x + w / 2;
-    const cy = y + h / 2;
-    this.focusedWs = wsId;
-    this.targetCamera = { x: (left - right) / 2 - cx * zoom, y: this.topInset / 2 - cy * zoom, zoom };
-    this.markDirty();
-    return true;
   }
 
   /** Radius of a project's disc (the memory ring) in screen pixels. */
@@ -878,14 +862,9 @@ export class MemoryGraphView {
       this.livePackets.splice(0, this.livePackets.length - 110);
     }
 
-    // Auto-follow active trail on TV mode
-    if (this.autoFollow && this.cellMode && this.focusCell(event.workspace_id)) {
-      if (this.autoFollowResetTimer) clearTimeout(this.autoFollowResetTimer);
-      this.autoFollowResetTimer = setTimeout(() => {
-        this.focusedWs = null;
-        if (this.autoFollow) this.fitToScreen();
-      }, 9000);
-    } else if (this.autoFollow) {
+    // Follow the activity with the camera, except in the cell grid: there the busy project already has
+    // the big cell, and moving in on it would push the others off the screen.
+    if (this.autoFollow && !this.cellMode) {
       const focusIds = [...hitSet].filter((id) => !id.startsWith('ws:') && this.nodeMap.has(id));
       if (focusIds.length) {
         this.focusNodeSet(focusIds);
@@ -906,7 +885,6 @@ export class MemoryGraphView {
 
   fitToScreen() {
     if (this.cellMode) {
-      this.focusedWs = null;
       this.targetCamera = { x: 0, y: this.topInset / 2, zoom: 1 };
       this.markDirty();
       return;
