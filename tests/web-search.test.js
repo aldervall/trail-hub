@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { htmlToText, isPrivateAddress, readWebPage, webSearch } from '../src/web-search.js';
+import { createServer } from 'node:http';
+import { htmlToText, isPrivateAddress, pinnedFetch, readWebPage, webSearch } from '../src/web-search.js';
 import { projectTools } from '../src/tool-agent.js';
 
 const config = { web: { enabled: true, searchUrl: 'https://search.test', engines: 'duckduckgo,stackoverflow' } };
@@ -54,6 +55,27 @@ describe('web search for the local AI', () => {
     };
     await assert.rejects(readWebPage(config, 'https://example.com/go', { fetchImpl: redirecting, lookup: publicLookup }), /public/);
     assert.deepEqual(fetched, ['https://example.com/go'], 'the private hop is never fetched');
+  });
+
+  it('connects to the checked address without looking the name up again', async () => {
+    const server = createServer((req, res) => {
+      if (req.url === '/go') res.writeHead(302, { location: '/next' }).end();
+      else res.end(`host ${req.headers.host}`);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address();
+      const addresses = [{ address: '127.0.0.1', family: 4 }];
+      // .invalid never resolves, so this only works when the given address is used.
+      const page = await pinnedFetch(`http://rebind.invalid:${port}/`, {}, addresses);
+      assert.equal(page.status, 200);
+      assert.equal(await page.text(), `host rebind.invalid:${port}`);
+      const redirect = await pinnedFetch(`http://rebind.invalid:${port}/go`, {}, addresses);
+      assert.equal(redirect.status, 302);
+      assert.equal(redirect.headers.get('location'), '/next');
+    } finally {
+      server.close();
+    }
   });
 
   it('turns a page into plain text and keeps it short', async () => {
