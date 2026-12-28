@@ -39,7 +39,8 @@ export function isPrivateAddress(address) {
   }
   if (isIP(ip) === 6) {
     if (ip.includes('.')) return true; // embedded IPv4 (e.g. ::127.0.0.1): refuse
-    return ip === '::' || ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip) || ip.startsWith('ff') || ip.startsWith('64:ff9b') || ip.startsWith('2001:db8');
+    // Only 2000::/3 is public, so any spelling of loopback, private or IPv4-compatible is refused. 2001:db8 is for documentation.
+    return !/^[23][0-9a-f]{3}:/.test(ip) || /^2001:0?db8:/.test(ip);
   }
   return true; // not an IP at all: refuse
 }
