@@ -182,6 +182,22 @@ function tomlValue(raw) {
   return value;
 }
 
+/** Drop a trailing TOML comment while leaving # inside quotes alone. */
+function stripTomlComment(line) {
+  let quote = '';
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (escaped) escaped = false;
+    else if (quote) {
+      if (ch === '\\' && quote === '"') escaped = true;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '#') return line.slice(0, i);
+  }
+  return line;
+}
+
 /**
  * Minimal TOML reader for Codex's [mcp_servers.<name>] tables. Anything else
  * in the file is ignored, rather than pretending to support all of TOML.
@@ -190,8 +206,8 @@ function parseCodexToml(text) {
   const servers = new Map();
   let current = null;
   for (const line of String(text).split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
+    const trimmed = stripTomlComment(line).trim();
+    if (!trimmed) continue;
     const header = trimmed.match(/^\[mcp_servers\.(.+?)\]$/);
     if (header) {
       const parts = splitTopLevel(header[1], '.').map(tomlKey);
