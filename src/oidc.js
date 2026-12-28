@@ -9,6 +9,7 @@ import {
 } from 'node:crypto';
 import {
   SESSION_COOKIE,
+  authenticateRequest,
   createSession,
   createUserWithStarterWorkspace,
   hasAnyUsers,
@@ -16,7 +17,7 @@ import {
   parseCookies,
 } from './auth.js';
 import { nowIso } from './db.js';
-import { makeCookieHeader } from './http-utils.js';
+import { makeCookieHeader, sendJson } from './http-utils.js';
 
 const OIDC_STATE_COOKIE = 'trail_oidc_state';
 
@@ -226,19 +227,15 @@ export function createOidcHandler(db, config, fetchImpl = fetch) {
       return created.user;
     }
 
-    // 3. Link to existing user with matching username (if any)
-    const existing = db
-      .prepare('SELECT id, username, display_name, role FROM users WHERE username = ?')
-      .get(preferred);
-    if (existing) {
-      db.prepare(
-        'INSERT OR IGNORE INTO oidc_identities (issuer, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(issuer, sub, existing.id, email, nowIso());
-      if (hasAdminRole && existing.role !== 'admin') {
-        db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(existing.id);
-        existing.role = 'admin';
-      }
-      return existing;
+    // 3. The name is taken. A name proves nothing about who owns the account, so never
+    // link here: the owner connects the two while signed in (handleLink).
+    if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(preferred)) {
+      const provider = config.oidc.providerName;
+      throw new Error(
+        config.oidc.disableLocalLogin
+          ? `The username "${preferred}" already belongs to a Trail Hub account that is not connected to this ${provider} sign-in. Ask an admin for help.`
+          : `The username "${preferred}" already belongs to a Trail Hub account. If it is yours, sign in with its password and choose "Connect ${provider}" in the account menu. If not, ask an admin for help.`,
+      );
     }
 
     // 4. Auto-provision new team member
@@ -246,19 +243,12 @@ export function createOidcHandler(db, config, fetchImpl = fetch) {
       throw new Error(`No Trail Hub account exists for "${preferred}" and auto-provisioning is disabled`);
     }
 
-    let username = preferred;
-    let suffix = 2;
-    const checkUser = db.prepare('SELECT 1 FROM users WHERE username = ?');
-    while (checkUser.get(username)) {
-      username = `${preferred}-${suffix++}`;
-    }
-
     const userId = randomUUID();
     const role = hasAdminRole ? 'admin' : 'member';
     const ts = nowIso();
     db.prepare(
       'INSERT INTO users (id, username, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(userId, username, displayName, hashPassword(randomBytes(24).toString('hex')), role, ts);
+    ).run(userId, preferred, displayName, hashPassword(randomBytes(24).toString('hex')), role, ts);
 
     db.prepare(
       'INSERT INTO oidc_identities (issuer, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -272,46 +262,84 @@ export function createOidcHandler(db, config, fetchImpl = fetch) {
       ).run(defaultTeam.id, userId, role === 'admin' ? 'owner' : 'member', ts);
     }
 
-    return { id: userId, username, display_name: displayName, role };
+    return { id: userId, username: preferred, display_name: displayName, role };
+  }
+
+  /** Connects a sign-in to an account its owner is signed in to. */
+  function linkIdentity(claims, user) {
+    const sub = String(claims.sub || '').trim();
+    if (!sub) throw new Error('OIDC claims missing sub');
+    const owner = db.prepare('SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?').get(config.oidc.issuer, sub);
+    if (owner && owner.user_id !== user.id) {
+      throw new Error(`This ${config.oidc.providerName} sign-in is already connected to another Trail Hub account`);
+    }
+    if (owner) return;
+    db.prepare('INSERT INTO oidc_identities (issuer, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      config.oidc.issuer,
+      sub,
+      user.id,
+      String(claims.email || '').trim().toLowerCase(),
+      nowIso(),
+    );
+  }
+
+  /** Where to send the browser, and the signed cookie the callback checks. `linkUserId` marks a connect instead of a sign-in. */
+  async function startFlow({ linkUserId = '' } = {}) {
+    const doc = await getDiscovery();
+    const state = b64urlEncode(randomBytes(24));
+    const nonce = b64urlEncode(randomBytes(24));
+    const codeVerifier = b64urlEncode(randomBytes(32));
+    const codeChallenge = b64urlEncode(
+      createHash('sha256').update(codeVerifier).digest(),
+    );
+
+    const signedCookie = signStatePayload(config.sessionSecret, {
+      state,
+      nonce,
+      codeVerifier,
+      ...(linkUserId ? { linkUserId } : {}),
+      exp: Date.now() + 10 * 60_000,
+    });
+
+    const authUrl = new URL(doc.authorization_endpoint);
+    authUrl.searchParams.set('client_id', config.oidc.clientId);
+    authUrl.searchParams.set('redirect_uri', config.oidc.redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('scope', config.oidc.scopes);
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('nonce', nonce);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    // Let people see which provider account they connect, instead of silently using the current one.
+    if (linkUserId) authUrl.searchParams.set('prompt', 'select_account');
+
+    const cookieHeader = makeCookieHeader(OIDC_STATE_COOKIE, signedCookie, {
+      maxAge: 600,
+      secure: config.cookieSecure,
+      sameSite: 'Lax',
+    });
+    return { url: authUrl.toString(), cookie: cookieHeader };
   }
 
   return {
+    /** True when the user can already sign in through the provider. */
+    isLinked: (userId) => Boolean(db.prepare('SELECT 1 FROM oidc_identities WHERE issuer = ? AND user_id = ?').get(config.oidc.issuer, userId)),
+
+    /** Starts connecting the provider to the signed-in user. POST only: SameSite=Lax keeps other sites from starting it. */
+    async handleLink(res, auth) {
+      if (!config.oidc.enabled) return sendJson(res, 404, { error: 'OIDC is not configured' });
+      if (auth.authType !== 'session') return sendJson(res, 403, { error: 'Sign in to Trail Hub in the browser first' });
+      const { url, cookie } = await startFlow({ linkUserId: auth.user.id });
+      return sendJson(res, 200, { url }, { 'Set-Cookie': cookie });
+    },
+
     async handleLogin(req, res) {
       if (!config.oidc.enabled) {
         return redirect(res, '/?auth_error=OIDC+is+not+configured');
       }
       try {
-        const doc = await getDiscovery();
-        const state = b64urlEncode(randomBytes(24));
-        const nonce = b64urlEncode(randomBytes(24));
-        const codeVerifier = b64urlEncode(randomBytes(32));
-        const codeChallenge = b64urlEncode(
-          createHash('sha256').update(codeVerifier).digest(),
-        );
-
-        const signedCookie = signStatePayload(config.sessionSecret, {
-          state,
-          nonce,
-          codeVerifier,
-          exp: Date.now() + 10 * 60_000,
-        });
-
-        const authUrl = new URL(doc.authorization_endpoint);
-        authUrl.searchParams.set('client_id', config.oidc.clientId);
-        authUrl.searchParams.set('redirect_uri', config.oidc.redirectUri);
-        authUrl.searchParams.set('response_type', 'code');
-        authUrl.searchParams.set('scope', config.oidc.scopes);
-        authUrl.searchParams.set('state', state);
-        authUrl.searchParams.set('nonce', nonce);
-        authUrl.searchParams.set('code_challenge', codeChallenge);
-        authUrl.searchParams.set('code_challenge_method', 'S256');
-
-        const cookieHeader = makeCookieHeader(OIDC_STATE_COOKIE, signedCookie, {
-          maxAge: 600,
-          secure: config.cookieSecure,
-          sameSite: 'Lax',
-        });
-        return redirect(res, authUrl.toString(), [cookieHeader]);
+        const { url, cookie } = await startFlow();
+        return redirect(res, url, [cookie]);
       } catch (err) {
         return redirect(res, `/?auth_error=${encodeURIComponent(err.message || 'OIDC login failed')}`);
       }
@@ -411,6 +439,16 @@ export function createOidcHandler(db, config, fetchImpl = fetch) {
           } catch {
             /* proceed with verified id_token claims */
           }
+        }
+
+        if (saved.linkUserId) {
+          // Only for the person who started it, and still signed in to that account.
+          const auth = authenticateRequest(db, req, config);
+          if (auth?.authType !== 'session' || auth.user.id !== saved.linkUserId) {
+            throw new Error('Sign in to the account you want to connect, then try again');
+          }
+          linkIdentity(mergedClaims, auth.user);
+          return redirect(res, '/?oidc_connected=1', [clearStateCookie]);
         }
 
         const user = provisionOrFindUser(mergedClaims);

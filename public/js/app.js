@@ -111,6 +111,7 @@ async function boot() {
   }
 
   state.user = status.user;
+  state.oidc = status.oidc;
   $('authGate').hidden = true;
   $('appShell').hidden = false;
   $('accountBtn').innerHTML = `<i class="avatar">${esc(state.user.display_name.slice(0, 1).toUpperCase())}</i><span class="grow"><b>${esc(state.user.display_name)}</b><small>${esc(state.user.role)}</small></span>${icon('down')}`;
@@ -120,6 +121,16 @@ async function boot() {
   applyHashNavigation();
   await refreshActiveTab();
   connectLiveStream();
+  showConnectResult();
+}
+
+/** Says how connecting the SSO account went, after the provider sent the browser back. */
+function showConnectResult() {
+  const params = new URLSearchParams(window.location.search);
+  const error = params.get('auth_error');
+  if (!error && !params.has('oidc_connected')) return;
+  toast(error || `${state.oidc?.providerName || 'SSO'} connected. You can sign in with it from now on.`);
+  window.history.replaceState({}, '', window.location.pathname + window.location.hash);
 }
 
 function showAuthGate(isSetup, oidc = null) {
@@ -189,6 +200,11 @@ $('authForm').addEventListener('submit', async (e) => {
     errEl.hidden = false;
   }
 });
+
+async function connectSso() {
+  const { url } = await api('/api/v1/auth/oidc/link', { method: 'POST' });
+  window.location.assign(url);
+}
 
 async function signOut() {
   await api('/api/v1/auth/logout', { method: 'POST' });
@@ -374,6 +390,7 @@ const ACTIONS = {
   'project.new': { label: 'New project', icon: 'plus', run: openNewProjectModal },
   'project.repos': { label: 'Project repo', icon: 'repo', when: canManageProject, run: () => switchTab('integrations') },
   'project.delete': { label: 'Delete project', icon: 'trash', danger: true, when: canManageProject, run: () => openDeleteWorkspaceModal(state.activeWorkspace) },
+  'account.connect': { label: () => `Connect ${state.oidc?.providerName || 'SSO'}`, icon: 'link', when: () => Boolean(state.oidc?.canConnect), run: connectSso },
   'account.logout': { label: 'Sign out', icon: 'exit', run: signOut },
   'memory.new': { label: 'New memory', icon: 'plus', when: hasProject, run: () => openMemoryModal() },
   'memory.suggest': {

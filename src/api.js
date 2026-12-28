@@ -195,6 +195,8 @@ export async function handleApiRequest(
           enabled: Boolean(config.oidc?.enabled),
           providerName: config.oidc?.providerName || 'SSO',
           loginUrl: '/api/v1/auth/oidc/login',
+          // Only for a signed-in browser: whether this account can be connected to the provider.
+          canConnect: Boolean(config.oidc?.enabled && oidcHandler && auth?.authType === 'session' && !oidcHandler.isLinked(auth.user.id)),
           redirectUri: config.oidc?.redirectUri || '',
           disableLocalLogin: Boolean(config.oidc?.disableLocalLogin),
         },
@@ -332,6 +334,10 @@ export async function handleApiRequest(
       return sendJson(res, 401, { error: 'Authentication required' });
     }
     const { user } = auth;
+
+    if (path === '/api/v1/auth/oidc/link' && method === 'POST' && oidcHandler) {
+      return await oidcHandler.handleLink(res, auth);
+    }
 
     const tvApproveMatch = path.match(/^\/api\/v1\/tv\/pair\/([^/]+)\/approve$/);
     if (tvApproveMatch && method === 'POST') {

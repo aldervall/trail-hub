@@ -12,6 +12,6 @@ export const PAGES = [
 ];
 
 export const PROJECT_MENU = ['project.new', 'project.repos', 'divider', 'project.delete'];
-export const ACCOUNT_MENU = ['tv.pair', 'divider', 'account.logout'];
+export const ACCOUNT_MENU = ['tv.pair', 'account.connect', 'divider', 'account.logout'];
 
 export const pageById = (id) => PAGES.find((p) => p.id === id);
