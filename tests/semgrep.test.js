@@ -33,6 +33,15 @@ describe('semgrep pre-scan', () => {
     assert.deepEqual(parseSemgrep('not json'), []);
   });
 
+  it('maps current and older severity names', () => {
+    const severityOf = (severity) => parseSemgrep(JSON.stringify({
+      results: [{ check_id: 'x', path: 'a.js', start: { line: 1 }, extra: { severity } }],
+    }))[0].severity;
+    for (const s of ['CRITICAL', 'HIGH', 'ERROR', 'critical']) assert.equal(severityOf(s), 'high', s);
+    for (const s of ['MEDIUM', 'WARNING']) assert.equal(severityOf(s), 'medium', s);
+    for (const s of ['LOW', 'INFO', 'OTHER', undefined]) assert.equal(severityOf(s), 'low', String(s));
+  });
+
   it('scans files and returns findings', async () => {
     const sg = createSemgrep({ semgrep: { enabled: true } }, { spawnImpl: fakeSpawn(RESULT) });
     const r = await sg.scan([{ path: 'src/parse.js', text: 'eval(x)' }, { path: '../escape.js', text: 'x' }]);
