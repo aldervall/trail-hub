@@ -185,3 +185,11 @@ test('a model call reported before the graph has loaded still makes its project 
   assert.ok(Date.now() - view.activity.get('b') < 5000);
   assert.equal(view.activity.has('a'), false);
 });
+
+test('with all projects shown, following the activity never moves a project off the screen', () => {
+  const view = tvView();
+  view.setAutoFollow(true);
+  const whole = { ...view.targetCamera };
+  view.triggerLiveEvent({ workspace_id: 'b', tool: 'ai_tool', node_ids: ['ws:b', 'mem:b'] });
+  assert.deepEqual(view.targetCamera, whole);
+});

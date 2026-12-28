@@ -441,6 +441,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
     assert.equal(issues.length, before + 1);
     const sweepIssue = issues[issues.length - 1];
     assert.equal(sweepIssue.title, '[Trail AI] SQL built from user input');
+    const checked = app.db.prepare("SELECT COUNT(*) AS n FROM memory_events WHERE tool = 'ai_github_scan'").get().n;
+    assert.ok(checked > 0);
+    assert.equal(app.improvements.status().today.files, checked);
     assert.deepEqual(sweepIssue.labels, ['trail-local-ai']);
     const finding = app.db.prepare("SELECT status, github_url, path FROM github_findings WHERE kind = 'sweep'").get();
     assert.deepEqual({ ...finding }, { status: 'posted', github_url: 'https://github.test/acme/widget/issues/2', path: 'src/db.js' });

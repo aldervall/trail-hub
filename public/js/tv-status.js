@@ -243,6 +243,7 @@ export function todayItems(worker, now = Date.now(), statusAt = now) {
     return { value: n, label: n === 1 ? one : many };
   };
   return [
+    item('files', 'file checked', 'files checked'),
     item('autoApplied', 'memory improved', 'memories improved'),
     item('reviewed', 'PR reviewed', 'PRs reviewed'),
     item('issues', 'issue opened', 'issues opened'),

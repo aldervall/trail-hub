@@ -646,7 +646,7 @@ const AUTO_TOOL = { sharpen: 'ai_sharpen', merge: 'ai_merge', stale: 'ai_stale' 
 const RECENT_KEPT = 60; // for the whole hub; each viewer sees the newest of their own projects
 const STALL_MARGIN_MS = 2 * 60_000;
 const today = () => new Date().toISOString().slice(0, 10);
-const emptyDay = () => ({ date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, merges: 0, toolCalls: 0, deduped: 0 });
+const emptyDay = () => ({ date: today(), embedded: 0, links: 0, autoApplied: 0, suggested: 0, inspected: 0, reviewed: 0, issues: 0, fixes: 0, merges: 0, files: 0, toolCalls: 0, deduped: 0 });
 const memNodes = (ws, ids = []) => [`ws:${ws.id}`, ...ids.filter(Boolean).map((id) => `mem:${id}`)];
 const errorText = (err) => String(err?.message || err);
 const isOff = (err) => err instanceof LocalAiOffError || err?.name === 'LocalAiOffError';

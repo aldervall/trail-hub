@@ -1410,6 +1410,7 @@ export function createGitHubReviewer(
         passed(path);
         continue;
       }
+      count('files', 1);
       for (const raw of (output?.findings || []).slice(0, 3)) {
         const f = cleanFinding({ ...raw, path }, null);
         if (!f) continue;
