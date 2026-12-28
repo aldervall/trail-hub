@@ -103,6 +103,20 @@ describe('combining the AI\'s own PRs', () => {
     assert.deepEqual(gh.merges, []);
   });
 
+  it('merges a finished combined PR before taking in newer fixes, so a steady stream cannot hold it back', async () => {
+    add(1);
+    add(2);
+    await pass();
+    add(4);
+    add(5);
+    await pass();
+    assert.deepEqual(gh.merges, [50]);
+    assert.equal(gh.pulls.get(50).title, '[Trail AI] 2 fixes: #1, #2');
+    assert.deepEqual([rows().f1, rows().f4, rows().f5], [['merged', 50], ['posted', 4], ['posted', 5]]);
+    await pass();
+    assert.deepEqual(rows().f5, ['posted', 51], 'the newer ones make the next combined PR');
+  });
+
   it('leaves PRs that conflict on their own, and does not keep trying', async () => {
     db.prepare('UPDATE github_repos SET auto_merge = 0').run();
     add(1);

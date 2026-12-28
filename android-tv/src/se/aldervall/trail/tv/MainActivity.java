@@ -56,7 +56,18 @@ public class MainActivity extends Activity {
     private final Runnable retry = new Runnable() {
         @Override
         public void run() {
-            web.loadUrl(entry.toString());
+            load();
+        }
+    };
+
+    private final LoadWatch watch = new LoadWatch();
+    private final Runnable hung = new Runnable() {
+        @Override
+        public void run() {
+            int attempt = watch.hung();
+            web.stopLoading();
+            load();
+            status.setText(getString(R.string.slow, attempt));
         }
     };
 
@@ -86,7 +97,12 @@ public class MainActivity extends Activity {
             cookies.setAcceptThirdPartyCookies(web, true);
         }
 
-        web.setWebChromeClient(new WebChromeClient());
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int percent) {
+                if (watch.progressed(percent)) restartWatch();
+            }
+        });
         web.setWebViewClient(new LiveMapOnlyClient());
         root.addView(web, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -132,7 +148,19 @@ public class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+        load();
+    }
+
+    /** Loads the TV page, and starts over when the load hangs without an error. */
+    private void load() {
+        watch.begin();
+        restartWatch();
         web.loadUrl(entry.toString());
+    }
+
+    private void restartWatch() {
+        handler.removeCallbacks(hung);
+        if (watch.isWaiting()) handler.postDelayed(hung, watch.waitMs());
     }
 
     private int dp(int value) {
@@ -164,6 +192,8 @@ public class MainActivity extends Activity {
 
     private void showOffline() {
         pageFailed = true;
+        watch.stop();
+        handler.removeCallbacks(hung);
         status.setText(R.string.offline);
         status.setTextColor(SPLASH_SKY);
         overlay.setVisibility(View.VISIBLE);
@@ -186,6 +216,7 @@ public class MainActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             pageFailed = false;
+            watch.pageStarted();
             status.setText(R.string.connecting);
             status.setTextColor(SPLASH_MUTED);
         }
@@ -195,7 +226,8 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 CookieManager.getInstance().flush();
             }
-            if (!pageFailed) {
+            if (!pageFailed && watch.pageFinished()) {
+                handler.removeCallbacks(hung);
                 overlay.setVisibility(View.GONE);
             }
         }
@@ -260,6 +292,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         web.onResume();
+        restartWatch();
     }
 
     @Override
@@ -267,6 +300,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             CookieManager.getInstance().flush();
         }
+        handler.removeCallbacks(hung); // the load stands still while another app is shown
         web.onPause();
         super.onPause();
     }
@@ -274,6 +308,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(retry);
+        handler.removeCallbacks(hung);
         if (web != null) {
             web.destroy();
         }

@@ -2138,7 +2138,8 @@ export function createGitHubReviewer(
   /**
    * Looks after the open fix PRs this AI opened: keeps their version current, and
    * combines the ready ones (CI green or none, nothing serious in its own review) into one PR.
-   * With auto-merge on it squash-merges a ready PR, and one it cannot merge gets one
+   * With auto-merge on it squash-merges a ready PR (a combined one before it takes in more
+   * fixes), and one it cannot merge gets one
    * comment and is left to a person. Only PRs recorded as its own fixes and on its own
    * branch; never a PR a person opened.
    */
@@ -2224,7 +2225,9 @@ export function createGitHubReviewer(
       }
     }
 
-    if (ready.length > 1) {
+    // A combined PR that is ready goes in first: adding to it would start its CI and review over, again and again.
+    const bundle = autoMerge ? ready.find((r) => !r.noCi && r.pr.head.ref.startsWith(COMBINED_PREFIX)) : null;
+    if (ready.length > 1 && !bundle) {
       try {
         // The combined PR is a new commit, so its own CI and review come first.
         if (await combinePulls(ws, repoRow, ready)) {
@@ -2238,7 +2241,7 @@ export function createGitHubReviewer(
     }
     // Several left here conflict with each other: merge one, and check the rest against it next pass.
     for (const item of ready.filter((r) => r.noCi)) await item.leave('needs_merge', 'this repository has no CI checks, and I only merge once checks pass.');
-    for (const { number, pr, rows } of autoMerge ? ready.filter((r) => !r.noCi).slice(0, 1) : []) {
+    for (const { number, pr, rows } of autoMerge ? [bundle || ready.find((r) => !r.noCi)].filter(Boolean) : []) {
       try {
         await client.mergePull(repoRow.installation_id, repo, number, { sha: pr.head.sha, title: `${pr.title} (#${number})`.slice(0, 200) });
         mark(rows, 'merged');

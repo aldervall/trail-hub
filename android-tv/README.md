@@ -6,7 +6,7 @@ A lightweight, fullscreen Android TV app that shows **only the live Trail Hub me
 - Zero-typing TV pairing: on first launch, displays a 6-character code (e.g. `K7M-4P2`). Click **Pair TV** on your computer at `https://trail.aldervall.se` to sign the TV in permanently (30-day session cookie).
 - Simple **Project dropdown** in the top bar (`All Projects (Live)` or any individual project) — press **Menu/Info** on the TV remote to jump straight to the dropdown.
 - Locked strictly to `/tv`: refuses navigation to other pages.
-- Auto-retries every 5 seconds if the server or Wi-Fi drops.
+- Auto-retries every 5 seconds if the server or Wi-Fi drops, and starts over when loading hangs for 15 seconds (then 30, then 60).
 - Press **Back** twice to exit.
 
 ## Install on your TV
