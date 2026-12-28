@@ -102,6 +102,8 @@ const LINK_RES = [
   /(!?\[(?:[^\[\]]|\[[^\]]*\]\([^)]*\))*\]\()([^)\s]+)((?:\s+"[^"]*")?\))/g,
   /(^\s*\[[^\]]+\]:\s+)(\S+)()/gm,
   /(\s(?:href|src|srcset)=")([^"\s]+)(")/g,
+  // The end of a label with `code` in it: outsideCode cuts the text there. No m flag, so only at the start of a piece.
+  /^([^\[\]]*\]\()([^)\s]+)((?:\s+"[^"]*")?\))/g,
 ];
 /** Rewrites every link target outside code. */
 export const mapLinks = (md, fn) =>
