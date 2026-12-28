@@ -8,7 +8,7 @@ import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/server.js';
 import { createGitHubReviewer } from '../src/github-review.js';
 import { rankProject } from '../src/ai-priority.js';
-import { assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, lostFacts, missingFor, unbackedFacts } from '../src/readme.js';
+import { assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, linksOf, lostFacts, mapLinks, missingFor, unbackedFacts } from '../src/readme.js';
 
 const OLD = `# widget
 
@@ -70,6 +70,21 @@ describe('README rules', () => {
     assert.deepEqual(brokenLinks(readme, all), []);
     assert.deepEqual(brokenLinks(doc.content, all, doc.path), []);
     assert.match(readme, /prefers-color-scheme: dark/);
+  });
+
+  it('finds a link with inline code in its label', () => {
+    assert.deepEqual(linksOf('See [`a.js`](src/a.js)'), ['src/a.js']);
+    assert.deepEqual(linksOf('See [`a` and `b`](src/a.js "Title") or [c](src/c.js)').sort(), ['src/a.js', 'src/c.js']);
+  });
+
+  it('rewrites a link with inline code in its label once, and leaves code alone', () => {
+    const md = 'See [the `a` file](src/a.js) and `[x](y)`.';
+    assert.equal(mapLinks(md, (url) => `../${url}`), 'See [the `a` file](../src/a.js) and `[x](y)`.');
+  });
+
+  it('reports a missing file linked with a code label', () => {
+    assert.deepEqual(brokenLinks('See [`src/gone.js`](src/gone.js)', []), ['src/gone.js']);
+    assert.deepEqual(brokenLinks('See [`src/index.js`](src/index.js)', PATHS), []);
   });
 
   it('keeps a section the plan forgot, before the license', () => {
