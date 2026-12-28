@@ -185,7 +185,7 @@ export function createGitHubClient(github, { fetchImpl = fetch } = {}) {
       as(installationId, 'PUT', `${repoPath(fullName)}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
         body: {
           message,
-          content: Buffer.from(String(content), 'utf8').toString('base64'),
+          content: (Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8')).toString('base64'),
           branch,
           ...(sha ? { sha } : {}),
         },

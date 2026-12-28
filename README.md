@@ -311,6 +311,14 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   ones join the waiting findings above; the others are set aside with the reason (filter
   **Set aside by AI**, where you can still open an issue). Only high-severity findings the
   AI cannot settle show under **Needs you**.
+- **Improving the README.** The per-repo **Improve README** switch (off by default), or
+  **Improve README now**. The hub scores the README against a fixed checklist: title, short
+  description, picture, badges, quick start, length, working links and more. At 85 of 100 or
+  above it is left alone. Otherwise the AI plans the sections and the hub builds the new
+  version: a banner or logo, badges and links at the top, long reference text moved word for
+  word to `docs/`. A text that drops a fact, or states one the repo does not back up, is not
+  used. It opens one pull request, which only a person merges. The next look is after 30
+  days, or 90 if you close the pull request.
 - **Fixing its own issues.** Open issues labelled `trail-local-ai` are attempted
   on each pass (per-repo **Auto-fix AI issues** toggle in the tab). The local AI
   reads the affected files and memories; if it is confident it writes complete

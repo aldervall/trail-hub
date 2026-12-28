@@ -692,7 +692,7 @@ function renderGitHub(base, gh) {
           (r) => `<div class="int-row">
             <div class="int-row-head"><b>${esc(r.full_name)}</b><span class="muted xs">${esc(r.default_branch)}${r.last_sweep_at ? ` · swept ${esc(new Date(r.last_sweep_at).toLocaleString())}` : ''}</span></div>
             <div class="int-flags">
-              ${['enabled', 'review_prs', 'sweep', 'auto_fix', 'auto_merge', 'bump_version']
+              ${['enabled', 'review_prs', 'sweep', 'auto_fix', 'auto_merge', 'bump_version', 'improve_readme']
                 .map(
                   (key) => `<label class="toggle-chip"><input type="checkbox" data-repo="${esc(r.full_name)}" data-flag="${key}" ${r[key] ? 'checked' : ''} ${gh.can_manage ? '' : 'disabled'} />${
                     {
@@ -702,15 +702,33 @@ function renderGitHub(base, gh) {
                       auto_fix: 'Solve issues (opens PR)',
                       auto_merge: 'Merge its own PRs when CI passes',
                       bump_version: 'Raise the version in its PRs',
+                      improve_readme: 'Improve README (opens PR, you merge)',
                     }[key]
                   }</label>`,
                 )
                 .join('')}
             </div>
+            <div class="row gap-xs wrap">
+              <button class="btn ghost xs" data-readme="${esc(r.full_name)}" ${gh.can_manage && r.enabled && !r.readme?.requested ? '' : 'disabled'}>Improve README now</button>
+              <span class="muted xs">${readmeText(r.readme)}</span>
+            </div>
           </div>`,
         )
         .join('');
   }
+  reposEl.querySelectorAll('[data-readme]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const { started } = await api(`${base}/github/readme`, { method: 'POST', body: { full_name: btn.dataset.readme } });
+        toast(started ? 'AI starts on the README when its current task is done' : 'Saved. It starts when AI work on GitHub is switched on');
+        await loadIntegrationsTab();
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message);
+      }
+    });
+  });
   const picker = $('ghProjectRepo');
   if (picker) {
     api(`${base}/github/available`)
@@ -768,6 +786,15 @@ function renderGitHub(base, gh) {
     toast(`GitHub disconnected from ${projectName()}`);
     await loadIntegrationsTab();
   });
+}
+
+/** "README 62/100 · pull request opened", with a link to the PR. */
+function readmeText(state = {}) {
+  if (state.requested) return 'README is next in line';
+  if (!state.checkedAt) return '';
+  const score = Number.isFinite(state.score) ? `README ${state.score}/100` : 'README';
+  const link = /^https:\/\//.test(state.url || '') ? ` · <a href="${esc(state.url)}" target="_blank" rel="noopener">pull request</a>` : '';
+  return `${esc(score)} · ${esc(state.note || 'checked')} · ${esc(new Date(state.checkedAt).toLocaleDateString())}${link}`;
 }
 
 async function loadFindings(base) {

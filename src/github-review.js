@@ -12,6 +12,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { basename, extname, join } from 'node:path';
 import { checkDiffAgainstMemories } from './memory-guard.js';
 import { findNearDuplicate, rankLearningsSemantic } from './embeddings.js';
 import { createLearning, ensureRepoOnWorkspace, listLearnings, repoNodeIdFor } from './memory.js';
@@ -20,10 +22,11 @@ import { TASK, taskLabel } from './ai-intent.js';
 import { fixLimit } from './ai-priority.js';
 import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
-import { changeSystem, checkSystem, fixSystem, learnSystem, researchSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
-import { normalizeAiBrief, parseJson } from './db.js';
+import { changeSystem, checkSystem, fixSystem, learnSystem, readmeSystem, researchSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
+import { normalizeAiBrief, parseJson, serializeBrand } from './db.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
+import { README_PASS, assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, logoIn, missingFor, readSections, readTop, screenshotIn } from './readme.js';
 import { planVersionBumps } from './version-bump.js';
 
 const SEVERITIES = ['low', 'medium', 'high'];
@@ -109,6 +112,37 @@ const FINDINGS_SCHEMA = {
     },
   },
   required: ['summary', 'findings'],
+};
+
+const README_AGAIN_MS = 30 * 86_400_000;
+const README_CLOSED_MS = 90 * 86_400_000; // a closed PR means no: stay away
+const README_RETRY_MS = 86_400_000;
+const README_MAX_CHARS = 60_000;
+const README_ASSETS = '.github/assets';
+// What the model gets to see, and what its text is checked against.
+const README_FACT_FILES = /^(package\.json|pyproject\.toml|requirements\.txt|go\.mod|Cargo\.toml|Makefile|Dockerfile|(docker-)?compose\.ya?ml|\.env\.example|setup\.sh|start\.sh|CONTRIBUTING\.md|AGENTS\.md)$/;
+
+const README_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string' },
+    description: { type: 'string' },
+    sections: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['keep', 'rewrite', 'move', 'new'] },
+          source_ids: { type: 'array', items: { type: 'integer' } },
+          title: { type: 'string' },
+          content: { type: 'string' },
+          doc: { type: 'string' },
+        },
+        required: ['action', 'source_ids', 'title'],
+      },
+    },
+  },
+  required: ['summary', 'description', 'sections'],
 };
 
 const CHECK_SCHEMA = {
@@ -885,6 +919,208 @@ export function createGitHubReviewer(
       });
     }
     return result;
+  }
+
+  const readmeState = (repoRow) =>
+    parseJson(db.prepare('SELECT readme_json FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(repoRow.workspace_id, repoRow.full_name)?.readme_json, {});
+  const saveReadmeState = (repoRow, patch) =>
+    db
+      .prepare('UPDATE github_repos SET readme_json = ? WHERE workspace_id = ? AND full_name = ?')
+      .run(JSON.stringify({ ...readmeState(repoRow), ...patch }), repoRow.workspace_id, repoRow.full_name);
+  const openReadmePull = (repoRow) =>
+    db.prepare("SELECT * FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'readme' AND status = 'posted' ORDER BY created_at DESC").get(repoRow.workspace_id, repoRow.full_name);
+
+  /** Whether the README is up for a look: the switch is on or somebody pressed the button, and no PR is open. */
+  function readmeSignal(repoRow) {
+    const state = readmeState(repoRow);
+    const open = Boolean(openReadmePull(repoRow));
+    const requested = Boolean(state.requested) && !open;
+    return { enabled: Boolean(repoRow.improve_readme) || requested, requested, due: Boolean(repoRow.improve_readme) && !open && !(Date.parse(state.nextAt) > Date.now()) };
+  }
+
+  /** Notices that a person merged or closed the README PR. */
+  async function followReadmePull(repoRow) {
+    const row = openReadmePull(repoRow);
+    const number = Number(String(row?.github_url).match(/\/pull\/(\d+)/)?.[1]);
+    if (!number) return;
+    const pr = await client.getPull(repoRow.installation_id, repoRow.full_name, number);
+    if (!pr || (pr.state === 'open' && !pr.merged)) return;
+    markFinding(row.id, pr.merged ? 'merged' : 'closed', row.github_url);
+    saveReadmeState(
+      repoRow,
+      pr.merged
+        ? { score: parseJson(row.extra_json, {}).after, note: 'merged', nextAt: new Date(Date.now() + README_AGAIN_MS).toISOString() }
+        : { note: 'closed', nextAt: new Date(Date.now() + README_CLOSED_MS).toISOString() },
+    );
+  }
+
+  /** The picture for the top: one the repo has, else the project's logo, else a banner made from its colours. */
+  function readmePicture(brand, paths, { title }) {
+    const own = logoIn(paths);
+    if (own) return { picture: own, banner: false, files: [] };
+    const upload = String(brand.logo_url || '').match(/^\/uploads\/([\w.-]+)$/)?.[1];
+    if (upload && config.uploadsDir && ['.svg', '.png', '.jpg', '.jpeg', '.webp'].includes(extname(upload).toLowerCase())) {
+      try {
+        const content = readFileSync(join(config.uploadsDir, basename(upload)));
+        const svg = extname(upload).toLowerCase() === '.svg';
+        if (content.length < 500_000 && !(svg && /<script|<foreignObject|\son\w+\s*=/i.test(content.toString('utf8')))) {
+          const path = `${README_ASSETS}/logo${extname(upload).toLowerCase()}`;
+          return { picture: { light: path, dark: path }, banner: false, files: paths.includes(path) ? [] : [{ path, content }] };
+        }
+      } catch {
+        /* the upload is gone: make a banner */
+      }
+    }
+    const files = [true, false].map((dark) => ({ path: `${README_ASSETS}/banner-${dark ? 'dark' : 'light'}.svg`, content: bannerSvg({ title, colors: brand.colors, dark }) }));
+    return { picture: { dark: files[0].path, light: files[1].path }, banner: true, files };
+  }
+
+  /**
+   * One README: score it, and when it falls short open a PR with a better one. A person always
+   * merges it. The model plans the sections; src/readme.js puts it together and refuses anything
+   * that drops a fact or states one the repo does not back up.
+   */
+  async function improveReadme(ws, repoRow) {
+    const repo = repoRow.full_name;
+    const inst = repoRow.installation_id;
+    const base = repoRow.default_branch || 'main';
+    if (openReadmePull(repoRow)) return { skipped: 'a README pull request is already open' };
+    const done = (note, patch = {}, wait = README_AGAIN_MS) => {
+      saveReadmeState(repoRow, { requested: false, checkedAt: new Date().toISOString(), nextAt: new Date(Date.now() + wait).toISOString(), note, ...patch });
+      publish(ws, 'ai_github_readme', `README of ${repo}: ${note}`, { nodeIds: memNodes(ws, repo), meta: { repo, path: 'README.md', note, score: patch.score, after: patch.after, url: patch.url || '' } });
+      return { note, ...patch };
+    };
+
+    const baseSha = (await client.getRef(inst, repo, base))?.object?.sha;
+    if (!baseSha) throw new Error(`could not read ref ${base}`);
+    const paths = ((await client.getTree(inst, repo, baseSha)) || []).map((t) => t.path);
+    if (!paths.length) return done('the repo is empty');
+    if (paths.some((p) => /^\.github\/readme\.md$/i.test(p))) return done('the README GitHub shows is in .github/, which I do not change');
+    const path = paths.find((p) => /^readme\.md$/i.test(p)) || 'README.md';
+    const file = paths.includes(path) ? await client.getFile(inst, repo, path, baseSha) : null;
+    if (paths.includes(path) && !file?.text) throw new Error(`could not read ${path}`);
+    const original = (file?.text || '').replace(/\r\n/g, '\n');
+    const before = assessReadme(original, { paths });
+    if (before.score >= README_PASS) return done('already good', { score: before.score, url: '' });
+    if (original.length > README_MAX_CHARS) return done('the README is too long for me', { score: before.score });
+
+    const meta = (await client.getRepo(inst, repo).catch(() => null)) || {};
+    const brand = serializeBrand(db.prepare('SELECT * FROM brands WHERE workspace_id = ?').get(ws.id), ws.id);
+    const facts = (await Promise.all(paths.filter((p) => README_FACT_FILES.test(p)).map((p) => client.getFile(inst, repo, p, baseSha).catch(() => null)))).filter((f) => f?.text);
+    const corpus = facts.map((f) => f.text);
+    const tools = fixTools(ws, repoRow, baseSha);
+    const reader = tools.find((t) => t.name === 'read_repo_file');
+    if (reader) {
+      const run = reader.run;
+      reader.run = async (args) => {
+        const text = await run(args);
+        corpus.push(String(text)); // what it read may be used
+        return text;
+      };
+    }
+    const sections = readSections(original);
+    const top = readTop(sections[0]);
+    let output;
+    let provider;
+    try {
+      ({ output, provider } = await runToolAgent({
+        db,
+        config,
+        workspace: ws,
+        fetchImpl,
+        schema: README_SCHEMA,
+        task: taskLabel(TASK.readme, repo),
+        llmContext: { repo, path },
+        tools,
+        onToolCall: onTool(ws, repo, TASK.readme),
+        maxSteps: 5,
+        timeoutMs: 480_000,
+        system: readmeSystem({ project: ws.name, repo, brief: briefFor(ws, repoRow), voice: brand.voice.map((v) => v.trait).filter(Boolean).slice(0, 3).join('; ') }),
+        prompt: [
+          meta.description ? `Description on GitHub: ${meta.description}` : '',
+          `The checklist says it lacks: ${before.checks.filter((c) => !c.ok).map((c) => c.label).join('; ')}. It has ${before.lines} lines.`,
+          `Files:\n${clipText(paths.filter((p) => p.split('/').length <= 2 || /^docs\//.test(p)).join('\n'), 4000)}`,
+          ...facts.map((f) => `${f.path}:\n${clipText(f.text, 2500)}`),
+          `The README now:\n\n${sections.map((s) => `=== Section ${s.id}${s.title ? `: ${s.title}` : ' (top)'} (${s.text.split('\n').length} lines) ===\n${s.id === 0 && !top.custom ? top.body : s.text}`).join('\n\n')}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      }));
+    } catch (err) {
+      // The model or gateway is out: the request stays, and the next pass tries again.
+      if (err?.name === 'LocalAiOffError' || /All local chat endpoints failed|No AI endpoint/.test(String(err?.message))) throw err;
+      done('the AI gave no usable answer; it tries again tomorrow', { score: before.score }, README_RETRY_MS);
+      throw err;
+    }
+
+    let scripts = [];
+    try {
+      scripts = Object.keys(JSON.parse(facts.find((f) => f.path === 'package.json')?.text || '{}').scripts || {});
+    } catch {
+      /* no scripts then */
+    }
+    const parts = { repo, paths, corpus: corpus.join('\n'), scripts, badges: badgesFor({ repo, paths, branch: base, accent: brand.colors.find((c) => c.role === 'accent')?.hex }), shot: screenshotIn(paths) };
+    const draft = composeReadme(original, output, parts); // settles the title and the description
+    const look = draft.custom ? { picture: null, banner: false, files: [] } : readmePicture(brand, paths, draft);
+    const result = composeReadme(original, output, { ...parts, picture: look.picture, banner: look.banner });
+    const all = [...paths, ...look.files.map((f) => f.path), ...result.files.map((f) => f.path), path];
+    const after = assessReadme(result.readme, { paths: all });
+    const newlyBroken = [
+      ...after.broken.filter((u) => !before.broken.includes(u)),
+      ...result.files.flatMap((f) => brokenLinks(f.content, all, f.path).filter((u) => !before.broken.some((b) => u.endsWith(b.replace(/^\.?\//, ''))))),
+    ];
+    if (newlyBroken.length) return done(`my version had broken links (${newlyBroken.slice(0, 3).join(', ')}); it tries again tomorrow`, { score: before.score }, README_RETRY_MS);
+    if (after.score <= before.score) return done('I could not make it better', { score: before.score });
+
+    const missing = missingFor({ paths, md: original, isPrivate: meta.private !== false, hasDescription: !('description' in meta) || Boolean(meta.description), description: result.description });
+    const files = [{ path, content: result.readme, sha: file?.sha }, ...result.files, ...look.files];
+    const version = await versionBumps(repoRow, { changed: files.map((f) => f.path), ref: baseSha, base: baseSha });
+    const old = original.split('\n');
+    const guard = checkDiffAgainstMemories({
+      diff: replacementDiff(path, '', result.readme.split('\n').filter((l) => !old.includes(l)).join('\n')),
+      files: [path],
+      learnings: listLearnings(db, ws.id, { status: 'active', excludePersonal: true }),
+      repo: repoShortName(repo),
+    });
+    const branch = `${BRANCH_PREFIX}readme-${Date.now().toString(36)}`;
+    await client.createRef(inst, repo, { branch, sha: baseSha });
+    let pr;
+    try {
+      for (const f of withBumps(files, version.files)) {
+        await client.putFile(inst, repo, { path: f.path, content: f.content, sha: f.sha, branch, message: f.path === path ? 'Improve the README' : `Improve the README: ${f.path}` });
+      }
+      const list = (title, rows) => (rows.length ? `**${title}**\n${rows.map((r) => `- ${r}`).join('\n')}` : '');
+      const fixed = before.checks.filter((c) => !c.ok && after.checks.find((a) => a.id === c.id)?.ok).map((c) => c.label);
+      pr = await client.createPull(inst, repo, {
+        title: '[local AI] Improve the README',
+        head: branch,
+        base,
+        body: [
+          HEADER.replace('Trail local AI**', `Trail local AI${provider?.model ? ` (${provider.model})` : ''}**`),
+          `**README score: ${before.score} → ${after.score} of 100**`,
+          String(output?.summary || '').trim().slice(0, 800),
+          list('It now has', fixed),
+          list('Moved, word for word', result.notes.moved.map((m) => `${m.title} → \`${m.doc}\``)),
+          list('Rewritten', result.notes.rewritten),
+          list('New', result.notes.added),
+          list('Left as it was, because my text lost or added facts', result.notes.refused),
+          list('Only you can add', missing),
+          list('May go against a team rule', guard.passed ? [] : guard.conflicts.map((c) => c.title)),
+          version.note,
+          `${mentionFor(config, repo)} please read it before merging: I never merge README changes myself. Close this if you do not want it, and I leave the README alone for 90 days.`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      });
+    } catch (err) {
+      await client.deleteBranch(inst, repo, branch).catch(() => {}); // ours, and nothing refers to it
+      done('GitHub refused the change; it tries again tomorrow', { score: before.score }, README_RETRY_MS);
+      throw err;
+    }
+    const url = pr?.html_url || '';
+    const id = saveFinding(ws, repo, 'readme', 'readme', { title: 'Improve the README', body: `Score ${before.score} → ${after.score}`, path, severity: 'low' }, sha('readme', repo, branch), 'posted', url);
+    db.prepare('UPDATE github_findings SET extra_json = ? WHERE id = ?').run(JSON.stringify({ before: before.score, after: after.score }), id);
+    return done('pull request opened', { score: before.score, after: after.score, url, missing });
   }
 
   function researchIssuesToday(repo) {
@@ -1921,6 +2157,7 @@ export function createGitHubReviewer(
           handoffs: fixOn ? handoffsToday(repoRow.full_name) : 0,
           handoffLimit: MAX_HANDOFFS_PER_DAY,
         },
+        readme: readmeSignal(repoRow),
         recheck: { enabled: opensFindings(gh, repoRow), waiting: findingsToRecheck(ws, repoRow).length },
         sweep: { enabled: Boolean(repoRow.sweep) && (gh.sweepFilesPerPass ?? 5) > 0, lastSweepAt: repoRow.last_sweep_at || null, intervalMs },
         research: { enabled: webOn && Boolean(repoRow.sweep), lastAt: repoRow.last_research_at || null, intervalMs: config.web?.researchIntervalMs ?? 86_400_000 },
@@ -1936,7 +2173,9 @@ export function createGitHubReviewer(
     if (!repoRow) return result;
     try {
       ensureRepoOnWorkspace(db, ws.id, repoShortName(repoRow.full_name));
+      if (task === 'readme') result.readme = await improveReadme(ws, repoRow);
       if (task === 'merge') {
+        await followReadmePull(repoRow).catch((err) => result.errors.push(`readme: ${err.message}`));
         const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
         result.merged = merges.merged;
         result.errors.push(...merges.errors);
@@ -1991,5 +2230,5 @@ export function createGitHubReviewer(
     return rows.length;
   }
 
-  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, recheckFindings, repoFolders, enqueue, pending: () => queue.size };
+  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, recheckFindings, improveReadme, openReadmePull, repoFolders, enqueue, pending: () => queue.size };
 }

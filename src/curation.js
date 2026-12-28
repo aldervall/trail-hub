@@ -1212,6 +1212,14 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     scheduleNext();
   }
 
+  /** Starts the next GitHub pass now (or right after the one that is running). False when GitHub work is switched off. */
+  function githubSoon() {
+    if (stopped || !schedules().github.enabled || allTargetsOff(config)) return false;
+    nextGithubAt = Date.now();
+    scheduleNext();
+    return true;
+  }
+
   /** "Run now" for one project: embed, link and curate, with live TV events. */
   async function runWorkspace(workspace) {
     const embeddings = config?.ai?.embeddings?.enabled
@@ -1286,5 +1294,5 @@ export function createImprovementWorker(db, config, { fetchImpl = fetch, liveHub
     return n;
   }
 
-  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, summon, reschedule, reviewer, status };
+  return { start, stop, runOnce, runWorkspace, indexAll, curateAll, githubAll, enqueuePull, summon, reschedule, githubSoon, reviewer, status };
 }
