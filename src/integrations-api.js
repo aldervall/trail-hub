@@ -12,15 +12,7 @@ import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
 import { decryptSecret } from './ai.js';
 import { CLIENT_OPTIONS, formatClientConfig, parseMcpConfig } from './mcp-config.js';
 import { findAccessibleWorkspace } from './auth.js';
-
-const nowIso = () => new Date().toISOString();
-const parseJson = (text, fallback) => {
-  try {
-    return JSON.parse(text || '');
-  } catch {
-    return fallback;
-  }
-};
+import { nowIso, parseJson } from './db.js';
 
 /** Admins and the project team's owners may change integrations. */
 export function canManage(db, user, ws) {

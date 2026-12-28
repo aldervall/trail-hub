@@ -33,7 +33,7 @@ export function renderSlideCanvas(container, slide, brand, { workspaceName = '',
   const surface = brandColor(brand, 'surface', '#122234');
   const accent = brandColor(brand, 'accent', '#E5534B');
   const text = brandColor(brand, 'text', '#F3F6F9');
-  const hFont = brandFont(brand, 'heading', 'system-ui, sans-serif');
+  const hFont = esc(brandFont(brand, 'heading', 'system-ui, sans-serif'));
   const bFont = brandFont(brand, 'body', 'system-ui, sans-serif');
 
   container.style.background = `radial-gradient(circle at 86% 14%, ${accent}2b, transparent 48%), ${bg}`;

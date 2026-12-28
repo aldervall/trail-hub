@@ -53,8 +53,13 @@ export function createApp(overrides = {}) {
   improvements.start();
   const startedAt = Date.now();
 
-  const server = createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const handleRequest = async (req, res) => {
+    let url;
+    try {
+      url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      return sendText(res, 400, 'Bad request');
+    }
     const path = url.pathname;
 
     // Basic security headers
@@ -149,6 +154,15 @@ export function createApp(overrides = {}) {
     }
 
     return sendText(res, 404, 'Not found');
+  };
+
+  // An error that escapes a handler must fail that request, not the whole process.
+  const server = createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      console.error('[trail-hub] request failed:', err);
+      if (res.headersSent) res.destroy();
+      else sendText(res, 500, 'Internal server error');
+    });
   });
 
   return {
