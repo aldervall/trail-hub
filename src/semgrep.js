@@ -14,7 +14,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, normalize, isAbsolute } from 'node:path';
 
 const MAX_STDOUT = 4_000_000;
-const SEVERITY = { ERROR: 'high', WARNING: 'medium', INFO: 'low' };
+// Current Semgrep levels plus the older ERROR / WARNING / INFO names.
+const SEVERITY = { CRITICAL: 'high', HIGH: 'high', ERROR: 'high', MEDIUM: 'medium', WARNING: 'medium', LOW: 'low', INFO: 'low' };
 
 /** Safe relative path inside the scan dir, or '' if it tries to escape. */
 function safeRelative(path) {
