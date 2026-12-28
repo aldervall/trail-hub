@@ -772,14 +772,15 @@ function renderGitHub(base, gh) {
 
 async function loadFindings(base) {
   const el = $('ghFindings');
-  const status = $('ghFindingFilter').value || 'pending';
-  const { findings = [] } = await api(`${base}/github/findings?status=${encodeURIComponent(status)}`).catch(() => ({}));
-  if (base !== projectBase() || status !== ($('ghFindingFilter').value || 'pending')) return;
+  const status = $('ghFindingFilter').value || 'person';
+  const { findings = [], total = 0 } = await api(`${base}/github/findings?status=${encodeURIComponent(status)}`).catch(() => ({}));
+  if (base !== projectBase() || status !== ($('ghFindingFilter').value || 'person')) return;
   if (!findings.length) {
-    el.innerHTML = '<div class="muted sm">Nothing here yet.</div>';
+    el.innerHTML = `<div class="muted sm">${status === 'person' ? 'Nothing needs you. The AI handles the rest by itself.' : 'Nothing here yet.'}</div>`;
     return;
   }
-  el.innerHTML = findings
+  const more = total > findings.length ? `<div class="muted xs">Showing ${findings.length} of ${total}</div>` : '';
+  el.innerHTML = more + findings
     .map(
       (f) => `<div class="int-row">
         <div class="int-row-head">
@@ -788,9 +789,11 @@ async function loadFindings(base) {
         </div>
         <div class="muted xs">${esc(f.repo)} · ${esc(f.path)}${f.line ? `:${f.line}` : ''} · ${esc(f.kind === 'sweep' ? 'file sweep' : f.ref)}</div>
         <div class="sm">${esc(f.body)}</div>
+        ${f.reason ? `<div class="muted sm">AI check: ${esc(f.reason)}</div>` : ''}
         <div class="row gap-xs">
           ${f.github_url ? `<a class="btn ghost xs" href="${esc(f.github_url)}" target="_blank" rel="noopener">Open on GitHub</a>` : ''}
-          ${f.status === 'pending' ? `<button class="btn primary xs" data-post="${esc(f.id)}">Open issue</button><button class="btn ghost xs" data-dismiss="${esc(f.id)}">Dismiss</button>` : ''}
+          ${['pending', 'rejected'].includes(f.status) ? `<button class="btn ${status === 'person' ? 'primary' : 'ghost'} xs" data-post="${esc(f.id)}">Open issue</button>` : ''}
+          ${f.status === 'pending' ? `<button class="btn ghost xs" data-dismiss="${esc(f.id)}">Dismiss</button>` : ''}
         </div>
       </div>`,
     )

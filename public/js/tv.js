@@ -800,6 +800,8 @@ function repoItem(ev) {
       const n = (m.files || []).length;
       return { at, icon: 'check', text: `Swept ${n || ''} file${n === 1 ? '' : 's'}`.replace('  ', ' '), sub: `${m.found || 0} finding${m.found === 1 ? '' : 's'} · ${m.opened || 0} issue${m.opened === 1 ? '' : 's'}` };
     }
+    case 'ai_github_recheck':
+      return { at, icon: 'check', text: `Checked ${m.checked || 0} finding${m.checked === 1 ? '' : 's'}`, sub: `${m.real || 0} real · ${m.rejected || 0} set aside` };
     case 'ai_github_issue':
       return { at, icon: 'issue', text: String(ev.summary || 'Opened an issue').replace(/^Opened issue on [^:]+:\s*/, 'Opened issue: '), url };
     case 'ai_github_fix':

@@ -395,16 +395,18 @@
             <div class="row between">
               <h4 class="sm">Findings</h4>
               <select id="ghFindingFilter" class="input sm">
-                <option value="pending">To check</option>
+                <option value="person">Needs you</option>
+                <option value="queue">Waiting for AI</option>
                 <option value="posted">Posted to GitHub</option>
                 <option value="handoff">Handed off</option>
+                <option value="rejected">Set aside by AI</option>
                 <option value="dismissed">Dismissed</option>
                 <option value="outdated">Code changed since</option>
                 <option value="duplicate">Already reported</option>
                 <option value="all">All</option>
               </select>
             </div>
-            <p class="muted xs">With sweeps on, AI opens issues for these by itself, most serious first and a few at a time. Findings it is less than 80% sure of stay here for you.</p>
+            <p class="muted xs">With sweeps on, there is nothing to approve: AI opens issues by itself, most serious first and a few at a time. When it is unsure, it reads the code again and opens the issue or sets the finding aside. Only serious ones it can't settle need you.</p>
             <div id="ghFindings" class="stack xs"></div>
           </div>
 
@@ -590,6 +592,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script type="module" src="/js/app.js?v=20261228c"></script>
+  <script type="module" src="/js/app.js?v=20261228d"></script>
 </body>
 </html>

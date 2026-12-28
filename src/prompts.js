@@ -60,6 +60,24 @@ export function sweepSystem({ project, repo, brief = '', web = false }) {
     .join('\n');
 }
 
+export function checkSystem({ project, repo, brief = '', web = false }) {
+  return [
+    `You check earlier findings about ${repo} for the "${project}" project against the code as it is now.`,
+    'Each finding was a guess. Decide for each one, on its own:',
+    '1. "real": you read the code, the problem is there today, and you can say what input or situation makes it fail. For a cleanup: you searched and nothing uses it.',
+    '2. "wrong": the code does not do what the finding says, it is already fixed or handled elsewhere, or it cannot happen in practice.',
+    '3. "unsure": you cannot tell from the code.',
+    'Try to prove the finding wrong first. Use read_repo_file (start_line pages) and list_repo_files to look at callers and at anything not shown. A matter of taste is "wrong".',
+    'Return one check per finding with its number as id, the line where the problem is now, and one or two sentences of reason that quote the code. Confidence is how sure you are of the verdict.',
+    CONFIDENCE_SCALE,
+    'Example: {"checks":[{"id":1,"verdict":"wrong","line":12,"reason":"`if (!row) return` on line 10 already handles a missing row.","confidence":0.95}]}',
+    web ? WEB_HINT : '',
+    brief,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export function researchSystem({ project, repo, brief = '' }) {
   return [
     `You look for better ways to do things in ${repo} for the "${project}" project, using the web.`,

@@ -20,7 +20,7 @@ import { TASK, taskLabel } from './ai-intent.js';
 import { fixLimit } from './ai-priority.js';
 import { aiOptions, projectAiOptions } from './ai-options.js';
 import { aiSchedules } from './ai-schedules.js';
-import { changeSystem, fixSystem, learnSystem, researchSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
+import { changeSystem, checkSystem, fixSystem, learnSystem, researchSystem, projectBrief, reviewSystem, sweepSystem } from './prompts.js';
 import { normalizeAiBrief, parseJson } from './db.js';
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
@@ -38,6 +38,11 @@ const LEARN_DIFF_BUDGET = 5000;
 const FIX_FILE_BUDGET = 7000;
 const FIX_TRIES = 3; // a model or network failure is tried again before a person gets the issue
 const BACKLOG_CHECKS = 40; // waiting findings looked at per repo and pass
+const RECHECK_FILES = 5; // files whose uncertain findings are read again per pass
+const RECHECK_PER_FILE = 4;
+const RECHECK_TRIES = 3; // the model gave no usable answer this often: stop asking
+const RECHECK_PR_WAIT_MS = 6 * 60 * 60_000; // a finding on an open PR waits until that PR is done
+const RECHECK_WINDOW = 60; // lines shown on each side of a finding
 const MAX_HANDOFFS_PER_DAY = 5; // per repo, so a long issue list does not flood the owner
 const TEAM_ROLES = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const ISSUE_LABEL = 'trail-local-ai';
@@ -104,6 +109,27 @@ const FINDINGS_SCHEMA = {
     },
   },
   required: ['summary', 'findings'],
+};
+
+const CHECK_SCHEMA = {
+  type: 'object',
+  properties: {
+    checks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer' },
+          verdict: { type: 'string', enum: ['real', 'wrong', 'unsure'] },
+          line: { type: 'integer' },
+          reason: { type: 'string' },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
+        },
+        required: ['id', 'verdict', 'reason', 'confidence'],
+      },
+    },
+  },
+  required: ['checks'],
 };
 
 const LEARNING_SCHEMA = {
@@ -352,6 +378,16 @@ export function alreadyReported(issues, finding, fileText) {
     return code.length >= 20 && body.includes(code);
   });
 }
+
+/** Whether the AI turns waiting findings into issues by itself in this repo. */
+export const opensFindings = (gh, repoRow) =>
+  gh?.autoIssue !== false && (gh?.maxOpenIssues ?? 10) > 0 && Boolean(repoRow?.enabled && repoRow.sweep);
+
+/** True for a waiting finding nobody but a person will decide on: the AI has read it again and could not tell. */
+export const needsPerson = (gh, repoRow, row) => {
+  if (row.status !== 'pending') return false;
+  return !opensFindings(gh, repoRow) || parseJson(row.extra_json, {}).verdict === 'unsure';
+};
 
 export function createGitHubReviewer(
   db,
@@ -659,14 +695,15 @@ export function createGitHubReviewer(
   async function openWaitingFindings(ws, repoRow) {
     const result = { opened: 0, outdated: 0 };
     const limit = gh.maxOpenIssues ?? 10;
-    if (gh.autoIssue === false || !limit || !repoRow.sweep) return result;
+    if (!opensFindings(gh, repoRow)) return result;
     const repo = repoRow.full_name;
     const ref = repoRow.default_branch || 'main';
     const rows = db
       .prepare(
         `SELECT * FROM github_findings
           WHERE workspace_id = ? AND repo = ? AND status = 'pending' AND confidence >= ?
-            AND (kind IN ('sweep', 'cleanup') OR (kind = 'research' AND extra_json LIKE '%http%'))
+            AND (kind IN ('sweep', 'cleanup') OR (kind = 'research' AND extra_json LIKE '%http%') OR (kind = 'pr_review' AND extra_json LIKE '%"verdict":"real"%'))
+            AND extra_json NOT LIKE '%"verdict":"unsure"%'
           ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, confidence DESC, created_at LIMIT ?`,
       )
       .all(ws.id, repo, gh.backlogConfidence ?? 0.8, BACKLOG_CHECKS);
@@ -678,9 +715,8 @@ export function createGitHubReviewer(
     for (const row of rows) {
       if (room <= 0) break;
       if (row.kind !== 'research') {
-        if (await client.changedSince(repoRow.installation_id, repo, { path: row.path, ref, since: row.created_at })) {
-          // A new hash, so the same problem can be reported again if it is still there.
-          db.prepare("UPDATE github_findings SET status = 'outdated', source_hash = ?, updated_at = ? WHERE id = ?").run(sha('outdated', row.id), new Date().toISOString(), row.id);
+        if (await client.changedSince(repoRow.installation_id, repo, { path: row.path, ref, since: parseJson(row.extra_json, {}).checkedAt || row.created_at })) {
+          markOutdated(row.id);
           result.outdated += 1;
           continue;
         }
@@ -696,6 +732,157 @@ export function createGitHubReviewer(
       known.push({ state: 'open', ...issue });
       result.opened += 1;
       room -= 1;
+    }
+    return result;
+  }
+
+  // A new hash, so the same problem can be reported again if it is still there.
+  const markOutdated = (id) =>
+    db.prepare("UPDATE github_findings SET status = 'outdated', source_hash = ?, updated_at = ? WHERE id = ?").run(sha('outdated', id), new Date().toISOString(), id);
+
+  /** Waiting findings the AI must read again before it opens or drops them: the uncertain ones, and those from PR reviews. */
+  function findingsToRecheck(ws, repoRow) {
+    if (!opensFindings(gh, repoRow)) return [];
+    const now = Date.now();
+    return db
+      .prepare(
+        `SELECT * FROM github_findings
+          WHERE workspace_id = ? AND repo = ? AND status = 'pending'
+            AND (kind = 'pr_review' OR (kind = 'research' AND extra_json NOT LIKE '%http%') OR (kind IN ('sweep', 'cleanup', 'research') AND COALESCE(confidence, 0) < ?))
+          ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, confidence DESC, created_at`,
+      )
+      .all(ws.id, repoRow.full_name, gh.backlogConfidence ?? 0.8)
+      .map((row) => ({ ...row, extra: parseJson(row.extra_json, {}) }))
+      .filter(({ extra }) => !extra.verdict && !(Date.parse(extra.waitUntil) > now))
+      .sort((a, b) => (a.extra.tries || 0) + (a.extra.failed || 0) - (b.extra.tries || 0) - (b.extra.failed || 0));
+  }
+
+  /**
+   * Reads uncertain findings again next to the code as it is now, a few files per pass.
+   * Real ones wait for `openWaitingFindings`; the rest are set aside as 'rejected', with the
+   * reason. Only a high-severity one it cannot settle is left for a person.
+   */
+  async function recheckFindings(ws, repoRow) {
+    const result = { checked: 0, real: 0, rejected: 0, outdated: 0, person: 0, errors: [] };
+    const repo = repoRow.full_name;
+    const ref = repoRow.default_branch || 'main';
+    const save = (row, patch, { status = 'pending', confidence = row.confidence, line = row.line } = {}) =>
+      db
+        .prepare('UPDATE github_findings SET status = ?, confidence = ?, line = ?, extra_json = ?, updated_at = ? WHERE id = ?')
+        .run(status, confidence, line, JSON.stringify({ ...row.extra, ...patch }), new Date().toISOString(), row.id);
+    const drop = (row) => {
+      markOutdated(row.id);
+      result.outdated += 1;
+    };
+    const settle = (row, verdict, reason, { confidence, line } = {}) => {
+      const extra = { verdict, reason, checkedAt: new Date().toISOString() };
+      if (verdict === 'real') {
+        save(row, extra, { confidence, line });
+        result.real += 1;
+      } else if (verdict === 'unsure' && row.severity === 'high') {
+        save(row, extra);
+        result.person += 1;
+      } else {
+        save(row, extra, { status: 'rejected' });
+        result.rejected += 1;
+      }
+    };
+
+    const byPath = new Map();
+    const pulls = new Map();
+    for (const row of findingsToRecheck(ws, repoRow)) {
+      if (row.kind === 'research' && !row.extra.sources?.length) {
+        // An improvement must show its source: the research pass may find it again, with one.
+        drop(row);
+        continue;
+      }
+      const rows = byPath.get(row.path) || [];
+      if (rows.length >= RECHECK_PER_FILE || (!rows.length && byPath.size >= RECHECK_FILES)) continue;
+      const number = row.kind === 'pr_review' ? Number(row.ref.match(/^pr#(\d+)/)?.[1]) : 0;
+      if (number) {
+        if (!pulls.has(number)) pulls.set(number, await client.getPull(repoRow.installation_id, repo, number));
+        const pr = pulls.get(number);
+        if (pr?.state === 'open') {
+          save(row, { waitUntil: new Date(Date.now() + RECHECK_PR_WAIT_MS).toISOString() });
+          continue;
+        }
+        if (!pr?.merged && !pr?.merged_at) {
+          drop(row); // that code never reached the default branch
+          continue;
+        }
+      }
+      byPath.set(row.path, [...rows, row]);
+    }
+    if (!byPath.size) return result;
+
+    const known = (await client.listIssues(repoRow.installation_id, repo, { labels: ISSUE_LABEL, state: 'all' })) || [];
+    for (const [path, listed] of byPath) {
+      const file = await client.getFile(repoRow.installation_id, repo, path, ref);
+      if (!file?.text) {
+        listed.forEach(drop);
+        continue;
+      }
+      const rows = listed.filter((row) => {
+        if (!alreadyReported(known, row, file.text)) return true;
+        markFinding(row.id, 'duplicate');
+        return false;
+      });
+      if (!rows.length) continue;
+      const lines = file.text.split('\n');
+      const prompt = rows
+        .map((row, i) => {
+          const from = Math.max(1, Math.min(row.line || 1, lines.length) - RECHECK_WINDOW);
+          const code = clipText(lines.slice(from - 1, from + 2 * RECHECK_WINDOW).map((l, n) => `${from + n}: ${l}`).join('\n'), Math.floor(FILE_BUDGET / rows.length));
+          const sources = row.extra.sources?.length ? `\nSources: ${row.extra.sources.join(' ')}` : '';
+          return `Finding ${i + 1} (${row.kind === 'cleanup' ? 'cleanup' : row.kind === 'research' ? 'improvement' : 'bug'}, ${row.severity})${row.line ? ` at line ${row.line}` : ''}: ${row.title}\n${row.body}${sources}\nThe code now:\n${code}`;
+        })
+        .join('\n\n');
+      let checks = [];
+      let answered = true;
+      try {
+        const { output } = await runToolAgent({
+          db,
+          config,
+          workspace: ws,
+          fetchImpl,
+          schema: CHECK_SCHEMA,
+          task: taskLabel(TASK.recheck, path),
+          llmContext: { repo, path },
+          tools: fixTools(ws, repoRow, ref),
+          onToolCall: onTool(ws, repo, TASK.recheck),
+          maxSteps: 6,
+          system: checkSystem({ web: webOn, project: ws.name, repo, brief: briefFor(ws, repoRow) }),
+          prompt: `File ${path}, ${lines.length} lines.\n\n${prompt}`,
+        });
+        checks = Array.isArray(output?.checks) ? output.checks : [];
+      } catch (err) {
+        // The model or gateway is out: that says nothing about these findings.
+        if (err?.name === 'LocalAiOffError' || /All local chat endpoints failed|No AI endpoint/.test(String(err?.message))) throw err;
+        answered = /did not return/.test(String(err?.message)); // a reply it could not use, not a failed call
+        result.errors.push(`${path}: ${String(err?.message || err).slice(0, 200)}`);
+      }
+      rows.forEach((row, i) => {
+        const check = checks.find((c) => Number(c?.id) === i + 1 && ['real', 'wrong', 'unsure'].includes(c.verdict));
+        if (!check) {
+          const tries = (row.extra.tries || 0) + 1;
+          // Either way it goes last next time; only unusable answers count towards giving up.
+          if (!answered) save(row, { failed: (row.extra.failed || 0) + 1 });
+          else if (tries < RECHECK_TRIES) save(row, { tries });
+          else settle(row, 'unsure', 'The AI could not check this.');
+          return;
+        }
+        result.checked += 1;
+        const confidence = Math.min(1, Math.max(0, Number(check.confidence) || 0));
+        const line = Number.isInteger(check.line) && check.line > 0 && check.line <= lines.length ? check.line : row.line;
+        const sure = confidence >= (gh.backlogConfidence ?? 0.8);
+        settle(row, sure ? check.verdict : 'unsure', String(check.reason || '').trim().slice(0, 500), { confidence, line });
+      });
+    }
+    if (result.checked) {
+      publish(ws, 'ai_github_recheck', `Checked ${result.checked} waiting finding(s) in ${repo}: ${result.real} real, ${result.rejected} set aside`, {
+        nodeIds: memNodes(ws, repo),
+        meta: { repo, files: [...byPath.keys()], checked: result.checked, real: result.real, rejected: result.rejected, person: result.person },
+      });
     }
     return result;
   }
@@ -1694,6 +1881,7 @@ export function createGitHubReviewer(
           const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
           result.merged = merges.merged;
           result.errors.push(...merges.errors);
+          await recheckFindings(ws, repoRow).then((r) => result.errors.push(...r.errors), (err) => result.errors.push(`recheck: ${err.message}`));
           await openWaitingFindings(ws, repoRow).catch((err) => result.errors.push(`findings: ${err.message}`));
           if (gh.autoFix !== false && repoRow.auto_fix) {
             try {
@@ -1733,6 +1921,7 @@ export function createGitHubReviewer(
           handoffs: fixOn ? handoffsToday(repoRow.full_name) : 0,
           handoffLimit: MAX_HANDOFFS_PER_DAY,
         },
+        recheck: { enabled: opensFindings(gh, repoRow), waiting: findingsToRecheck(ws, repoRow).length },
         sweep: { enabled: Boolean(repoRow.sweep) && (gh.sweepFilesPerPass ?? 5) > 0, lastSweepAt: repoRow.last_sweep_at || null, intervalMs },
         research: { enabled: webOn && Boolean(repoRow.sweep), lastAt: repoRow.last_research_at || null, intervalMs: config.web?.researchIntervalMs ?? 86_400_000 },
       });
@@ -1757,6 +1946,10 @@ export function createGitHubReviewer(
         const swept = await sweepRepo(ws, repoRow);
         result.swept = swept.swept;
         result.errors.push(...(swept.errors || []));
+      }
+      if (task === 'recheck') {
+        result.rechecked = await recheckFindings(ws, repoRow);
+        result.errors.push(...result.rechecked.errors);
       }
       if (task === 'research') result.researched = await researchRepo(ws, repoRow);
       if (task === 'fix') {
@@ -1798,5 +1991,5 @@ export function createGitHubReviewer(
     return rows.length;
   }
 
-  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, repoFolders, enqueue, pending: () => queue.size };
+  return { client, researchRepo, sweepRepo, runWorkspace, runTask, runRequest, changePull, solveIssue, signals, reviewPull, sweepRepo, fixIssues, mergeOwnPulls, openIssue, openFinding, openWaitingFindings, recheckFindings, repoFolders, enqueue, pending: () => queue.size };
 }

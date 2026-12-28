@@ -1,7 +1,8 @@
 /**
  * Which task the local AI does next on a project. Each pass a project gets only its
  * best-ranked task. Open issues it may solve always come first, pass after pass, until
- * none is left or the daily limit is reached; then memories, code sweeps and research.
+ * none is left or the daily limit is reached; then memories, uncertain findings,
+ * code sweeps and research.
  * Pure: the signals are gathered by the worker (src/curation.js).
  */
 import { TASK } from './ai-intent.js';
@@ -24,7 +25,7 @@ const since = (iso, now) => (iso ? now - Date.parse(iso) : Infinity);
  * signals: {
  *   now, lastTask,
  *   memory: { enabled, total, changed, lastRunAt, intervalMs },
- *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
+ *   repos: [{ repo, fix: { enabled, open, today, base, handoffs, handoffLimit }, recheck: { enabled, waiting }, sweep: { enabled, lastSweepAt, intervalMs }, research: { enabled, lastAt, intervalMs } }],
  * }
  * Returns every candidate, best first: { task, repo, intent, score, why }. Score 0: nothing to do.
  */
@@ -70,6 +71,11 @@ export function rankProject(signals = {}) {
             ? `${plural(open, 'open issue')} · daily handoff limit reached`
             : plural(open, 'open issue');
       out.push({ task: 'fix', repo: r.repo, intent: TASK.fix, score, why });
+    }
+    if (r.recheck?.enabled) {
+      const waiting = Number(r.recheck.waiting) || 0;
+      // Above a sweep or research at their most overdue: settle what was found before looking for more.
+      out.push({ task: 'recheck', repo: r.repo, intent: TASK.recheck, score: waiting ? 65 : 0, why: waiting ? `${plural(waiting, 'uncertain finding')}` : 'no uncertain findings' });
     }
     if (r.sweep?.enabled) {
       const age = since(r.sweep.lastSweepAt, now);

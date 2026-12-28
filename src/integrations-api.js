@@ -7,7 +7,7 @@
 import { readJsonBody, sendJson } from './http-utils.js';
 import { createGitHubClient, readState, signState, verifyWebhook } from './github.js';
 import { isProjectRepo, projectRepo, repoIdentity, setProjectRepo } from './memory.js';
-import { repoShortName } from './github-review.js';
+import { needsPerson, repoShortName } from './github-review.js';
 import { saveMcpServer, serializeMcpServer } from './mcp-client.js';
 import { decryptSecret } from './ai.js';
 import { CLIENT_OPTIONS, formatClientConfig, parseMcpConfig } from './mcp-config.js';
@@ -341,20 +341,28 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
 
   if (sub === '/github/findings' && method === 'GET') {
     const url = new URL(req.url, 'http://x');
-    const status = url.searchParams.get('status') || 'pending';
+    const asked = url.searchParams.get('status') || 'pending';
+    // 'person' and 'queue' split the pending ones: what only a person can decide, and what the AI will get to.
+    const split = asked === 'person' || asked === 'queue';
+    const status = split ? 'pending' : asked;
+    const repoRows = new Map(db.prepare('SELECT * FROM github_repos WHERE workspace_id = ?').all(ws.id).map((r) => [r.full_name, r]));
     const rows = db
       .prepare(
         `SELECT * FROM github_findings WHERE workspace_id = ? AND kind != 'pr_summary' ${status === 'all' ? '' : 'AND status = ?'}
-         ORDER BY updated_at DESC LIMIT 100`,
+         ORDER BY updated_at DESC ${split ? '' : 'LIMIT 100'}`,
       )
-      .all(...(status === 'all' ? [ws.id] : [ws.id, status]));
-    return sendJson(res, 200, { findings: rows.map((r) => ({ ...r })) });
+      .all(...(status === 'all' ? [ws.id] : [ws.id, status]))
+      .filter((r) => !split || needsPerson(config.github, repoRows.get(r.repo), r) === (asked === 'person'));
+    return sendJson(res, 200, {
+      total: rows.length,
+      findings: rows.slice(0, 100).map(({ extra_json: extra, ...r }) => ({ ...r, reason: parseJson(extra, {}).reason || '' })),
+    });
   }
 
   const findingMatch = sub.match(/^\/github\/findings\/([^/]+)\/(post|dismiss)$/);
   if (findingMatch && method === 'POST') {
     if (!manage) return deny();
-    const row = db.prepare("SELECT * FROM github_findings WHERE id = ? AND workspace_id = ? AND status = 'pending'").get(findingMatch[1], ws.id);
+    const row = db.prepare("SELECT * FROM github_findings WHERE id = ? AND workspace_id = ? AND status IN ('pending', 'rejected')").get(findingMatch[1], ws.id);
     if (!row) return sendJson(res, 404, { error: 'Finding not found or no longer pending' });
     if (findingMatch[2] === 'dismiss') {
       db.prepare("UPDATE github_findings SET status = 'dismissed', updated_at = ? WHERE id = ?").run(nowIso(), row.id);
