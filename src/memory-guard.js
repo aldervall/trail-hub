@@ -11,6 +11,14 @@ export const LONG_NOTE_WORDS = 250;
 const PLACEHOLDER_RE =
   /^(\$\{?[A-Z0-9_]+\}?|<[^>]+>|\*{3,}|x{4,}|your[_-]?[a-z0-9_-]+|change[_-]?me|example|placeholder|redacted|dummy|test[_-]?key)$/i;
 
+// A value read from the environment or CI secrets, not the secret itself. The capture stops at a quote,
+// so `os.environ["X"]` arrives here as `os.environ[`.
+const ENV_REF_RE =
+  /^(?:(?:\$\{)?(?:process\.env|import\.meta\.env)\.[A-Z_][A-Z0-9_]*|\$\{\{secrets\.[A-Za-z0-9_]+\}\}|process\.env\[|os\.environ\[|os\.environ\.get\(|os\.getenv\()[)}\].]*$/;
+
+// A quoted literal after the reference (`|| 'abc'`, `, "abc"`) may be a real secret.
+const LITERAL_FALLBACK_RE = /(?:\|\||\?\?|=)\s*["'`]|(?:\bor|,)\s*["']/;
+
 const SECRET_RULES = [
   { name: 'PEM private key', re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
   { name: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/ },
@@ -53,6 +61,8 @@ export function secretReason(text) {
         const captured = String(m[rule.checkCapture] || '').trim();
         if (!captured || PLACEHOLDER_RE.test(captured)) continue;
         if (/^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
+        const restOfLine = s.slice(m.index + m[0].length).split('\n', 1)[0];
+        if (ENV_REF_RE.test(captured) && !LITERAL_FALLBACK_RE.test(restOfLine)) continue;
       }
       return `Refused: text appears to contain a ${rule.name}. Remove secrets before saving to shared memory.`;
     }
@@ -110,8 +120,8 @@ export function trailTerms(text, max = 0) {
     if (parts.length > 1) {
       push(token.toLowerCase());
       for (const p of parts) push(p);
-    } else {
-      push(token);
+    } else if (parts.length) {
+      push(parts[0]);
     }
     if (max > 0 && out.length >= max) break;
   }

@@ -75,7 +75,7 @@ function verifyJwtSignature(token, jwks) {
   const header = JSON.parse(b64urlDecode(headerB64).toString('utf8'));
   const payload = JSON.parse(b64urlDecode(payloadB64).toString('utf8'));
 
-  if (!(header.alg in JWT_ALG_TO_HASH)) {
+  if (!Object.hasOwn(JWT_ALG_TO_HASH, header.alg)) {
     throw new Error(`Unsupported ID token algorithm: ${header.alg}`);
   }
 

@@ -19,6 +19,21 @@ describe('SVG filter for slide diagrams', () => {
     assert.equal(safeSvg(svg), svg);
   });
 
+  it('does not let removed markup inside a style join CSS into an outside link', () => {
+    for (const gap of ['<!-- -->', '<b>', '</b>', '<g></g>', '<style>', '<script></script>']) {
+      for (const css of [`@im${gap}port "https://evil.example/a.css";`, `.a { fill: u${gap}rl(https://evil.example/x); }`]) {
+        const out = safeSvg(`<svg><style>${css}</style></svg>`);
+        assert.doesNotMatch(out, /@import|url\(/i, `${css} → ${out}`);
+      }
+    }
+    const nested = safeSvg('<svg><title><style><g>.a { fill: url(https://evil.example/x); }</g></style></title></svg>');
+    assert.doesNotMatch(nested, /evil\.example/);
+    assert.equal(
+      safeSvg('<svg><style>.a { fill: red; }<!-- note -->.b { fill: blue; }</style></svg>'),
+      '<svg><style>.a { fill: red; } .b { fill: blue; }</style></svg>',
+    );
+  });
+
   it('drops every way to run script or reach outside the drawing', () => {
     const bad = [
       '<svg/onload=alert(1)><rect/></svg>',

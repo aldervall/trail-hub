@@ -14,7 +14,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, normalize, isAbsolute } from 'node:path';
 
 const MAX_STDOUT = 4_000_000;
-const SEVERITY = { ERROR: 'high', WARNING: 'medium', INFO: 'low' };
+// Current Semgrep levels plus the older ERROR / WARNING / INFO names.
+const SEVERITY = { CRITICAL: 'high', HIGH: 'high', ERROR: 'high', MEDIUM: 'medium', WARNING: 'medium', LOW: 'low', INFO: 'low' };
 
 /** Safe relative path inside the scan dir, or '' if it tries to escape. */
 function safeRelative(path) {
@@ -84,12 +85,15 @@ export function createSemgrep(config, { spawnImpl = spawn } = {}) {
           clearTimeout(timer);
           reject(err);
         });
-        // Exit 1 just means "findings"; real failures produce no JSON.
-        child.on('close', () => {
+        // Exit 1 just means "findings"; any other non-zero exit is a failed scan.
+        child.on('close', (code) => {
           clearTimeout(timer);
-          resolve(out);
+          if (code === 0 || code === 1) resolve(out);
+          else reject(new Error(`semgrep failed (exit ${code})`));
         });
       });
+      // No usable JSON is a broken scanner, not a clean scan (JSON.parse throws into the catch).
+      if (!Array.isArray(JSON.parse(stdout)?.results)) throw new Error('semgrep returned no results list');
       return { available: true, findings: parseSemgrep(stdout) };
     } catch (err) {
       if (err?.code === 'ENOENT') missing = true;

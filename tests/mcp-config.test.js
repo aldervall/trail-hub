@@ -64,6 +64,28 @@ http_headers = { "X-Region" = "us-east-1" }
     assert.equal(one.entries[0].name, 'figma');
   });
 
+  it('ignores inline TOML comments but keeps # inside quotes', () => {
+    const { entries } = parseMcpConfig(`# whole-line comment
+[mcp_servers.docs] # note
+command = "npx" # launcher
+args = ["-y", "pkg#tag"] # note
+
+[mcp_servers.docs.env] # variables
+COLOR = "#fff" # it's white
+TAG = '#1' # note
+QUOTED = "say \\"#hi\\"" # note
+
+[mcp_servers.remote] # note
+url = "https://mcp.example.com/mcp#top" # note
+http_headers = { "X-Channel" = "#general" } # note
+`);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries[0].command, ['npx', '-y', 'pkg#tag']);
+    assert.deepEqual(entries[0].env, [['COLOR', '#fff'], ['TAG', '#1'], ['QUOTED', 'say "#hi"']]);
+    assert.equal(entries[1].url, 'https://mcp.example.com/mcp#top');
+    assert.deepEqual(entries[1].headers, { 'X-Channel': '#general' });
+  });
+
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);

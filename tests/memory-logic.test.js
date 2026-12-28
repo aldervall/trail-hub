@@ -9,6 +9,7 @@ import {
   normTerm,
   secretReason,
   splitIdentifier,
+  trailTerms,
 } from '../src/memory-guard.js';
 
 describe('Trail-Code parity memory logic', () => {
@@ -79,6 +80,28 @@ describe('Trail-Code parity memory logic', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it('allows env-var references but not literal fallbacks after them', () => {
+    for (const text of [
+      'API_KEY: process.env.API_KEY',
+      'const API_KEY = process.env.API_KEY;',
+      'API_KEY = import.meta.env.VITE_API_KEY',
+      'GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]',
+      'GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")',
+      'GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")',
+      'GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}',
+      'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+    for (const text of [
+      'API_KEY = process.env.API_KEY || "real_secret_value_123456"',
+      'DB_PASSWORD = os.environ.get("DB_PASSWORD", "real_secret_value_123456")',
+      'API_KEY: process.env.API_KEY\nMY_TOKEN="real_secret_value_123456"',
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+  });
+
   it('detects real secrets while allowing placeholders and git SHAs', () => {
     assert.ok(secretReason('Use sk-ant-api03-abcdefghijklmnopqrstuvwx in prod'));
     assert.ok(secretReason('Token: trl_HUVA81VT4XoLSaU8W5wUWmTT4bNNeNVB'));
@@ -89,6 +112,7 @@ describe('Trail-Code parity memory logic', () => {
   });
 
   it('detects a real secret that follows a placeholder or git SHA', () => {
+    assert.ok(secretReason('Set OPENAI_API_KEY=$OPENAI_API_KEY and DB_PASSWORD=hunter2hunter2'));
     assert.ok(secretReason('API_KEY=your_api_key_here\nDB_PASSWORD=real_secret_value_123456'));
     assert.ok(
       secretReason('TOKEN=418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f\nDB_PASSWORD=real_secret_value_123456'),
@@ -104,6 +128,11 @@ describe('Trail-Code parity memory logic', () => {
     assert.deepEqual(splitIdentifier('max_retries'), ['max', 'retries']);
     assert.equal(normTerm('retries'), 'retry');
     assert.equal(normTerm('caching'), 'cach');
+  });
+
+  it('ignores punctuation around words when building terms', () => {
+    assert.deepEqual(trailTerms('Cache retries.'), trailTerms('Cache retries'));
+    assert.deepEqual(trailTerms('Cache -- retries.'), ['cache', 'retry']);
   });
 
   it('refuses secrets, status logs, and duplicates on save_learning unless superseded', async () => {

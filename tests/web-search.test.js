@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { htmlToText, isPrivateAddress, readWebPage, webSearch } from '../src/web-search.js';
+import { createServer } from 'node:http';
+import { htmlToText, isPrivateAddress, pinnedFetch, readWebPage, webSearch } from '../src/web-search.js';
 import { projectTools } from '../src/tool-agent.js';
 
 const config = { web: { enabled: true, searchUrl: 'https://search.test', engines: 'duckduckgo,stackoverflow' } };
@@ -34,7 +35,7 @@ describe('web search for the local AI', () => {
   });
 
   it('knows private and reserved addresses', () => {
-    for (const ip of ['127.0.0.1', '10.10.0.21', '172.16.5.1', '192.168.1.2', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::ffff:0:7f00:1', '::127.0.0.1', 'not-an-ip']) {
+    for (const ip of ['127.0.0.1', '10.10.0.21', '172.16.5.1', '192.168.1.2', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::ffff:0:7f00:1', '::127.0.0.1', '0:0:0:0:0:0:0:1', '0:0:0:0:0:ffff:7f00:1', '::a00:1', '64:ff9b::a00:1', 'ff02::1', '2001:db8::1', '2001:0db8::1', 'not-an-ip']) {
       assert.equal(isPrivateAddress(ip), true, ip);
     }
     for (const ip of ['93.184.216.34', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(isPrivateAddress(ip), false, ip);
@@ -44,6 +45,7 @@ describe('web search for the local AI', () => {
     const fetchImpl = async () => assert.fail('must not fetch');
     await assert.rejects(readWebPage(config, 'http://localhost:3400/api', { fetchImpl, lookup: publicLookup }), /public/);
     await assert.rejects(readWebPage(config, 'http://10.10.0.21/', { fetchImpl, lookup: publicLookup }), /public/);
+    await assert.rejects(readWebPage(config, 'http://[::10.0.0.1]/', { fetchImpl, lookup: publicLookup }), /public/);
     await assert.rejects(readWebPage(config, 'file:///etc/passwd', { fetchImpl }), /http/);
     await assert.rejects(readWebPage(config, 'https://intranet.example/', { fetchImpl, lookup: async () => [{ address: '192.168.1.5' }] }), /public/);
 
@@ -54,6 +56,27 @@ describe('web search for the local AI', () => {
     };
     await assert.rejects(readWebPage(config, 'https://example.com/go', { fetchImpl: redirecting, lookup: publicLookup }), /public/);
     assert.deepEqual(fetched, ['https://example.com/go'], 'the private hop is never fetched');
+  });
+
+  it('connects to the checked address without looking the name up again', async () => {
+    const server = createServer((req, res) => {
+      if (req.url === '/go') res.writeHead(302, { location: '/next' }).end();
+      else res.end(`host ${req.headers.host}`);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address();
+      const addresses = [{ address: '127.0.0.1', family: 4 }];
+      // .invalid never resolves, so this only works when the given address is used.
+      const page = await pinnedFetch(`http://rebind.invalid:${port}/`, {}, addresses);
+      assert.equal(page.status, 200);
+      assert.equal(await page.text(), `host rebind.invalid:${port}`);
+      const redirect = await pinnedFetch(`http://rebind.invalid:${port}/go`, {}, addresses);
+      assert.equal(redirect.status, 302);
+      assert.equal(redirect.headers.get('location'), '/next');
+    } finally {
+      server.close();
+    }
   });
 
   it('turns a page into plain text and keeps it short', async () => {

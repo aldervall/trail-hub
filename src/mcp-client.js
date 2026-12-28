@@ -30,9 +30,13 @@ const parse = (text, fallback) => {
   }
 };
 
-/** Manual installs may paste a whole command on one line; normalize to argv. */
+/**
+ * Manual installs may paste a whole command on one line; normalize to argv.
+ * Several parts are already argv, so their spaces and quotes are left alone.
+ */
 function normalizeCommand(command) {
-  return (Array.isArray(command) ? command : []).flatMap((part) => splitCommandLine(String(part)));
+  const parts = (Array.isArray(command) ? command : []).map(String);
+  return parts.length === 1 ? splitCommandLine(parts[0]) : parts;
 }
 
 export function serializeMcpServer(row) {

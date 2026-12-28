@@ -84,7 +84,13 @@ export function parseCookies(header) {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // Another app on the domain may set a malformed cookie; keep it raw.
+      out[k] = v;
+    }
   }
   return out;
 }
