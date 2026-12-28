@@ -11,11 +11,11 @@
 }
 
 /*
- * 1rem is the usual text size: 10 px on a 960x540 TV page, 20 px on 1920x1080, the same size on the wall.
- * It was a fifth larger until the first evening on the real TV, where it left too little room for the map.
+ * 1rem is the usual text size: about 9 px on a 960x540 TV page, 18 px on 1920x1080, the same size on the wall.
+ * It was chosen by looking at the real TV: larger text left too little room for the map.
  * Everything on the live screen, canvas text included, is a multiple of it.
  */
-html { font-size: clamp(10px, min(1.05vw, 1.867vh), 34px); }
+html { font-size: clamp(8px, min(0.92vw, 1.636vh), 30px); }
 html.embed { font-size: clamp(12px, min(1vw, 1.8vh), 24px); }
 
 * { box-sizing: border-box; }
