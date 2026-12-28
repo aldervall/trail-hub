@@ -22,6 +22,7 @@ export const INTENT = Object.freeze({
   ai_github_fix: 'Creating PR',
   ai_github_handoff: 'Handing issue to a person',
   ai_github_merge: 'Merging PR',
+  ai_github_combine: 'Combining PRs',
   ai_tool: 'Reading code',
   ai_plan: 'Planning',
   ai_request: 'Answering a request',

@@ -559,6 +559,9 @@ export function openDatabase(dbPath) {
   }
 
   // Existing installations gain the fix toggle without losing their settings.
+  if (!db.prepare('PRAGMA table_info(github_findings)').all().some((c) => c.name === 'extra_json')) {
+    db.exec("ALTER TABLE github_findings ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}';");
+  }
   const repoCols = new Set(
     db
       .prepare('PRAGMA table_info(github_repos)')
@@ -576,6 +579,9 @@ export function openDatabase(dbPath) {
   }
   if (!repoCols.has('auto_merge')) {
     db.exec('ALTER TABLE github_repos ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!repoCols.has('bump_version')) {
+    db.exec('ALTER TABLE github_repos ADD COLUMN bump_version INTEGER NOT NULL DEFAULT 0;');
   }
 
   // Existing installations gain per-function toggles for the Claude Code setup token.

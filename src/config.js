@@ -144,6 +144,10 @@ export function loadConfig(env = process.env) {
     autoIssue: env.GITHUB_AUTO_ISSUE !== '0' && env.GITHUB_AUTO_ISSUE !== 'false',
     maxInlineComments: Math.max(0, Number.parseInt(env.GITHUB_MAX_INLINE_COMMENTS || '5', 10) || 0),
     maxIssuesPerDay: Math.max(0, Number.parseInt(env.GITHUB_MAX_ISSUES_PER_DAY || '2', 10) || 0),
+    // Findings that did not become an issue at once are opened later, best first, while the
+    // AI has fewer unsolved issues than this. 0 leaves them for a person.
+    maxOpenIssues: Math.max(0, Number.parseInt(env.GITHUB_MAX_OPEN_ISSUES || '10', 10) || 0),
+    backlogConfidence: clamp01(env.GITHUB_BACKLOG_CONFIDENCE, 0.8),
     maxAutoIssuesPerPR: Math.max(0, Number.parseInt(env.GITHUB_MAX_AUTO_ISSUES_PER_PR || '2', 10) || 2),
     maxPRsPerPass: Math.max(1, Number.parseInt(env.GITHUB_MAX_PRS_PER_PASS || '3', 10) || 3),
     sweepFilesPerPass: Math.max(0, Number.parseInt(env.GITHUB_SWEEP_FILES_PER_PASS || '5', 10) || 0),

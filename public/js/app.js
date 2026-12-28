@@ -692,7 +692,7 @@ function renderGitHub(base, gh) {
           (r) => `<div class="int-row">
             <div class="int-row-head"><b>${esc(r.full_name)}</b><span class="muted xs">${esc(r.default_branch)}${r.last_sweep_at ? ` · swept ${esc(new Date(r.last_sweep_at).toLocaleString())}` : ''}</span></div>
             <div class="int-flags">
-              ${['enabled', 'review_prs', 'sweep', 'auto_fix', 'auto_merge']
+              ${['enabled', 'review_prs', 'sweep', 'auto_fix', 'auto_merge', 'bump_version']
                 .map(
                   (key) => `<label class="toggle-chip"><input type="checkbox" data-repo="${esc(r.full_name)}" data-flag="${key}" ${r[key] ? 'checked' : ''} ${gh.can_manage ? '' : 'disabled'} />${
                     {
@@ -701,6 +701,7 @@ function renderGitHub(base, gh) {
                       sweep: 'Sweep files (may open issues)',
                       auto_fix: 'Solve issues (opens PR)',
                       auto_merge: 'Merge its own PRs when CI passes',
+                      bump_version: 'Raise the version in its PRs',
                     }[key]
                   }</label>`,
                 )

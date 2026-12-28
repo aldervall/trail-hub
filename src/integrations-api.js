@@ -103,6 +103,7 @@ function githubStatus(db, config, ws) {
       sweep: Boolean(r.sweep),
       auto_fix: Boolean(r.auto_fix),
       auto_merge: Boolean(r.auto_merge),
+      bump_version: Boolean(r.bump_version),
       last_sweep_at: r.last_sweep_at,
     })),
     findings: counts,
@@ -320,12 +321,13 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     const row = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, String(body.full_name || ''));
     if (!row) return sendJson(res, 404, { error: 'Repository not connected to this project' });
     const flag = (key) => (body[key] === undefined ? row[key] : body[key] ? 1 : 0);
-    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ?, auto_fix = ?, auto_merge = ? WHERE workspace_id = ? AND full_name = ?').run(
+    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ?, auto_fix = ?, auto_merge = ?, bump_version = ? WHERE workspace_id = ? AND full_name = ?').run(
       flag('enabled'),
       flag('review_prs'),
       flag('sweep'),
       flag('auto_fix'),
       flag('auto_merge'),
+      flag('bump_version'),
       ws.id,
       row.full_name,
     );
@@ -369,7 +371,7 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     const repoRow = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, row.repo);
     if (!repoRow || !improvements?.reviewer) return sendJson(res, 409, { error: 'GitHub is not connected for this repository' });
     try {
-      const issue = await improvements.reviewer.openIssue(ws, repoRow, row.id, row);
+      const issue = await improvements.reviewer.openFinding(ws, repoRow, row);
       return sendJson(res, 200, { ok: true, url: issue?.html_url || '' });
     } catch (err) {
       return sendJson(res, 502, { error: err.message });
