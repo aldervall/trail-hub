@@ -22,6 +22,25 @@ const clip = (text, n = MAX_RESULT_CHARS) => {
 };
 const toolName = (s) => String(s).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 64);
 
+/** One page of numbered lines. Stays under MAX_RESULT_CHARS so the closing note is never clipped. */
+function pageLines(text, startLine) {
+  const lines = String(text ?? '').split('\n');
+  if (lines.length > 1 && lines.at(-1) === '') lines.pop();
+  const start = Math.max(1, Math.trunc(Number(startLine)) || 1);
+  if (start > lines.length) return `The file has only ${lines.length} lines.`;
+  const room = MAX_RESULT_CHARS - 100;
+  let out = '';
+  let next = start;
+  while (next <= lines.length) {
+    const line = `${next}: ${lines[next - 1]}`;
+    if (out && out.length + line.length + 1 > room) break;
+    out += `${clip(line, room)}\n`;
+    next += 1;
+  }
+  const range = `lines ${start}-${next - 1} of ${lines.length}`;
+  return next > lines.length ? `${out}(end of file, ${range})` : `${out}(${range}; use start_line ${next} for more)`;
+}
+
 /** Built-in tools plus the allowed MCP tools for one project. */
 export function projectTools({ db, config, workspace, mcpPool = null, github = null, fetchImpl = fetch }) {
   const tools = [
@@ -58,11 +77,11 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
       },
       {
         name: 'read_repo_file',
-        description: `Read one file from ${repo}.`,
-        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-        async run({ path }) {
+        description: `Read one file from ${repo}, one page at a time. Each line starts with its number ("12: "), which is not part of the file. Use start_line to read further.`,
+        parameters: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'integer', minimum: 1 } }, required: ['path'] },
+        async run({ path, start_line: startLine = 1 }) {
           const file = await client.getFile(installationId, repo, String(path || ''), ref);
-          return file ? clip(file.text) : 'There is no file at that path.';
+          return file ? pageLines(file.text, startLine) : 'There is no file at that path.';
         },
       },
     );
