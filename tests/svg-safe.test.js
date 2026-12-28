@@ -13,6 +13,12 @@ describe('SVG filter for slide diagrams', () => {
     assert.equal(safeSvg(safeSvg(svg)), svg, 'filtering twice changes nothing');
   });
 
+  it('keeps the basic character references, also when filtering twice', () => {
+    const svg = '<svg aria-label="A &amp; B"><style>.a &gt; .b { fill: red; }</style><rect class="b"/></svg>';
+    assert.equal(safeSvg(svg.replace('&gt;', '>')), svg);
+    assert.equal(safeSvg(svg), svg);
+  });
+
   it('drops every way to run script or reach outside the drawing', () => {
     const bad = [
       '<svg/onload=alert(1)><rect/></svg>',
@@ -22,6 +28,8 @@ describe('SVG filter for slide diagrams', () => {
       '<svg><use href="data:image/svg+xml,<svg onload=alert(1)>"/></svg>',
       '<svg><image href="https://evil.example/pixel.png"/><rect style="fill:url(https://evil.example/x)"/></svg>',
       '<svg><style>@import url(https://evil.example/a.css);</style></svg>',
+      '<svg style="background-image:url&lpar;https://evil.example/x.png&rpar;"><rect/></svg>',
+      '<svg><style>&commat;import "https://evil.example/a.css";</style></svg>',
       '<svg><foreignObject><img src=x onerror=alert(1)></foreignObject><script>alert(1)</script></svg>',
       '<svg><script>alert(1)',
       '<svg><title><style></title><img src=x onerror=alert(1)></style></title></svg>',
