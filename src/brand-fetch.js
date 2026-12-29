@@ -52,7 +52,7 @@ function parseAttrs(tag) {
 function resolveAbsUrl(href, baseUrl) {
   if (!href || href.startsWith('data:') || href.startsWith('javascript:')) return null;
   try {
-    return new URL(href.trim(), baseUrl).toString();
+    return new URL(decodeHtmlEntities(href), baseUrl).toString();
   } catch {
     return null;
   }
