@@ -197,7 +197,12 @@ function extractFonts(html, cssText) {
     const famRe = /family=([^&:;|"'<>]+)/gi;
     let fm;
     while ((fm = famRe.exec(gm[0]))) {
-      const fam = decodeURIComponent(fm[1]);
+      let fam;
+      try {
+        fam = decodeURIComponent(fm[1]);
+      } catch {
+        continue; // malformed percent sequence: skip this family only
+      }
       const role = /mono|code/i.test(fam)
         ? 'code'
         : found.length === 0
