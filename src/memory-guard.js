@@ -32,7 +32,10 @@ const SECRET_RULES = [
   { name: 'JWT token', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
   {
     name: 'URL with embedded credentials',
-    re: /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s:/@]*:[^\s/@]{4,}@[^\s/]+/i,
+    // Stops at the first host character, so a second URL joined by a comma is still checked.
+    re: /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s:/@]*:([^\s/@]{4,})@[^\s/]/i,
+    checkCapture: 1,
+    shaIsSecret: true, // 40 hex characters in the password position are a credential, not a commit
   },
   {
     name: 'Bearer or Basic auth header',
@@ -60,7 +63,7 @@ export function secretReason(text) {
       if (rule.checkCapture !== undefined) {
         const captured = String(m[rule.checkCapture] || '').trim();
         if (!captured || PLACEHOLDER_RE.test(captured)) continue;
-        if (/^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
+        if (!rule.shaIsSecret && /^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
         const restOfLine = s.slice(m.index + m[0].length).split('\n', 1)[0];
         if (ENV_REF_RE.test(captured) && !LITERAL_FALLBACK_RE.test(restOfLine)) continue;
       }
