@@ -175,4 +175,25 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     const brand = await fetchBrandFromWebsite('site.example', tempDir, site, { lookup });
     assert.deepEqual([brand.website, brand.siteName], ['https://www.site.example/', 'Site']);
   });
+
+  it('decodes &amp; in a logo URL before requesting it', async () => {
+    const lookup = async () => [{ address: '93.184.216.34' }];
+    const logoUrl = 'https://site.example/_next/image?url=%2Flogo.png&w=256&q=75';
+    const fetched = [];
+    const site = async (url) => {
+      fetched.push(url);
+      if (url === 'https://site.example/') {
+        return new Response('<img class="logo" src="/_next/image?url=%2Flogo.png&amp;w=256&amp;q=75">', {
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      return url === logoUrl
+        ? new Response('png', { headers: { 'content-type': 'image/png' } })
+        : new Response('', { status: 404 });
+    };
+    const brand = await fetchBrandFromWebsite('site.example', tempDir, site, { lookup });
+    assert.deepEqual(fetched, ['https://site.example/', logoUrl]);
+    assert.equal(brand.logo_candidates[0].url, logoUrl);
+    assert.match(brand.logo_url, /^\/uploads\/brand-.+\.png$/);
+  });
 });
