@@ -6,15 +6,15 @@ describe('SVG filter for slide diagrams', () => {
   it('keeps a normal diagram, gradients, markers, classes and text included', () => {
     const svg =
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><defs><linearGradient id="g"><stop offset="0" stop-color="#E5534B"/></linearGradient>' +
-      '<marker id="a" orient="auto"><path d="M0 0L6 3L0 6z"/></marker></defs><style>.box { fill: url(#g); }</style>' +
-      '<g class="box"><rect x="1" y="2" width="100" height="40" rx="8" style="stroke:#fff"/><text x="5" y="9">Åsa &amp; co</text></g>' +
+      '<marker id="a" orient="auto"><path d="M0 0L6 3L0 6z"/></marker></defs>' +
+      '<g class="box" fill="url(#g)"><rect x="1" y="2" width="100" height="40" rx="8" style="stroke:#fff"/><text x="5" y="9">Åsa &amp; co</text></g>' +
       '<line x1="0" y1="0" x2="9" y2="9" marker-end="url(#a)"/><use href="#a"/><image href="/uploads/logo.png"/></svg>';
     assert.equal(safeSvg(`Here it is:\n${svg}\nDone`), svg);
     assert.equal(safeSvg(safeSvg(svg)), svg, 'filtering twice changes nothing');
   });
 
   it('keeps the basic character references, also when filtering twice', () => {
-    const svg = '<svg aria-label="A &amp; B"><style>.a &gt; .b { fill: red; }</style><rect class="b"/></svg>';
+    const svg = '<svg aria-label="A &amp; B"><text>2 &gt; 1</text><rect class="b"/></svg>';
     assert.equal(safeSvg(svg.replace('&gt;', '>')), svg);
     assert.equal(safeSvg(svg), svg);
   });
@@ -28,10 +28,13 @@ describe('SVG filter for slide diagrams', () => {
     }
     const nested = safeSvg('<svg><title><style><g>.a { fill: url(https://evil.example/x); }</g></style></title></svg>');
     assert.doesNotMatch(nested, /evil\.example/);
-    assert.equal(
-      safeSvg('<svg><style>.a { fill: red; }<!-- note -->.b { fill: blue; }</style></svg>'),
-      '<svg><style>.a { fill: red; } .b { fill: blue; }</style></svg>',
-    );
+  });
+
+  it('drops a style element with its CSS, which would restyle the whole page, and keeps the shapes after it', () => {
+    const shapes = '<rect width="10" height="10" fill="red" style="stroke:#fff"/><circle r="4" fill="blue"/>';
+    const out = safeSvg(`<svg><style>body{display:none}</style>${shapes}</svg>`);
+    assert.doesNotMatch(out, /<style|display:none/i);
+    assert.equal(out, `<svg>${shapes}</svg>`);
   });
 
   it('drops every way to run script or reach outside the drawing', () => {
