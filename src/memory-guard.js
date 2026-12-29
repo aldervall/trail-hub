@@ -32,7 +32,7 @@ const SECRET_RULES = [
   { name: 'JWT token', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
   {
     name: 'URL with embedded credentials',
-    re: /\bhttps?:\/\/[^\s:/@]+:[^\s/@]{4,}@[^\s/]+/i,
+    re: /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s:/@]*:[^\s/@]{4,}@[^\s/]+/i,
   },
   {
     name: 'Bearer or Basic auth header',

@@ -123,6 +123,22 @@ describe('Trail-Code parity memory logic', () => {
     assert.equal(secretReason('API_KEY=your_api_key_here\nDB_PASSWORD=<your-password>'), null);
   });
 
+  it('detects passwords in database URLs but allows URLs without credentials', () => {
+    for (const text of [
+      'DATABASE_URL=postgres://app:Zk49vQp7LmX2@db.internal:5432/app',
+      'postgresql://app:Zk49vQp7LmX2@db.internal/app',
+      'mysql://app:Zk49vQp7LmX2@db.internal:3306/app',
+      'mongodb+srv://app:Zk49vQp7LmX2@cluster0.internal/app',
+      'redis://:Zk49vQp7LmX2@cache.internal:6379/0',
+      'amqps://app:Zk49vQp7LmX2@queue.internal/jobs',
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+    for (const text of ['postgres://localhost:5432/app', 'redis://cache.internal:6379/0']) {
+      assert.equal(secretReason(text), null, text);
+    }
+  });
+
   it('splits camelCase/snake_case identifiers and folds plurals/verbs', () => {
     assert.deepEqual(splitIdentifier('NormalizeBox'), ['Normalize', 'Box']);
     assert.deepEqual(splitIdentifier('max_retries'), ['max', 'retries']);
