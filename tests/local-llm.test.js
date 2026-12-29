@@ -36,6 +36,7 @@ describe('tolerant JSON from the small local model', () => {
   it('fixes a closer of the wrong kind and a trailing comma', () => {
     assert.equal(parseJsonObject('{"findings":[{"a":1},{"a":2}}').findings.length, 2);
     assert.equal(parseJsonObject('{"findings":[{"a":1},{"a":2},').findings.length, 2);
+    assert.equal(repairJson('{"findings":[{"a":1},'), '{"findings":[{"a":1}]}');
   });
 
   it('does not count brackets inside strings', () => {

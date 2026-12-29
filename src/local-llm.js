@@ -91,7 +91,7 @@ export function repairJson(text) {
     out += ch;
   }
   if (!safe) return null;
-  const kept = out.slice(0, safe.length).replace(/,\s*$/, '');
+  const kept = out.slice(0, safe.length);
   return kept + safe.open.reverse().join('');
 }
 
