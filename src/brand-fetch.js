@@ -44,7 +44,7 @@ function parseAttrs(tag) {
   const re = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
   let m;
   while ((m = re.exec(tag))) {
-    attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+    attrs[m[1].toLowerCase()] = decodeHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
   }
   return attrs;
 }
@@ -354,9 +354,9 @@ export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetc
     const a = parseAttrs(mm[0]);
     const name = (a.name || a.property || '').toLowerCase();
     if ((name === 'description' || name === 'og:description') && a.content && !description) {
-      description = decodeHtmlEntities(a.content);
+      description = a.content;
     } else if (name === 'og:site_name' && a.content && !siteName) {
-      siteName = decodeHtmlEntities(a.content);
+      siteName = a.content;
     } else if (name === 'theme-color' && a.content) {
       themeColors.push(a.content);
     }
