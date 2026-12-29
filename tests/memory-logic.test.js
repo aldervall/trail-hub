@@ -155,6 +155,22 @@ describe('Trail-Code parity memory logic', () => {
     }
   });
 
+  it('allows placeholder passwords in URLs but still detects real ones', () => {
+    for (const text of [
+      'postgres://app:${DB_PASSWORD}@db:5432/app',
+      'DATABASE_URL=postgres://app:${DB_PASSWORD}@db:5432/app',
+      'postgres://app:<your-password>@db/app',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+    for (const text of [
+      'postgres://app:${DB_PASSWORD}@db,postgres://app:Zk49vQp7LmX2@db.internal/app',
+      'https://app:418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f@git.internal/app',
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+  });
+
   it('splits camelCase/snake_case identifiers and folds plurals/verbs', () => {
     assert.deepEqual(splitIdentifier('NormalizeBox'), ['Normalize', 'Box']);
     assert.deepEqual(splitIdentifier('max_retries'), ['max', 'retries']);
