@@ -52,7 +52,7 @@ describe('checking uncertain findings again', () => {
       if (!String(url).includes('/chat/completions')) return new Response('{}', { status: 404 });
       prompts.push(JSON.parse(init.body).messages.map((m) => m.content).join('\n'));
       if (answer instanceof Error) throw answer;
-      const content = typeof answer === 'string' ? answer : JSON.stringify({ checks: answer });
+      const content = JSON.stringify({ checks: answer });
       return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
     };
     reviewer = createGitHubReviewer(db, config, { client, fetchImpl });
