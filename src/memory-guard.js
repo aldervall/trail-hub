@@ -22,7 +22,8 @@ const LITERAL_FALLBACK_RE = /(?:\|\||\?\?|=)\s*["'`]|(?:\bor|,)\s*["']/;
 const SECRET_RULES = [
   { name: 'PEM private key', re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
   { name: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/ },
-  { name: 'OpenAI API key', re: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{24,}\b/ },
+  // Without a known prefix, a digit or capital is required, so `sk-learn-...` style names are not keys.
+  { name: 'OpenAI API key', re: /\bsk-(?:proj-|live-|test-|(?=[a-z_-]{0,40}[A-Z0-9]))[A-Za-z0-9_-]{24,}\b/ },
   { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{28,}\b/ },
   { name: 'GitHub token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b/ },
   { name: 'AWS access key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
