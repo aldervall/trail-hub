@@ -65,13 +65,10 @@ function jsoncToJson(text) {
       i = end < 0 ? text.length : end + 2;
       continue;
     }
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < text.length && /\s/.test(text[j])) j += 1;
-      if (text[j] === '}' || text[j] === ']') {
-        i += 1;
-        continue;
-      }
+    if (ch === '}' || ch === ']') {
+      // Comments are already gone from `out`, so only whitespace can follow the comma.
+      const kept = out.trimEnd();
+      if (kept.endsWith(',')) out = kept.slice(0, -1);
     }
     out += ch;
     i += 1;
