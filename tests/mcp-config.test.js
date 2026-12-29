@@ -64,6 +64,25 @@ http_headers = { "X-Region" = "us-east-1" }
     assert.equal(one.entries[0].name, 'figma');
   });
 
+  it('parses multi-line TOML arrays', () => {
+    const { entries } = parseMcpConfig(`[mcp_servers.docs]
+command = "npx"
+args = [
+  "-y", # skip the prompt [y/n
+  "some-server",
+
+  "--port=1",
+  "a]b",
+]
+
+[mcp_servers.docs.env]
+MY_KEY = "value"
+`);
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0].command, ['npx', '-y', 'some-server', '--port=1', 'a]b']);
+    assert.deepEqual(entries[0].env, [['MY_KEY', 'value']]);
+  });
+
   it('ignores inline TOML comments but keeps # inside quotes', () => {
     const { entries } = parseMcpConfig(`# whole-line comment
 [mcp_servers.docs] # note

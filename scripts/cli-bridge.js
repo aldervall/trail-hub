@@ -207,7 +207,13 @@ export function createBridgeServer(overrides = {}) {
   }
 
   return createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    let url;
+    try {
+      // Fixed base: the Host header is untrusted and only the path and query are used.
+      url = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return sendJson(res, 400, { error: { message: 'Invalid request URL' } });
+    }
     const path = url.pathname;
 
     if (path === '/health' && req.method === 'GET') {
