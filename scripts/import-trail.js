@@ -22,7 +22,8 @@ export function parseTrailMarkdown(raw, filename = '') {
   let body = text.trim();
 
   if (text.startsWith('---\n')) {
-    const end = text.indexOf('\n---\n', 4);
+    // The added newline also matches a closing --- at the very end of the file.
+    const end = `${text}\n`.indexOf('\n---\n', 4);
     if (end !== -1) {
       const yamlBlock = text.slice(4, end);
       body = text.slice(end + 5).trim();
