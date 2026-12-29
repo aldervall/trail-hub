@@ -85,6 +85,50 @@ Always return new state objects.`;
     }
   });
 
+  it('keeps the superseded or archived status of imported learnings', () => {
+    const root = mkdtempSync(join(tmpdir(), 'trail-import-test-'));
+    try {
+      const dir = join(root, 'delta-app', '.trail', 'learnings');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, '2026-11-01-retired.md'),
+        '---\ntitle: "Deploy through FTP"\nstatus: superseded\nalways_follow: true\n---\n\nUpload the build folder by hand.',
+      );
+      writeFileSync(
+        join(dir, '2026-11-02-shelved.md'),
+        '---\ntitle: "Weekly newsletter wording"\nstatus: archived\n---\n\nGreet subscribers by first name.',
+      );
+      writeFileSync(
+        join(dir, '2026-11-03-current.md'),
+        '---\ntitle: "Cache database queries"\n---\n\nStore results for one minute.',
+      );
+      const found = discoverTrailRepos([root]);
+      const db = openDatabase(':memory:');
+      createUserWithStarterWorkspace(db, { username: 'nial', password: 'password123', displayName: 'Niklas' });
+
+      const firstRun = importIntoDatabase(db, found);
+      assert.equal(firstRun.imported, 3);
+
+      const ws = db.prepare("SELECT id FROM workspaces WHERE slug = 'delta-app'").get();
+      const all = listLearnings(db, ws.id, { status: 'all' });
+      const statusOf = (title) => all.find((l) => l.title === title)?.status;
+      assert.equal(statusOf('Deploy through FTP'), 'superseded');
+      assert.equal(statusOf('Weekly newsletter wording'), 'archived');
+      assert.equal(statusOf('Cache database queries'), 'active');
+      assert.deepEqual(
+        listLearnings(db, ws.id).map((l) => l.title),
+        ['Cache database queries'],
+      );
+
+      const secondRun = importIntoDatabase(db, found);
+      assert.equal(secondRun.imported, 0);
+      assert.equal(secondRun.skipped, 3);
+      db.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('skips a learning file that cannot be read instead of aborting the import', () => {
     const root = mkdtempSync(join(tmpdir(), 'trail-import-test-'));
     try {
