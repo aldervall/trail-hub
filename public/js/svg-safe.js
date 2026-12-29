@@ -101,7 +101,9 @@ export function safeSvg(raw) {
       last += end;
       continue;
     }
-    if (inStyle || !KEEP.has(tag)) continue; // a style holds only text
+    // A style holds only text. An empty <style/> is dropped: inside title/desc the browser parses
+    // by HTML rules and ignores the slash, so the unchecked text after it would become CSS.
+    if (inStyle || !KEEP.has(tag) || (tag === 'style' && selfClosed)) continue;
     let attrs = '';
     const seen = new Set();
     for (const [, key, dq, sq, bare] of rest.matchAll(ATTR)) {
