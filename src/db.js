@@ -528,7 +528,7 @@ export function openDatabase(dbPath) {
       updated_at TEXT NOT NULL
     );
 
-    -- How often the local AI works on its own ('memory', 'github'). No row: server settings.
+    -- How often the local AI works on its own ('memory', 'github'). No row, or interval_ms 0: server settings.
     CREATE TABLE IF NOT EXISTS local_ai_schedules (
       id TEXT PRIMARY KEY,
       enabled INTEGER NOT NULL DEFAULT 1,

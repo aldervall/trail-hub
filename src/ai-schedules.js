@@ -35,13 +35,15 @@ export function saveAiSchedule(db, config, id, { enabled, intervalMinutes }, use
   if (intervalMinutes !== undefined && (!Number.isInteger(intervalMinutes) || intervalMinutes < MIN_MINUTES || intervalMinutes > MAX_MINUTES)) {
     throw bad(`"interval_minutes" must be a whole number from ${MIN_MINUTES} to ${MAX_MINUTES}`);
   }
+  // 0 means no interval was chosen, so the schedule keeps following the server settings.
+  const savedMs = db.prepare('SELECT interval_ms FROM local_ai_schedules WHERE id = ?').get(id)?.interval_ms ?? 0;
   db.prepare(
     `INSERT INTO local_ai_schedules (id, enabled, interval_ms, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_ms = excluded.interval_ms, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
   ).run(
     id,
     (enabled ?? current.enabled) ? 1 : 0,
-    intervalMinutes === undefined ? current.intervalMs : intervalMinutes * 60_000,
+    intervalMinutes === undefined ? savedMs : intervalMinutes * 60_000,
     user?.id || null,
     new Date().toISOString(),
   );
