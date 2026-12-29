@@ -230,7 +230,7 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
         summary.skipped++;
         continue;
       }
-      createLearning(
+      const saved = createLearning(
         db,
         ws.id,
         { id: admin.id, display_name: parsed.author || admin.display_name },
@@ -244,6 +244,10 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
           always_follow: parsed.always_follow,
         },
       );
+      // createLearning only saves active or held items, so set a retired status afterwards.
+      if (parsed.status !== 'active') {
+        db.prepare('UPDATE learnings SET status = ? WHERE id = ?').run(parsed.status, saved.id);
+      }
       existingTitles.add(parsed.title.trim().toLowerCase());
       repoImported++;
       summary.imported++;
