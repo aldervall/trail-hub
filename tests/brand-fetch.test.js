@@ -139,6 +139,33 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     );
   });
 
+  it('decodes &amp; in logo URLs before requesting them', async () => {
+    const logoUrl = 'https://next-brand.se/_next/image?url=%2Flogo.png&w=256&q=75';
+    const requested = [];
+    const fetchImpl = async (rawUrl) => {
+      const u = String(rawUrl);
+      requested.push(u);
+      if (u === 'https://next-brand.se/') {
+        return new Response(
+          '<html><body><img alt="Logo" src="/_next/image?url=%2Flogo.png&amp;w=256&amp;q=75"></body></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+      if (u === logoUrl) {
+        return new Response('png-bytes', { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const brand = await fetchBrandFromWebsite('https://next-brand.se/', tempDir, fetchImpl, {
+      lookup: async () => [{ address: '93.184.216.34' }],
+    });
+
+    assert.ok(requested.includes(logoUrl));
+    assert.equal(brand.logo_candidates[0].url, logoUrl);
+    assert.match(brand.logo_url, /^\/uploads\/brand-.*\.png$/);
+  });
+
   it('blocks loopback and metadata SSRF targets', async () => {
     const res = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/brand/fetch`, {
       method: 'POST',
