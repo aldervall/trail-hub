@@ -2,9 +2,24 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
-import { createGitHubClient } from '../src/github.js';
+import { createGitHubClient, readState, signState } from '../src/github.js';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+
+describe('GitHub install state', () => {
+  const secret = 'state-secret';
+
+  it('rejects a signature with non-ASCII characters instead of throwing', () => {
+    assert.equal(readState(secret, 'abc.' + 'é'.repeat(43)), null);
+  });
+
+  it('accepts a signed state until it expires', () => {
+    const now = Date.now();
+    const state = signState(secret, { workspaceId: 'w1', userId: 'u1' }, now);
+    assert.deepEqual(readState(secret, state, now + 9 * 60_000), { workspaceId: 'w1', userId: 'u1', issuedAt: now });
+    assert.equal(readState(secret, state, now + 11 * 60_000), null);
+  });
+});
 
 describe('GitHub client when GitHub does not answer', () => {
   let server;

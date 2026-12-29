@@ -37,8 +37,9 @@ export function signState(secret, { workspaceId, userId }, now = Date.now()) {
 export function readState(secret, state, now = Date.now()) {
   const [body, mac] = String(state || '').split('.');
   if (!body || !mac) return null;
-  const expected = createHmac('sha256', `github-state:${secret}`).update(body).digest('base64url');
-  if (expected.length !== mac.length || !timingSafeEqual(Buffer.from(expected), Buffer.from(mac))) return null;
+  const expected = Buffer.from(createHmac('sha256', `github-state:${secret}`).update(body).digest('base64url'));
+  const given = Buffer.from(mac);
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
   try {
     const data = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (!data?.w || !data?.u || Number(data.e) < now) return null;
