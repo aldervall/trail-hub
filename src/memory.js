@@ -227,9 +227,17 @@ export function createLearning(db, workspaceId, user, payload) {
 
   if (replacesId) {
     const prev = db
-      .prepare('SELECT id FROM learnings WHERE id = ? AND workspace_id = ?')
+      .prepare('SELECT id, scope, author_id FROM learnings WHERE id = ? AND workspace_id = ?')
       .get(replacesId, workspaceId);
-    if (!prev) throw new Error('replaces_id not found in workspace');
+    // Another person's personal note looks the same as a missing one.
+    if (!prev || (prev.scope === 'personal' && prev.author_id !== (user?.id || null))) {
+      throw new Error('replaces_id not found in workspace');
+    }
+    if (scope === 'personal' && prev.scope !== 'personal') {
+      const err = new Error('A personal note cannot replace a shared note');
+      err.status = 422;
+      throw err;
+    }
     db.prepare("UPDATE learnings SET status = 'superseded', updated_at = ? WHERE id = ?").run(
       ts,
       replacesId,
