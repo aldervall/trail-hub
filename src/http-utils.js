@@ -87,6 +87,8 @@ export function serveStaticFile(res, baseDir, relPath) {
   const stream = createReadStream(fullPath);
   // The 200 headers are already written, so a failed read can only drop this response.
   stream.on('error', () => res.destroy());
+  // pipe() only unpipes when the client leaves early; destroy the stream so its file is closed.
+  res.on('close', () => stream.destroy());
   stream.pipe(res);
   return true;
 }
