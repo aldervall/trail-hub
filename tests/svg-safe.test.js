@@ -34,6 +34,15 @@ describe('SVG filter for slide diagrams', () => {
     );
   });
 
+  it('drops a self-closed style, so the text after it in a title or desc never becomes CSS', () => {
+    for (const tag of ['title', 'desc']) {
+      const text = '@import "https://evil.example/a.css";';
+      const out = safeSvg(`<svg><${tag}><style/>${text}</${tag}></svg>`);
+      assert.doesNotMatch(out, /<style/i);
+      assert.equal(out, `<svg><${tag}>${text}</${tag}></svg>`);
+    }
+  });
+
   it('drops every way to run script or reach outside the drawing', () => {
     const bad = [
       '<svg/onload=alert(1)><rect/></svg>',
