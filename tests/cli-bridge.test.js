@@ -89,6 +89,14 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.ok(data.choices[0].message.content.includes('/mock/agy'));
   });
 
+  it('answers 400 to a malformed URL and keeps serving', async () => {
+    const bad = await fetch(`${baseUrl}//`);
+    assert.equal(bad.status, 400);
+
+    const h = await fetch(`${baseUrl}/health`);
+    assert.equal(h.status, 200);
+  });
+
   it('routes /claude/v1/chat/completions to claude -p', async () => {
     const res = await fetch(`${baseUrl}/claude/v1/chat/completions`, {
       method: 'POST',
