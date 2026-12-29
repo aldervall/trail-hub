@@ -111,6 +111,22 @@ describe('Trail-Code parity memory logic', () => {
     assert.equal(secretReason('Commit 418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f fixed retries'), null);
   });
 
+  it('detects OpenAI keys but allows hyphenated words starting with sk-', () => {
+    for (const text of [
+      'Use sk-aB3dE6gH9jK2mN5pQ8sT1vW4 in prod',
+      'Use sk-proj-aB3dE6gH9jK2mN5pQ8sT1vW4 in prod',
+      'Use sk-proj-abcdefghijklmnopqrstuvwx in prod',
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+    for (const text of [
+      'See sk-learn-pipeline-with-custom-transformers for the setup',
+      'sk-learn how to deploy the memory sync service',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+  });
+
   it('detects a real secret that follows a placeholder or git SHA', () => {
     assert.ok(secretReason('Set OPENAI_API_KEY=$OPENAI_API_KEY and DB_PASSWORD=hunter2hunter2'));
     assert.ok(secretReason('API_KEY=your_api_key_here\nDB_PASSWORD=real_secret_value_123456'));
