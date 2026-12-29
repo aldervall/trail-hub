@@ -78,6 +78,19 @@ describe('local AI task ranking', () => {
     assert.ok(busy.score > 0);
   });
 
+  it('keeps the raised limit of a busy repo for the day while its list gets shorter', () => {
+    assert.equal(fixLimit(5, 1, 0), 3);
+    assert.equal(fixLimit(4, 1, 1), 3);
+    assert.equal(fixLimit(3, 1, 2), 3);
+    assert.equal(fixLimit(2, 1, 1), 1, 'was never a busy repo today');
+  });
+
+  it('goes on fixing a busy repo after its first fix of the day', () => {
+    const fix = rankProject({ now, repos: [repo({ fix: { open: 4, today: 1, base: 1 } })] }).find((c) => c.task === 'fix');
+    assert.ok(fix.score > 0);
+    assert.equal(fix.stuck, undefined);
+  });
+
   it('does not sweep a repo again before the GitHub interval', () => {
     const sweep = rankProject({ now, repos: [repo({ sweep: { lastSweepAt: at(HOUR / 4) } })] }).find((c) => c.task === 'sweep');
     assert.equal(sweep.score, 0);
