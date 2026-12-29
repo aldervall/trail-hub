@@ -198,15 +198,22 @@ function stripTomlComment(line) {
   return line;
 }
 
+/** Count of [ minus ] in one line of TOML, ignoring brackets inside quotes. */
+function bracketBalance(line) {
+  const bare = line.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '');
+  return bare.split('[').length - bare.split(']').length;
+}
+
 /**
  * Minimal TOML reader for Codex's [mcp_servers.<name>] tables. Anything else
  * in the file is ignored, rather than pretending to support all of TOML.
  */
 function parseCodexToml(text) {
   const servers = new Map();
+  const lines = String(text).split(/\r?\n/);
   let current = null;
-  for (const line of String(text).split(/\r?\n/)) {
-    const trimmed = stripTomlComment(line).trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = stripTomlComment(lines[i]).trim();
     if (!trimmed) continue;
     const header = trimmed.match(/^\[mcp_servers\.(.+?)\]$/);
     if (header) {
@@ -225,7 +232,19 @@ function parseCodexToml(text) {
     const eq = trimmed.indexOf('=');
     if (eq < 0) continue;
     const key = tomlKey(trimmed.slice(0, eq));
-    const value = tomlValue(trimmed.slice(eq + 1));
+    let rawValue = trimmed.slice(eq + 1).trim();
+    if (rawValue.startsWith('[')) {
+      // An array may span lines: keep reading until its brackets close.
+      let open = bracketBalance(rawValue);
+      while (open > 0) {
+        i += 1;
+        if (i >= lines.length) throw new Error('Unclosed array in TOML config');
+        const next = stripTomlComment(lines[i]).trim();
+        rawValue += ` ${next}`;
+        open += bracketBalance(next);
+      }
+    }
+    const value = tomlValue(rawValue);
     if (current.section === 'env') current.server.env = { ...(current.server.env || {}), [key]: value };
     else if (current.section === 'http_headers') current.server.headers = { ...(current.server.headers || {}), [key]: value };
     else current.server[key] = value;
