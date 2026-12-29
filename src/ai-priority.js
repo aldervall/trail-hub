@@ -22,7 +22,7 @@ export const SOLVE_FIRST = 10; // with more open issues than this, no new proble
  */
 export function fixLimit(open, base = 1, today = 0) {
   if (open + today >= LONG_BACKLOG) return Math.max(base * 3, BUSY_FIX_LIMIT);
-  return open >= BUSY_REPO_ISSUES ? Math.max(base, BUSY_FIX_LIMIT) : base;
+  return open + today >= BUSY_REPO_ISSUES ? Math.max(base, BUSY_FIX_LIMIT) : base;
 }
 
 /** Name of one task on one repo in `signals.held`. */
