@@ -105,6 +105,18 @@ http_headers = { "X-Channel" = "#general" } # note
     assert.deepEqual(entries[1].headers, { 'X-Channel': '#general' });
   });
 
+  it('strips trailing commas that are followed by comments', () => {
+    const line = parseMcpConfig('{"mcpServers":{"a":{"command":"npx", // launcher\n}}}');
+    assert.deepEqual(line.entries[0].command, ['npx']);
+    const block = parseMcpConfig('{"mcpServers":{"a":{"command":"npx","args":["-y", /* yes */ ], /* end */ }}}');
+    assert.deepEqual(block.entries[0].command, ['npx', '-y']);
+  });
+
+  it('keeps commas before brackets inside JSON strings', () => {
+    const { entries } = parseMcpConfig('{"mcpServers":{"a":{"command":"npx","args":["x,}","y, ]",],}}}');
+    assert.deepEqual(entries[0].command, ['npx', 'x,}', 'y, ]']);
+  });
+
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
