@@ -167,7 +167,7 @@ export function createLlmHandler(
     try {
       body = await readJsonBody(req, MAX_BODY);
     } catch (err) {
-      return sendJson(res, 400, { error: { message: err.message || 'Invalid JSON' } });
+      return sendJson(res, err.status || 400, { error: { message: err.message || 'Invalid JSON' } });
     }
     if (!Array.isArray(body.messages) || !body.messages.length) {
       return sendJson(res, 400, { error: { message: 'messages array is required' } });
