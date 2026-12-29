@@ -25,6 +25,8 @@ const SHOT_RE = /(^|[/_-])(screenshot|readme-hero|hero|preview|demo)[^/]*\.(png|
 const LOGO_RE = /(^|[/_-])(logo|banner)[^/]*\.(svg|png)$/i;
 const BADGE_RE = /shields\.io|badge/i;
 const TAGS_OK = new Set(['br', 'details', 'summary', 'kbd', 'sub', 'sup']);
+// A backtick fence has no more backticks on its line: ```code``` on one line is inline code.
+const FENCE_RE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/;
 
 /** Runs `fn` on the parts of the text that are not code; fenced blocks and `code` stay as they are. */
 export function outsideCode(md, fn) {
@@ -36,7 +38,7 @@ export function outsideCode(md, fn) {
     prose = [];
   };
   for (const line of String(md).split('\n')) {
-    const mark = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    const mark = line.match(FENCE_RE)?.[1];
     if (fence) {
       out.push(line);
       if (mark && mark[0] === fence[0] && mark.length >= fence.length && line.trim() === mark) fence = '';
@@ -60,7 +62,7 @@ const proseOf = (md) => {
 function* linesOf(md) {
   let fence = '';
   for (const line of String(md).split('\n')) {
-    const mark = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    const mark = line.match(FENCE_RE)?.[1];
     if (fence) {
       yield { line, code: true, edge: false };
       if (mark && mark[0] === fence[0] && mark.length >= fence.length && line.trim() === mark) fence = '';

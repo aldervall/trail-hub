@@ -8,7 +8,7 @@ import { loadConfig } from '../src/config.js';
 import { createApp } from '../src/server.js';
 import { createGitHubReviewer } from '../src/github-review.js';
 import { rankProject } from '../src/ai-priority.js';
-import { assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, linksOf, lostFacts, mapLinks, missingFor, unbackedFacts } from '../src/readme.js';
+import { assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, linksOf, lostFacts, mapLinks, missingFor, readSections, unbackedFacts } from '../src/readme.js';
 
 const OLD = `# widget
 
@@ -85,6 +85,20 @@ describe('README rules', () => {
   it('reports a missing file linked with a code label', () => {
     assert.deepEqual(brokenLinks('See [`src/gone.js`](src/gone.js)', []), ['src/gone.js']);
     assert.deepEqual(brokenLinks('See [`src/index.js`](src/index.js)', PATHS), []);
+  });
+
+  it('reads on after a one-line ```code``` span', () => {
+    const md = '# x\n\n```npm install```\n\n## Usage\n\n[x](missing.md)\n';
+    assert.deepEqual(readSections(md).map((s) => s.title), ['', 'Usage']);
+    assert.deepEqual(brokenLinks(md, []), ['missing.md']);
+  });
+
+  it('still treats fenced blocks as code, with and without a language', () => {
+    for (const [open, close] of [['```', '```'], ['```bash', '```'], ['````md', '````'], ['~~~', '~~~']]) {
+      const md = `# x\n\n${open}\n## Not a heading\n[x](missing.md)\n${close}\n\n## Usage\n`;
+      assert.deepEqual(readSections(md).map((s) => s.title), ['', 'Usage'], open);
+      assert.deepEqual(brokenLinks(md, []), [], open);
+    }
   });
 
   it('keeps a section the plan forgot, before the license', () => {
