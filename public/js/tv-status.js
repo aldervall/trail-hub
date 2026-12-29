@@ -158,7 +158,7 @@ function lastText(worker, events, now) {
   const checked = stamp(worker?.lastSuccessAt);
   // A check that found nothing to do is still proof of life.
   if (result && checked - result.at < 5 * MIN) return `Last finished ${agoText(now - result.at)}: ${result.text}`;
-  if (!checked) return result ? `Last finished ${agoText(now - result.at)}: ${result.text}` : '';
+  if (!checked) return '';
   return `Last check ${agoText(now - checked)}${result ? `. Last result ${agoText(now - result.at)}: ${result.text}` : ''}`;
 }
 
