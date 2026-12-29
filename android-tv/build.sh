@@ -5,7 +5,7 @@
 #   TV_URL=https://trail.aldervall.se/tv ./build.sh
 #   TV_TOKEN=trl_... ./build.sh                   -> bake a personal auto-login token into the TV URL
 #   VERSION_CODE=4 VERSION_NAME=1.3 ./build.sh    -> bump version for an update
-#   PUBLISH=1 ./build.sh                          -> also copy to ../public/download/trail-tv.apk
+#   PUBLISH=1 ./build.sh                          -> also copy to ../public/download/trail-tv.apk (refused with a token)
 #   REQUIRE_KEYSTORE=1 ./build.sh                 -> fail instead of creating a new signing key (CI)
 #
 # First run downloads JDK 17 + Android command-line tools (~750 MB) into
@@ -23,6 +23,11 @@ if [ -n "${TV_TOKEN:-}" ]; then
   fi
 else
   FULL_TV_URL="$BASE_TV_URL"
+fi
+# The URL is readable in the APK, so a public download must never carry a token.
+if [ "${PUBLISH:-0}" = "1" ] && [[ "$FULL_TV_URL" == *"token="* ]]; then
+  echo "PUBLISH=1 makes the APK public, but the TV URL contains a personal token; refusing to build. Unset TV_TOKEN (and remove any token from TV_URL)." >&2
+  exit 1
 fi
 VERSION_CODE=${VERSION_CODE:-3}
 VERSION_NAME=${VERSION_NAME:-1.2}
