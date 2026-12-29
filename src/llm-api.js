@@ -34,7 +34,7 @@ export function llmSettings(env = process.env) {
     backend,
     models: models.length ? models : defaults,
     concurrency: Math.max(1, Number.parseInt(env.HUB_LLM_CONCURRENCY || '4', 10) || 4),
-    timeoutMs: Number.parseInt(env.AI_TIMEOUT_MS || '240000', 10),
+    timeoutMs: Number.parseInt(env.AI_TIMEOUT_MS || '240000', 10) || 240000,
   };
 }
 
