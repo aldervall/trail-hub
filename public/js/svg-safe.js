@@ -3,11 +3,14 @@
 
 const KEEP = new Set(
   ('svg g path rect circle ellipse line polyline polygon text tspan textpath title desc defs use symbol marker ' +
-    'lineargradient radialgradient stop clippath mask pattern image style filter feblend fecolormatrix fecomponenttransfer ' +
+    'lineargradient radialgradient stop clippath mask pattern image filter feblend fecolormatrix fecomponenttransfer ' +
     'fecomposite fedropshadow feflood fefunca fefuncb fefuncg fefuncr fegaussianblur femerge femergenode femorphology feoffset').split(' '),
 );
-/** Dropped together with everything inside them. Other unknown tags only lose the tag itself. */
-const DROP_CONTENT = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'template', 'noscript', 'math', 'video', 'audio']);
+/**
+ * Dropped together with everything inside them. Other unknown tags only lose the tag itself.
+ * A style is here because its rules would apply to the whole page, not just the drawing.
+ */
+const DROP_CONTENT = new Set(['script', 'style', 'foreignobject', 'iframe', 'object', 'embed', 'template', 'noscript', 'math', 'video', 'audio']);
 const ATTR = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
 const MAX_CHARS = 60_000;
 
@@ -78,13 +81,10 @@ export function safeSvg(raw) {
   let out = '';
   let last = start;
   for (let m = nextTag(source, start); m; m = nextTag(source, last)) {
-    const inStyle = open.at(-1)?.toLowerCase() === 'style';
     const text = source.slice(last, m.at);
     const { closing, name, rest } = m;
     const tag = name.toLowerCase();
-    if (open.length && (!inStyle || cssOk(text))) out += escText(text);
-    // Whatever is removed inside a style leaves a space, so checked pieces can't join into "@import" or "url(".
-    if (inStyle && !(closing && tag === 'style')) out += ' ';
+    if (open.length) out += escText(text);
     last = m.end;
     if (!name) continue;
     if (closing) {
@@ -101,7 +101,7 @@ export function safeSvg(raw) {
       last += end;
       continue;
     }
-    if (inStyle || !KEEP.has(tag)) continue; // a style holds only text
+    if (!KEEP.has(tag)) continue;
     let attrs = '';
     const seen = new Set();
     for (const [, key, dq, sq, bare] of rest.matchAll(ATTR)) {

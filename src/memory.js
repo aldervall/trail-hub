@@ -226,9 +226,12 @@ export function createLearning(db, workspaceId, user, payload) {
   const id = randomUUID();
 
   if (replacesId) {
+    // Personal scope privacy: only the author may replace a personal note
     const prev = db
-      .prepare('SELECT id FROM learnings WHERE id = ? AND workspace_id = ?')
-      .get(replacesId, workspaceId);
+      .prepare(
+        "SELECT id FROM learnings WHERE id = ? AND workspace_id = ? AND (scope != 'personal' OR author_id = ?)",
+      )
+      .get(replacesId, workspaceId, user?.id || null);
     if (!prev) throw new Error('replaces_id not found in workspace');
     db.prepare("UPDATE learnings SET status = 'superseded', updated_at = ? WHERE id = ?").run(
       ts,
