@@ -82,6 +82,17 @@ describe('README rules', () => {
     assert.equal(mapLinks(md, (url) => `../${url}`), 'See [the `a` file](../src/a.js) and `[x](y)`.');
   });
 
+  it('does not take the first word of a footnote for a link', () => {
+    assert.deepEqual(brokenLinks('Text[^1]\n\n[^1]: See the docs', ['README.md']), []);
+    assert.deepEqual(linksOf('Text[^1]\n\n[^1]: See [the docs](docs/a.md)'), ['docs/a.md']);
+    assert.deepEqual(brokenLinks('Text[^1]\n\n[^1]: [gone](docs/gone.md)', ['README.md']), ['docs/gone.md']);
+  });
+
+  it('rewrites a link definition but not a footnote', () => {
+    const md = 'Text[^1] and [a][ref]\n\n[^1]: See the docs\n\n[ref]: docs/a.md';
+    assert.equal(mapLinks(md, (url) => `../${url}`), 'Text[^1] and [a][ref]\n\n[^1]: See the docs\n\n[ref]: ../docs/a.md');
+  });
+
   it('reports a missing file linked with a code label', () => {
     assert.deepEqual(brokenLinks('See [`src/gone.js`](src/gone.js)', []), ['src/gone.js']);
     assert.deepEqual(brokenLinks('See [`src/index.js`](src/index.js)', PATHS), []);

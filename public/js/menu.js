@@ -171,6 +171,7 @@ export function initPalette({ box, input, list, getItems }) {
           .join('')
       : '<p class="muted menu-empty">Nothing matches. Try another word.</p>';
     if (shown.length) mark();
+    else input.setAttribute('aria-activedescendant', '');
   };
   const show = () => {
     closeMenu();

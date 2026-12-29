@@ -111,6 +111,22 @@ describe('Trail-Code parity memory logic', () => {
     assert.equal(secretReason('Commit 418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f fixed retries'), null);
   });
 
+  it('detects OpenAI keys but allows hyphenated words starting with sk-', () => {
+    for (const text of [
+      'Use sk-aB3dE6gH9jK2mN5pQ8sT1vW4 in prod',
+      'Use sk-proj-aB3dE6gH9jK2mN5pQ8sT1vW4 in prod',
+      'Use sk-proj-abcdefghijklmnopqrstuvwx in prod',
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+    for (const text of [
+      'See sk-learn-pipeline-with-custom-transformers for the setup',
+      'sk-learn how to deploy the memory sync service',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+  });
+
   it('detects a real secret that follows a placeholder or git SHA', () => {
     assert.ok(secretReason('Set OPENAI_API_KEY=$OPENAI_API_KEY and DB_PASSWORD=hunter2hunter2'));
     assert.ok(secretReason('API_KEY=your_api_key_here\nDB_PASSWORD=real_secret_value_123456'));
@@ -136,6 +152,22 @@ describe('Trail-Code parity memory logic', () => {
     }
     for (const text of ['postgres://localhost:5432/app', 'redis://cache.internal:6379/0']) {
       assert.equal(secretReason(text), null, text);
+    }
+  });
+
+  it('allows placeholder passwords in URLs but still detects real ones', () => {
+    for (const text of [
+      'postgres://app:${DB_PASSWORD}@db:5432/app',
+      'DATABASE_URL=postgres://app:${DB_PASSWORD}@db:5432/app',
+      'postgres://app:<your-password>@db/app',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+    for (const text of [
+      'postgres://app:${DB_PASSWORD}@db,postgres://app:Zk49vQp7LmX2@db.internal/app',
+      'https://app:418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f@git.internal/app',
+    ]) {
+      assert.ok(secretReason(text), text);
     }
   });
 

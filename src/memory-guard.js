@@ -22,7 +22,8 @@ const LITERAL_FALLBACK_RE = /(?:\|\||\?\?|=)\s*["'`]|(?:\bor|,)\s*["']/;
 const SECRET_RULES = [
   { name: 'PEM private key', re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
   { name: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/ },
-  { name: 'OpenAI API key', re: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{24,}\b/ },
+  // Without a known prefix, a digit or capital is required, so `sk-learn-...` style names are not keys.
+  { name: 'OpenAI API key', re: /\bsk-(?:proj-|live-|test-|(?=[a-z_-]{0,40}[A-Z0-9]))[A-Za-z0-9_-]{24,}\b/ },
   { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{28,}\b/ },
   { name: 'GitHub token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b/ },
   { name: 'AWS access key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
@@ -32,7 +33,10 @@ const SECRET_RULES = [
   { name: 'JWT token', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
   {
     name: 'URL with embedded credentials',
-    re: /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s:/@]*:[^\s/@]{4,}@[^\s/]+/i,
+    // Stops at the first host character, so a second URL joined by a comma is still checked.
+    re: /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s:/@]*:([^\s/@]{4,})@[^\s/]/i,
+    checkCapture: 1,
+    shaIsSecret: true, // 40 hex characters in the password position are a credential, not a commit
   },
   {
     name: 'Bearer or Basic auth header',
@@ -60,7 +64,7 @@ export function secretReason(text) {
       if (rule.checkCapture !== undefined) {
         const captured = String(m[rule.checkCapture] || '').trim();
         if (!captured || PLACEHOLDER_RE.test(captured)) continue;
-        if (/^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
+        if (!rule.shaIsSecret && /^[0-9a-f]{40}$/i.test(captured)) continue; // git sha
         const restOfLine = s.slice(m.index + m[0].length).split('\n', 1)[0];
         if (ENV_REF_RE.test(captured) && !LITERAL_FALLBACK_RE.test(restOfLine)) continue;
       }
