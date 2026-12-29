@@ -38,6 +38,17 @@ Always return new state objects.`;
     assert.ok(parsed.body.includes('Always return new state objects.'));
   });
 
+  it('parses frontmatter when the closing --- has no trailing newline', () => {
+    const parsed = parseTrailMarkdown(
+      '---\ntitle: "Only front matter"\nalways_follow: true\ntouches:\n  - src/a.js\n---',
+      '2026-11-08-fallback.md',
+    );
+    assert.equal(parsed.title, 'Only front matter');
+    assert.equal(parsed.kind, 'rule');
+    assert.deepEqual(parsed.files, ['src/a.js']);
+    assert.equal(parsed.body, 'Only front matter');
+  });
+
   it('discovers .trail/learnings across multiple repos and imports idempotently', () => {
     const root = mkdtempSync(join(tmpdir(), 'trail-import-test-'));
     try {
