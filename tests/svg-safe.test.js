@@ -37,6 +37,18 @@ describe('SVG filter for slide diagrams', () => {
     assert.equal(out, `<svg>${shapes}</svg>`);
   });
 
+  it('drops an inline style that sets position, which could place the drawing over the whole page', () => {
+    for (const position of ['position:fixed', 'position/**/:fixed', 'POSITION : fixed']) {
+      const out = safeSvg(`<svg style="${position};inset:0;z-index:99999"><rect width="10"/></svg>`);
+      assert.equal(out, '<svg><rect width="10"/></svg>', position);
+    }
+  });
+
+  it('keeps harmless inline styles', () => {
+    const svg = '<svg style="fill:red;stroke-width:2"><rect style="fill:red;stroke-width:2"/></svg>';
+    assert.equal(safeSvg(svg), svg);
+  });
+
   it('drops a self-closed style, so the text after it in a title or desc never becomes CSS', () => {
     for (const tag of ['title', 'desc']) {
       const text = '@import "https://evil.example/a.css";';
