@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { authenticateRequest } from './auth.js';
 import { recordAiUsage, runLocalClaude } from './ai.js';
-import { callLocalChat } from './local-llm.js';
+import { callLocalChat, flattenMessagesForClaude } from './local-llm.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 /**
@@ -59,39 +59,6 @@ export function createLimiter(max) {
       queue.push({ fn, resolve, reject });
       next();
     });
-}
-
-function partText(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('');
-  if (content == null) return '';
-  return JSON.stringify(content);
-}
-
-/** OpenAI messages → system prompt + one flattened prompt for `claude -p`. */
-export function toClaudePrompt(messages = []) {
-  const system = [];
-  const turns = [];
-  for (const m of messages) {
-    const text = partText(m?.content);
-    if (m?.role === 'system' || m?.role === 'developer') {
-      system.push(text);
-    } else if (m?.role === 'assistant') {
-      const calls = (m.tool_calls || [])
-        .map((c) => `[TOOL CALL ${c.function?.name}] ${c.function?.arguments || ''}`)
-        .join('\n');
-      turns.push(`[PREVIOUS ASSISTANT REPLY]\n${[text, calls].filter(Boolean).join('\n')}`);
-    } else if (m?.role === 'tool') {
-      turns.push(`[TOOL RESULT]\n${text}`);
-    } else {
-      turns.push({ user: text });
-    }
-  }
-  const onlyUser = turns.length === 1 && typeof turns[0] === 'object';
-  const prompt = onlyUser
-    ? turns[0].user
-    : turns.map((t) => (typeof t === 'object' ? `[USER]\n${t.user}` : t)).join('\n\n');
-  return { systemPrompt: system.join('\n\n'), prompt };
 }
 
 /** Which structured answer the request wants: a forced tool, a JSON schema, or none. */
@@ -178,7 +145,13 @@ export function createLlmHandler(
 
     const asked = String(body.model || '').replace(/^claude:/i, '').trim();
     const model = settings.models.includes(asked) ? asked : settings.models[0];
-    const { systemPrompt, prompt } = toClaudePrompt(body.messages);
+    // Content that is not text, parts or null is passed on as JSON.
+    const messages = body.messages.map((m) =>
+      m?.content == null || typeof m.content === 'string' || Array.isArray(m.content)
+        ? m
+        : { ...m, content: JSON.stringify(m.content) },
+    );
+    const { systemPrompt, prompt } = flattenMessagesForClaude(messages);
     const target = structuredTarget(body);
     const started = Date.now();
     const usageRow = { id: null, name: `Shared LLM (${settings.backend})`, model };
