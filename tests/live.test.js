@@ -126,14 +126,20 @@ describe('Live Memory Visualization, TV Pairing & SSE Resilience', () => {
       let sseBuffer = '';
 
       async function readUntil(substr, timeoutMs = 3000) {
-        const deadline = Date.now() + timeoutMs;
-        while (!sseBuffer.includes(substr)) {
-          if (Date.now() > deadline) {
-            throw new Error(`Timed out waiting for "${substr}" in SSE buffer:\n${sseBuffer}`);
+        // Aborting rejects a pending read, so a quiet stream cannot stall the test.
+        const timer = setTimeout(() => {
+          ac.abort(new Error(`Timed out waiting for "${substr}" in SSE buffer:\n${sseBuffer}`));
+        }, timeoutMs);
+        try {
+          while (!sseBuffer.includes(substr)) {
+            const { value, done } = await reader.read();
+            if (done) {
+              throw new Error(`Stream ended before "${substr}" was found in SSE buffer:\n${sseBuffer}`);
+            }
+            sseBuffer += decoder.decode(value, { stream: true });
           }
-          const { value, done } = await reader.read();
-          if (done) break;
-          sseBuffer += decoder.decode(value, { stream: true });
+        } finally {
+          clearTimeout(timer);
         }
       }
 
