@@ -63,6 +63,12 @@ describe('issue template', () => {
     assert.equal(findingText({ body: 'B', fix: 'F' }), 'B\n\nSuggested fix: F');
   });
 
+  it('keeps code blocks closed when it cuts long text', () => {
+    const block = `\`\`\`js\n${'x'.repeat(580)}\n\`\`\``;
+    assert.equal(cleanDetails({ fix: `${block}\n${'w'.repeat(50)} more` }).fix, `${block}\n…`, 'cut right after the closing fence');
+    assert.match(cleanDetails({ fix: `\`\`\`js\n${'word '.repeat(200)}` }).fix, /word…\n```$/, 'cut inside an open block');
+  });
+
   it('wraps text that has code blocks of its own', () => {
     assert.equal(codeBlock('a\n```js\nx\n```'), '````\na\n```js\nx\n```\n````');
   });
