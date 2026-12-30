@@ -113,7 +113,8 @@ export function trailTerms(text, max = 0) {
 
   const push = (w) => {
     const norm = normTerm(w);
-    if (!norm || norm.length < 2 || STOP_WORDS.has(norm) || seen.has(norm)) return;
+    // Check the word as written too: folding turns 'this' into 'thi', which is not in the list.
+    if (!norm || norm.length < 2 || STOP_WORDS.has(norm) || STOP_WORDS.has(w.toLowerCase()) || seen.has(norm)) return;
     seen.add(norm);
     out.push(norm);
   };
