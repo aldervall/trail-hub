@@ -69,8 +69,8 @@ export function upsertBrand(db, workspaceId, user, payload) {
     website,
     tagline,
     logoUrl,
-    JSON.stringify(colors.length ? colors : defaultBrand(workspaceId).colors),
-    JSON.stringify(fonts.length ? fonts : defaultBrand(workspaceId).fonts),
+    JSON.stringify(pickList(colors, payload.colors, current.colors, defaultBrand(workspaceId).colors)),
+    JSON.stringify(pickList(fonts, payload.fonts, current.fonts, defaultBrand(workspaceId).fonts)),
     JSON.stringify(voice),
     JSON.stringify(offBrand),
     ts,
@@ -85,6 +85,12 @@ export function upsertBrand(db, workspaceId, user, payload) {
   });
 
   return getBrand(db, workspaceId);
+}
+
+/** Keeps the saved list when every sent entry was rejected; an empty list resets to the defaults. */
+function pickList(valid, sent, saved, defaults) {
+  if (valid.length) return valid;
+  return sent?.length && saved.length ? saved : defaults;
 }
 
 function normalizeHex(val) {
