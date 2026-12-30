@@ -216,7 +216,7 @@ function extractFonts(html, cssText) {
   const ffRe = /font-family\s*:\s*([^;{}]+)/gi;
   let cm;
   while ((cm = ffRe.exec(cssText))) {
-    const first = cm[1].split(',')[0];
+    const first = cm[1].replace(/\s*!\s*important\s*$/i, '').split(',')[0];
     const role = /mono|code/i.test(cm[1])
       ? 'code'
       : found.some((f) => f.role === 'heading')
