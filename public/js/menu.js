@@ -158,7 +158,7 @@ export function initPalette({ box, input, list, getItems }) {
       el.setAttribute('aria-selected', String(i === at));
     });
     const el = list.children[at];
-    input.setAttribute('aria-activedescendant', shown.length ? el.id : '');
+    input.setAttribute('aria-activedescendant', el.id);
     el?.scrollIntoView({ block: 'nearest' });
   };
   const draw = () => {
@@ -171,7 +171,7 @@ export function initPalette({ box, input, list, getItems }) {
           .join('')
       : '<p class="muted menu-empty">Nothing matches. Try another word.</p>';
     if (shown.length) mark();
-    else input.setAttribute('aria-activedescendant', '');
+    else input.removeAttribute('aria-activedescendant');
   };
   const show = () => {
     closeMenu();
