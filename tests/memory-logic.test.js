@@ -7,6 +7,7 @@ import { createApp } from '../src/server.js';
 import {
   checkDiffAgainstMemories,
   normTerm,
+  parseUnifiedDiff,
   secretReason,
   splitIdentifier,
   trailTerms,
@@ -64,6 +65,53 @@ describe('semantic recall', () => {
     // The same vector from the configured model lifts it to the top
     storeVector('new-model');
     assert.equal((await rank(true))[0], lastId);
+  });
+});
+
+describe('deleted files in a diff', () => {
+  const diff = [
+    'diff --git a/src/app.js b/src/app.js',
+    '--- a/src/app.js',
+    '+++ b/src/app.js',
+    '@@ -1,1 +1,1 @@',
+    '-old app line',
+    '+new app line',
+    'diff --git a/src/auth.js b/src/auth.js',
+    'deleted file mode 100644',
+    '--- a/src/auth.js',
+    '+++ /dev/null',
+    '@@ -1,2 +0,0 @@',
+    '-first auth line',
+    '-second auth line',
+  ].join('\n');
+
+  it('lists a deleted file under its old path with its removed lines', () => {
+    assert.deepEqual(parseUnifiedDiff(diff), [
+      { path: 'src/app.js', added: [{ line: 1, text: 'new app line' }], removed: [{ text: 'old app line' }] },
+      { path: 'src/auth.js', added: [], removed: [{ text: 'first auth line' }, { text: 'second auth line' }] },
+    ]);
+  });
+
+  it('reports a conflict when a file named by an always_follow learning is deleted', () => {
+    const result = checkDiffAgainstMemories({
+      diff,
+      learnings: [
+        {
+          id: 'keep-auth',
+          kind: 'rule',
+          status: 'active',
+          always_follow: true,
+          title: 'Sign-in stays in one module',
+          body: 'Every login goes through the same module.',
+          files: ['src/auth.js'],
+        },
+      ],
+    });
+    assert.equal(result.passed, false);
+    assert.deepEqual(result.changed_files, ['src/app.js', 'src/auth.js']);
+    assert.equal(result.conflicts.length, 1);
+    assert.equal(result.conflicts[0].learning_id, 'keep-auth');
+    assert.deepEqual(result.conflicts[0].matched_files, ['src/auth.js']);
   });
 });
 
