@@ -117,6 +117,14 @@ http_headers = { "X-Channel" = "#general" } # note
     assert.deepEqual(entries[0].command, ['npx', 'x,}', 'y, ]']);
   });
 
+  it('uses the own name of a single entry unless a name override is given', () => {
+    const named = '{"name":"docs","url":"https://mcp.example.com/mcp"}';
+    assert.equal(parseMcpConfig(named).entries[0].name, 'docs');
+    assert.equal(parseMcpConfig(named, { name: 'custom' }).entries[0].name, 'custom');
+    assert.equal(parseMcpConfig('{"url":"https://mcp.example.com/mcp"}').entries[0].name, 'mcp-server');
+    assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].name, 'mcp-server');
+  });
+
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
