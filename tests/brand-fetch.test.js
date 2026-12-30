@@ -6,6 +6,23 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { downloadLogoToUploads, fetchBrandFromWebsite } from '../src/brand-fetch.js';
 
+/** A body of 100 filler chunks after `start`, which counts how many chunks were asked for. */
+function countedStream(start, chunkSize) {
+  const state = { pulled: 0, cancelled: false };
+  state.body = new ReadableStream({
+    pull(controller) {
+      state.pulled += 1;
+      if (state.pulled === 1) controller.enqueue(new TextEncoder().encode(start));
+      else controller.enqueue(new Uint8Array(chunkSize).fill(125)); // '}'
+      if (state.pulled > 100) controller.close();
+    },
+    cancel() {
+      state.cancelled = true;
+    },
+  });
+  return state;
+}
+
 describe('Brand auto-fetch & always-prepared presentation', () => {
   let app;
   let baseUrl;
@@ -164,6 +181,38 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     assert.ok(requested.includes(logoUrl));
     assert.equal(brand.logo_candidates[0].url, logoUrl);
     assert.match(brand.logo_url, /^\/uploads\/brand-.*\.png$/);
+  });
+
+  it('stops reading a logo as soon as it passes the size limit', async () => {
+    const logo = countedStream('png', 1024);
+    const fetchImpl = async () => new Response(logo.body, { headers: { 'Content-Type': 'image/png' } });
+    await assert.rejects(
+      downloadLogoToUploads('https://big.example/logo.png', tempDir, fetchImpl, {
+        lookup: async () => [{ address: '93.184.216.34' }],
+        maxBytes: 2048,
+      }),
+      /exceeds/,
+    );
+    assert.ok(logo.pulled < 10, `read ${logo.pulled} chunks`);
+    assert.equal(logo.cancelled, true);
+  });
+
+  it('truncates large pages and stylesheets without reading them in full', async () => {
+    const page = countedStream('<title>Big</title><link rel="stylesheet" href="/big.css">', 64 * 1024);
+    const css = countedStream(':root { --accent: #E5534B; }', 64 * 1024);
+    const fetchImpl = async (url) => {
+      if (url === 'https://big.example/') return new Response(page.body, { headers: { 'Content-Type': 'text/html' } });
+      if (url === 'https://big.example/big.css') return new Response(css.body, { headers: { 'Content-Type': 'text/css' } });
+      return new Response('Not Found', { status: 404 });
+    };
+    const brand = await fetchBrandFromWebsite('https://big.example/', tempDir, fetchImpl, {
+      lookup: async () => [{ address: '93.184.216.34' }],
+    });
+    assert.equal(brand.siteName, 'Big');
+    assert.ok(brand.colors.some((c) => c.hex === '#E5534B'));
+    assert.ok(page.pulled < 30, `read ${page.pulled} page chunks`);
+    assert.ok(css.pulled < 10, `read ${css.pulled} stylesheet chunks`);
+    assert.ok(page.cancelled && css.cancelled);
   });
 
   it('blocks loopback and metadata SSRF targets', async () => {
