@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
@@ -232,6 +232,9 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
 });
 
 describe('loadBridgeConfig binary lookup', () => {
+  // These fixed paths are checked before PATH, so a CLI installed there would decide the result.
+  const hostCli = ['/usr/local/bin/agy', '/usr/local/bin/claude'].find((p) => existsSync(p));
+  const skip = hostCli ? `${hostCli} exists on this host and wins over PATH` : false;
   let root;
   let env;
 
@@ -260,7 +263,7 @@ describe('loadBridgeConfig binary lookup', () => {
     }
   }
 
-  it('finds a CLI that is only on PATH, and health reports it', async () => {
+  it('finds a CLI that is only on PATH, and health reports it', { skip }, async () => {
     const PATH = [join(root, 'empty'), join(root, 'bin')].join(delimiter);
     const config = loadBridgeConfig({ ...env, PATH });
     assert.equal(config.claudeBin, join(root, 'bin', 'claude'));
@@ -270,7 +273,7 @@ describe('loadBridgeConfig binary lookup', () => {
     assert.equal(h.agy_available, true);
   });
 
-  it('falls back to the bare name when there is no binary, and health reports false', async () => {
+  it('falls back to the bare name when there is no binary, and health reports false', { skip }, async () => {
     const config = loadBridgeConfig({ ...env, PATH: join(root, 'empty') });
     assert.equal(config.claudeBin, 'claude');
     assert.equal(config.agyBin, 'agy');
