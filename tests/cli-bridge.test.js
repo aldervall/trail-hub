@@ -1,9 +1,13 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import {
   checkBridgeExposure,
   createBridgeServer,
   flattenMessagesToPrompt,
+  loadBridgeConfig,
   modelQuotaGroup,
   parseAgyModels,
   parseAgyUsage,
@@ -186,6 +190,55 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(modelQuotaGroup('gpt-oss-120b-medium'), 'Claude and GPT models');
     assert.equal(parseAgyModels('Fetching available models...\n').length, 0);
     assert.equal(parseAgyUsage('garbage\nGemini Models\tWeekly Limit Remaining\t50%\t').length, 1);
+  });
+});
+
+describe('loadBridgeConfig binary lookup', () => {
+  let root;
+  let env;
+
+  before(() => {
+    root = mkdtempSync(join(tmpdir(), 'cli-bridge-'));
+    mkdirSync(join(root, 'empty'));
+    mkdirSync(join(root, 'bin'));
+    for (const name of ['agy', 'claude']) {
+      writeFileSync(join(root, 'bin', name), '#!/bin/sh\n', { mode: 0o755 });
+    }
+    env = { HOME: join(root, 'empty') };
+  });
+
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function health(config) {
+    const server = createBridgeServer({ ...config, token: 'x' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/health`);
+      return await res.json();
+    } finally {
+      server.close();
+    }
+  }
+
+  it('finds a CLI that is only on PATH, and health reports it', async () => {
+    const PATH = [join(root, 'empty'), join(root, 'bin')].join(delimiter);
+    const config = loadBridgeConfig({ ...env, PATH });
+    assert.equal(config.claudeBin, join(root, 'bin', 'claude'));
+    assert.equal(config.agyBin, join(root, 'bin', 'agy'));
+    const h = await health(config);
+    assert.equal(h.claude_available, true);
+    assert.equal(h.agy_available, true);
+  });
+
+  it('falls back to the bare name when there is no binary, and health reports false', async () => {
+    const config = loadBridgeConfig({ ...env, PATH: join(root, 'empty') });
+    assert.equal(config.claudeBin, 'claude');
+    assert.equal(config.agyBin, 'agy');
+    const h = await health(config);
+    assert.equal(h.claude_available, false);
+    assert.equal(h.agy_available, false);
   });
 });
 
