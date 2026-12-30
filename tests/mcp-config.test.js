@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatClientConfig, parseMcpConfig } from '../src/mcp-config.js';
+import { formatClientConfig, parseMcpConfig, splitCommandLine } from '../src/mcp-config.js';
 
 describe('MCP client config import/export', () => {
   it('parses a Claude/Cursor .mcp.json block, including JSONC comments', () => {
@@ -120,6 +120,17 @@ http_headers = { "X-Channel" = "#general" } # note
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
+  });
+
+  it('keeps empty quoted arguments in a command line', () => {
+    assert.deepEqual(splitCommandLine('a "" b'), ['a', '', 'b']);
+    assert.deepEqual(splitCommandLine("a b ''"), ['a', 'b', '']);
+    assert.deepEqual(splitCommandLine('npx server --prefix "" --port 3000'), ['npx', 'server', '--prefix', '', '--port', '3000']);
+  });
+
+  it('adds no empty arguments for repeated spaces in a command line', () => {
+    assert.deepEqual(splitCommandLine('  a   b \t c  '), ['a', 'b', 'c']);
+    assert.deepEqual(splitCommandLine('   '), []);
   });
 
   it('rejects unsupported environment placeholders, transports and bad shapes', () => {
