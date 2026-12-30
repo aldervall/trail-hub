@@ -64,8 +64,8 @@ function readJson(req, maxBytes = 2 * 1024 * 1024) {
     req.on('data', (c) => {
       total += c.length;
       if (total > maxBytes) {
-        reject(new Error('Payload too large'));
-        req.destroy();
+        // Keep the socket open so the handler can reply; later chunks are discarded.
+        reject(Object.assign(new Error('Payload too large'), { status: 413 }));
         return;
       }
       chunks.push(c);
@@ -349,7 +349,7 @@ export function createBridgeServer(overrides = {}) {
         ],
       });
     } catch (err) {
-      return sendJson(res, 502, {
+      return sendJson(res, err.status || 502, {
         error: { message: err.message || 'CLI bridge execution failed' },
       });
     }

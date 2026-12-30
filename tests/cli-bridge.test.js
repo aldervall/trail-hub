@@ -97,6 +97,27 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(h.status, 200);
   });
 
+  it('answers 413 to a body over 2 MB without running a CLI, and keeps serving', async () => {
+    lastCall = null;
+    const res = await fetch(`${baseUrl}/agy/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer bridge-secret-123',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: 'x'.repeat(2 * 1024 * 1024 + 1) }],
+      }),
+    });
+    assert.equal(res.status, 413);
+    const data = await res.json();
+    assert.equal(data.error.message, 'Payload too large');
+    assert.equal(lastCall, null);
+
+    const h = await fetch(`${baseUrl}/health`);
+    assert.equal(h.status, 200);
+  });
+
   it('routes /claude/v1/chat/completions to claude -p', async () => {
     const res = await fetch(`${baseUrl}/claude/v1/chat/completions`, {
       method: 'POST',
