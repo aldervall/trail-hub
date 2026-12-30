@@ -102,7 +102,7 @@ export function structuredTarget(body) {
     let tool = null;
     if (choice && typeof choice === 'object') {
       tool = tools.find((t) => t.function.name === choice.function?.name) || null;
-    } else if (choice === 'required' || tools.length === 1) {
+    } else if (choice === 'required') {
       tool = tools[0];
     }
     if (tool) {
