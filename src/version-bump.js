@@ -138,7 +138,7 @@ export async function planVersionBumps({ changed, paths, read, readBase, align =
     const baseVersion = base && readVersion(path, base.text);
     if (!base || isNewer(from, baseVersion)) continue; // a new package, or already raised
     const to = align ? baseVersion : nextPatch(isNewer(baseVersion, from) ? baseVersion : from);
-    if (to === from) continue;
+    if (!to || to === from) continue; // the base may have no version to align to
     const content = writeVersion(path, file.content, to);
     if (!content) continue;
     files.set(path, { ...file, content, from, to });
