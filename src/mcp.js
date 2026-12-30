@@ -279,7 +279,8 @@ export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) 
       const byName = all.find(
         (w) => w.name.toLowerCase() === String(requested).trim().toLowerCase(),
       );
-      if (byName) return serializeWorkspace(byName);
+      // Never fall back to another workspace than the one the caller named.
+      return byName ? serializeWorkspace(byName) : null;
     }
 
     if (sessionId && sessionState.has(sessionId)) {
@@ -389,7 +390,12 @@ export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) 
     }
 
     if (!ws) {
-      return toolError('No accessible workspace found. Create a workspace in the Trail Hub web UI first.');
+      const requested = a.workspace || urlWorkspace;
+      return toolError(
+        requested
+          ? `Workspace "${requested}" not found or not accessible.`
+          : 'No accessible workspace found. Create a workspace in the Trail Hub web UI first.',
+      );
     }
 
     if (name === 'get_context') {
