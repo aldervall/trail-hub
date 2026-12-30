@@ -84,7 +84,8 @@ export function splitCommandLine(text) {
   let escaped = false;
   for (const ch of String(text).trim()) {
     if (escaped) {
-      word += ch;
+      // Only \" and \\ are escapes; keep the backslash otherwise (Windows paths).
+      word += ch === '"' || ch === '\\' ? ch : `\\${ch}`;
       escaped = false;
     } else if (ch === '\\' && quote === '"') {
       escaped = true;
