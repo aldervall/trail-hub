@@ -201,8 +201,9 @@ function upsertLearnings(db, ws, user, body) {
       }
     }
     for (const path of Array.isArray(body.removed) ? body.removed : []) {
+      // Forget the hash, so the same file revives the memory when it is restored unchanged.
       db.prepare(
-        "UPDATE learnings SET status = 'archived', updated_at = ? WHERE workspace_id = ? AND cli_path = ? AND status = 'active'",
+        "UPDATE learnings SET status = 'archived', cli_hash = '', updated_at = ? WHERE workspace_id = ? AND cli_path = ? AND status = 'active'",
       ).run(nowIso(), ws.id, String(path));
     }
     db.exec('COMMIT');
