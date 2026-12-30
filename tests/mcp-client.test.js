@@ -90,17 +90,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const client = { getFile: async () => ({ text: lines.join('\n') }) };
     const tools = projectTools({ db, config, workspace: ws, github: { client, installationId: 1, repo: 'o/r', ref: 'main' } });
     const read = tools.find((t) => t.name === 'read_repo_file');
-    assert.ok(read.parameters.properties.start_line);
+    assert.equal(read.parameters.properties.start_line.type, 'integer');
+    assert.deepEqual(read.parameters.required, ['path'], 'start_line is optional');
 
     const first = await read.run({ path: 'a.js' });
-    assert.ok(first.startsWith(lines[0]));
+    assert.ok(first.startsWith(`1: ${lines[0]}\n`));
     assert.ok(first.length <= 3000);
     const next = Number(first.match(/continue with start_line (\d+)/)[1]);
     assert.ok(next > 1);
     const second = await read.run({ path: 'a.js', start_line: next });
-    assert.ok(second.startsWith(lines[next - 1]));
+    assert.ok(second.startsWith(`${next}: ${lines[next - 1]}\n`));
+    const from170 = await read.run({ path: 'a.js', start_line: 170 });
+    assert.ok(from170.startsWith(`170: ${lines[169]}\n`));
 
-    assert.equal(await read.run({ path: 'a.js', start_line: 399 }), lines.slice(398).join('\n'));
+    assert.equal(await read.run({ path: 'a.js', start_line: 399 }), `399: ${lines[398]}\n400: ${lines[399]}`);
     assert.match(await read.run({ path: 'a.js', start_line: 401 }), /only 400 lines/);
   });
 
