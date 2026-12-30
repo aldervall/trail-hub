@@ -280,6 +280,27 @@ function extractLogoCandidates(html, baseUrl) {
   return candidates.sort((a, b) => b.priority - a.priority);
 }
 
+/** Reads a body until it ends or passes maxBytes, then drops the rest. A longer result means it was over the limit. */
+async function readCapped(res, maxBytes) {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (total <= maxBytes) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  reader.cancel().catch(() => {});
+  return Buffer.concat(chunks);
+}
+
+/** Reads a body as text, cut off at maxBytes. */
+async function readText(res, maxBytes) {
+  return new TextDecoder().decode((await readCapped(res, maxBytes)).subarray(0, maxBytes));
+}
+
 export async function downloadLogoToUploads(imageUrl, uploadsDir, fetchImpl = fetch, { lookup, maxBytes = 4 * 1024 * 1024 } = {}) {
   const u = validateUrl(imageUrl);
   const controller = new AbortController();
@@ -303,7 +324,7 @@ export async function downloadLogoToUploads(imageUrl, uploadsDir, fetchImpl = fe
     }
     if (!ext) throw new Error(`Unsupported logo content type: ${contentType || 'unknown'}`);
 
-    const buf = Buffer.from(await res.arrayBuffer());
+    const buf = await readCapped(res, maxBytes);
     if (!buf.length || buf.length > maxBytes) {
       throw new Error('Logo file is empty or exceeds 4MB');
     }
@@ -341,7 +362,7 @@ export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetc
     );
     if (!res.ok) throw new Error(`Site returned HTTP ${res.status}`);
     finalUrl = url;
-    html = (await res.text()).slice(0, 1_500_000);
+    html = await readText(res, 1_500_000);
   } finally {
     clearTimeout(timer);
   }
@@ -398,7 +419,7 @@ export async function fetchBrandFromWebsite(rawUrl, uploadsDir, fetchImpl = fetc
         { fetchImpl, lookup, maxRedirects: MAX_REDIRECTS },
       );
       if (cRes.ok) {
-        cssText += `\n${(await cRes.text()).slice(0, 250_000)}`;
+        cssText += `\n${await readText(cRes, 250_000)}`;
       }
     } catch {
       /* ignore unreachable stylesheet */
