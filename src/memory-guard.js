@@ -229,10 +229,17 @@ export function parseUnifiedDiff(diffText) {
   const files = [];
   let current = null;
   let newLine = 0;
+  let oldPath = '';
 
   for (const line of String(diffText || '').replace(/\r\n/g, '\n').split('\n')) {
+    if (line.startsWith('--- ')) {
+      oldPath = line.slice(4).trim().replace(/^a\//, '');
+      continue;
+    }
     if (line.startsWith('+++ ')) {
-      const rawPath = line.slice(4).trim().replace(/^b\//, '');
+      const newPath = line.slice(4).trim().replace(/^b\//, '');
+      // A deleted file has no new path, so it keeps its old one
+      const rawPath = newPath === '/dev/null' ? oldPath : newPath;
       if (rawPath && rawPath !== '/dev/null') {
         current = { path: rawPath, added: [], removed: [] };
         files.push(current);
