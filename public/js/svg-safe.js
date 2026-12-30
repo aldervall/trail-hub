@@ -31,6 +31,8 @@ function attrOk(tag, name, value) {
     return tag === 'image' && (/^\/uploads\/[\w./-]+$/.test(value) || /^data:image\/(?:png|jpe?g|gif|webp);base64,[\w+/=]+$/i.test(value));
   }
   if (/^(?:src|srcset|action|formaction|xml:base|srcdoc)$/.test(lower)) return false;
+  // A positioned drawing could leave its slide and cover the page. The bare word also catches position/**/:fixed.
+  if (lower === 'style' && /position/i.test(value)) return false;
   return cssOk(value);
 }
 
