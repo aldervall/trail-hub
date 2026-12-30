@@ -304,9 +304,11 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   (per-repo **Merge its own PRs when CI passes** toggle, `GITHUB_AUTO_MERGE`).
   It merges with the head SHA pinned, so a branch that moved is not merged, and
   then deletes its branch; `Fixes #N` closes the issue. A repository without CI
-  checks is never merged automatically. When CI fails, the PR conflicts, or
-  there is no CI, the AI comments once and leaves the PR to a person. It never
-  merges a PR it did not open.
+  checks is never merged automatically. When CI fails, it runs once more on the
+  newest code. If it fails again, or the PR conflicts, the AI closes the PR and fixes
+  the issue again from the current code, at most two more times. After that, or when a person
+  pushed to the branch, or when there is no CI, it comments once and leaves the PR to a
+  person. It never merges a PR it did not open.
   With PR reviews on, it first waits for its own review of the last commit. A
   confident high-severity finding there, or no review within a day, leaves the PR
   to a person.
@@ -316,8 +318,20 @@ GITHUB_MAX_CLEANUP_ISSUES_PER_DAY=3
   a link. With automatic merging on, a
   finished combined PR is merged first and later fixes make the next one; otherwise
   later fixes join it while it is open. A PR that conflicts with the
-  others stays on its own. CI and the review run on the combined PR before it can be
+  others stays on its own. While there are open issues it can still solve that day, or fixes
+  still in CI, ready fixes wait so they go out as one bigger PR: until 10 are ready, or for
+  3 hours at most. CI and the review run on the combined PR before it can be
   merged. This also works with automatic merging off.
+- **Closing settled issues.** When the AI finds that an issue it opened is already fixed
+  or was wrong, a second check that is not told the first answer must agree. Then it closes the
+  issue with the reason. It never closes an issue a person opened.
+- **Publishing releases.** Turn on **Publish releases of merged fixes** for a repo (off by
+  default). Once 10 merged fixes are waiting, or the oldest has waited a day, the hub tags the
+  default branch and publishes a GitHub release that lists every fix with its issue and PR,
+  the other changes since the last tag, and a link to the full comparison. It only does so when CI passed
+  on that commit. The tag is the repo's own version when that is newer than the last tag, else
+  the next patch number, so also turn on **Raise the version in its PRs** if a workflow
+  compares the two. Check first what a tag starts in your workflows, such as a deploy.
 - **Raising the version.** Turn on **Raise the version in its PRs** for a repo that
   needs a new version number with every change (off by default). The hub, not the
   model, then raises the patch number (1.2.3 → 1.2.4) once per AI PR, in the

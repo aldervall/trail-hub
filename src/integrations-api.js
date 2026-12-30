@@ -97,6 +97,7 @@ function githubStatus(db, config, ws) {
       auto_fix: Boolean(r.auto_fix),
       auto_merge: Boolean(r.auto_merge),
       bump_version: Boolean(r.bump_version),
+      make_releases: Boolean(r.make_releases),
       improve_readme: Boolean(r.improve_readme),
       readme: parseJson(r.readme_json, {}),
       last_sweep_at: r.last_sweep_at,
@@ -316,13 +317,14 @@ export async function handleWorkspaceIntegrations({ db, config, req, res, method
     const row = db.prepare('SELECT * FROM github_repos WHERE workspace_id = ? AND full_name = ?').get(ws.id, String(body.full_name || ''));
     if (!row) return sendJson(res, 404, { error: 'Repository not connected to this project' });
     const flag = (key) => (body[key] === undefined ? row[key] : body[key] ? 1 : 0);
-    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ?, auto_fix = ?, auto_merge = ?, bump_version = ?, improve_readme = ? WHERE workspace_id = ? AND full_name = ?').run(
+    db.prepare('UPDATE github_repos SET enabled = ?, review_prs = ?, sweep = ?, auto_fix = ?, auto_merge = ?, bump_version = ?, make_releases = ?, improve_readme = ? WHERE workspace_id = ? AND full_name = ?').run(
       flag('enabled'),
       flag('review_prs'),
       flag('sweep'),
       flag('auto_fix'),
       flag('auto_merge'),
       flag('bump_version'),
+      flag('make_releases'),
       flag('improve_readme'),
       ws.id,
       row.full_name,

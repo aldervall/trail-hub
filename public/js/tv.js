@@ -953,6 +953,10 @@ function repoItem(ev) {
       return { at, icon: 'issue', text: String(ev.summary || 'Opened an issue').replace(/^Opened issue on [^:]+:\s*/, 'Opened issue: '), url };
     case 'ai_github_fix':
       return { at, icon: 'merge', text: `Opened fix PR on #${m.number}`, url };
+    case 'ai_github_close':
+      return { at, icon: 'check', text: `Closed settled issue #${m.number}`, url };
+    case 'ai_github_release':
+      return { at, icon: 'merge', text: `Released ${m.tag}`, sub: `${m.fixes} fix${m.fixes === 1 ? '' : 'es'}`, url };
     case 'ai_github_handoff':
       return { at, icon: 'comment', text: `Handed off issue #${m.number}`, url };
     case 'ai_github_research':

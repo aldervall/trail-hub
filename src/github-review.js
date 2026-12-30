@@ -28,7 +28,8 @@ import { DETAIL_PROPS, SOURCES_PROP, cleanDetails, cleanSources, codeBlock, find
 import { createSemgrep } from './semgrep.js';
 import { projectTools, runToolAgent } from './tool-agent.js';
 import { README_PASS, assessReadme, badgesFor, bannerSvg, brokenLinks, composeReadme, logoIn, missingFor, readSections, readTop, screenshotIn } from './readme.js';
-import { planVersionBumps } from './version-bump.js';
+import { planVersionBumps, readVersion } from './version-bump.js';
+import { RELEASE_AFTER_MS, RELEASE_FIXES, latestTag, pullOf, releaseNotes, releaseTag } from './release.js';
 
 const SEVERITIES = ['low', 'medium', 'high'];
 const DIFF_BUDGET = 9000;
@@ -41,6 +42,15 @@ const MAX_PATCH_FILES = 2;
 const LEARN_DIFF_BUDGET = 5000;
 const FIX_FILE_BUDGET = 7000;
 const FIX_TRIES = 3; // a model or network failure is tried again before a person gets the issue
+const MAX_REDOS = 2; // new fixes for one issue after its PR conflicted or failed CI; then a person gets it
+const STUCK = new Set(['merge_conflict', 'checks_failed']); // looked at again when the PR changes
+const HANDOFF_V = 2; // extra_json.v of handoffs made since the AI closes settled issues; older ones get one more look
+// How older handoffs said there was nothing to do. Only picks which to look at again: two new checks decide.
+const SETTLED_RE = /already (been )?(fixed|resolved|on main)|fixed on main|false positive|nothing (left )?to (change|patch|fix)|no (patch|change|fix)( is)? needed/i;
+const DOC_RE = /\.(md|mdx|rst|txt)$/i; // the fix flow leaves docs alone
+const BUNDLE_FIXES = 10; // this many ready fixes are combined without waiting for more
+const BUNDLE_WAIT_MS = 3 * 60 * 60_000; // how long a ready fix waits for the rest of the open issues
+const RELEASE_RETRY_MS = 60 * 60_000;
 const BACKLOG_CHECKS = 40; // waiting findings looked at per repo and pass
 const REVIEW_TRIES = 3; // the same commit could not be reviewed this often: leave it until a new one
 const LEARN_PER_PASS = 3; // merged PRs looked at for a lesson per repo and pass
@@ -239,6 +249,11 @@ const FIX_SCHEMA = {
     can_fix: { type: 'boolean' },
     confidence: { type: 'number', minimum: 0, maximum: 1 },
     handoff_reason: { type: 'string' },
+    no_change_needed: {
+      type: 'string',
+      enum: ['no', 'fixed', 'wrong'],
+      description: 'Only with can_fix false. "fixed": the code already handles it. "wrong": the problem never existed. Then quote the code that proves it in handoff_reason. Anything else: "no".',
+    },
     patches: {
       type: 'array',
       items: {
@@ -580,6 +595,12 @@ export function createGitHubReviewer(
   }
   const markFinding = (id, status, url = '') =>
     db.prepare('UPDATE github_findings SET status = ?, github_url = ?, updated_at = ? WHERE id = ?').run(status, url, new Date().toISOString(), id);
+
+  /** Changes what a finding remembers in extra_json; undefined removes a key. */
+  const noteExtra = (row, change) => {
+    row.extra = { ...(row.extra || parseJson(row.extra_json, {})), ...change };
+    db.prepare('UPDATE github_findings SET extra_json = ? WHERE id = ?').run(JSON.stringify(row.extra), row.id);
+  };
 
   function agentTools(ws, repoRow, ref) {
     return projectTools({
@@ -1505,8 +1526,8 @@ export function createGitHubReviewer(
   function fixesToday(repo) {
     const since = new Date(Date.now() - 86_400_000).toISOString();
     return db
-      .prepare("SELECT COUNT(*) AS c FROM github_findings WHERE repo = ? AND kind = 'issue_fix' AND status != 'handoff' AND updated_at >= ?")
-      .get(repo, since).c;
+      .prepare("SELECT COUNT(*) AS c FROM github_findings WHERE repo = ? AND kind = 'issue_fix' AND status NOT IN ('handoff', 'resolved') AND NOT (status = 'retry' AND github_url LIKE '%/issues/%') AND created_at >= ?")
+      .get(repo, since).c; // created_at: when the fix was made, whatever happened to it later
   }
 
   /**
@@ -1540,7 +1561,7 @@ export function createGitHubReviewer(
   const refreshedAt = new Map(); // repo#number -> when a PR's version was last refreshed: its CI and review start over then
   const fixTries = new Map(); // issue hash -> failed tries since the hub started
   const issueHash = (repo, issue) => sha('issue_fix', repo, Number(issue.number), String(issue.title || ''), String(issue.body || ''));
-  const handled = (hash) => Boolean(db.prepare('SELECT 1 FROM github_findings WHERE source_hash = ?').get(hash));
+  const handled = (hash) => Boolean(db.prepare("SELECT 1 FROM github_findings WHERE source_hash = ? AND status != 'retry'").get(hash)); // 'retry': to be fixed again
 
   function handoffsToday(repo) {
     const since = new Date(Date.now() - 86_400_000).toISOString();
@@ -1599,15 +1620,29 @@ export function createGitHubReviewer(
   async function preparePatches(ws, repoRow, output, ref, task) {
     const repo = repoRow.full_name;
     const patches = new Map();
+    const docs = new Set();
+    // A fix without one of its parts is not the fix: say so instead of leaving it out.
     for (const raw of Array.isArray(output?.patches) ? output.patches : []) {
       const path = String(raw?.path || '').replace(/^\/+/, '').trim();
       const content = String(raw?.content || '');
       const edits = (Array.isArray(raw?.edits) ? raw.edits : []).map((e) => ({ find: String(e?.find ?? ''), replace: String(e?.replace ?? '') }));
-      if (!path || !CODE_RE.test(path) || SKIP_RE.test(path) || (!content && !edits.length) || patches.has(path)) continue;
-      patches.set(path, { path, content, edits, explanation: String(raw?.explanation || '').slice(0, 400) });
+      if (!path || (!content && !edits.length)) continue;
+      if (DOC_RE.test(path)) {
+        docs.add(path);
+        continue;
+      }
+      if (!CODE_RE.test(path) || SKIP_RE.test(path)) return { prepared: [], reason: `the fix also needs a change to ${path}, a kind of file I do not edit` };
+      const same = patches.get(path);
+      if (same && (content || same.content)) return { prepared: [], reason: `the model gave two different versions of ${path}` };
+      if (same) same.edits.push(...edits);
+      else patches.set(path, { path, content, edits, explanation: String(raw?.explanation || '').slice(0, 400) });
     }
-    const candidates = [...patches.values()].slice(0, MAX_PATCH_FILES);
+    const candidates = [...patches.values()];
     if (!candidates.length) return { prepared: [], reason: 'the model returned no usable file replacements' };
+    if (candidates.length > MAX_PATCH_FILES) {
+      return { prepared: [], reason: `the fix needs ${candidates.length} files (${candidates.map((p) => p.path).join(', ')}), and I change at most ${MAX_PATCH_FILES}` };
+    }
+    const note = docs.size ? `Not changed, because I leave docs to a person: ${[...docs].map((d) => `\`${d}\``).join(', ')}.` : '';
     const learnings = listLearnings(db, ws.id, { status: 'active', excludePersonal: true });
     const prepared = [];
     const diffs = [];
@@ -1639,7 +1674,7 @@ export function createGitHubReviewer(
       const broken = await brokenRules(ws, repo, { diff, rules: learnings.filter((l) => inQuestion.has(l.id)), task });
       if (broken.length) return { prepared, reason: `would break team rules: ${broken.map((b) => `${b.title} (${b.why})`).join('; ')}` };
     }
-    return { prepared, reason: prepared.length ? '' : 'the file was already fixed' };
+    return { prepared, note, reason: prepared.length ? '' : 'the file was already fixed' };
   }
 
   /**
@@ -1707,6 +1742,63 @@ export function createGitHubReviewer(
   const unsentPulls = new Map(); // issue hash -> a fix whose PR GitHub may already have
   const unsureBranches = new Set(); // repo:branch GitHub may have made for us: the answer was lost
 
+  const mayFix = (ws, repoRow) =>
+    gh.autoFix !== false && Boolean(repoRow.auto_fix) && aiOptions(db, config).issues.value !== 'off' && Boolean(projectAiOptions(db, ws.id).issues);
+
+  /** Did this AI open the issue itself? Only those may it close or look at again on its own. */
+  const ownIssue = (repo, number) =>
+    Boolean(
+      db
+        .prepare("SELECT 1 FROM github_findings WHERE repo = ? AND kind NOT IN ('issue_fix', 'issue_request') AND substr(github_url, -length(?)) = ?")
+        .get(repo, `/${repo}/issues/${number}`, `/${repo}/issues/${number}`),
+    );
+
+  /**
+   * A second, separate look at an issue the fixer calls fixed or wrong. It is not told what the
+   * fixer concluded. Returns the reason when it agrees there is nothing to do, else ''.
+   */
+  async function settledReason(ws, repoRow, issue, base) {
+    const task = `${TASK.recheck} #${issue.number}`;
+    const { output } = await runToolAgent({
+      db,
+      config,
+      workspace: ws,
+      fetchImpl,
+      schema: CHECK_SCHEMA,
+      task,
+      llmContext: { repo: repoRow.full_name },
+      tools: fixTools(ws, repoRow, base),
+      onToolCall: onTool(ws, repoRow.full_name, task),
+      maxSteps: 5,
+      system: checkSystem({ web: webOn, project: ws.name, repo: repoRow.full_name, brief: briefFor(ws, repoRow) }),
+      prompt: `Finding 1: ${issue.title}\n\n${String(issue.body || '').slice(0, 3000)}`,
+    });
+    const check = (Array.isArray(output?.checks) ? output.checks : []).find((c) => Number(c?.id) === 1);
+    return check?.verdict === 'wrong' && Number(check.confidence) >= (gh.fixConfidence ?? 0.9) ? String(check.reason || '').trim().slice(0, 600) : '';
+  }
+
+  /**
+   * Handoffs from before the AI closed settled issues get one more try: those an older, smaller
+   * model gave no confidence at all, and those that said there was nothing to fix. Only its own
+   * issues, and not when a person's open PR is about it.
+   */
+  async function reviveHandoffs(ws, repoRow) {
+    if (!mayFix(ws, repoRow)) return;
+    const repo = repoRow.full_name;
+    const rows = db
+      .prepare("SELECT id, ref, body, confidence, extra_json FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'issue_fix' AND status = 'handoff' AND json_extract(extra_json, '$.v') IS NULL")
+      .all(ws.id, repo)
+      .map((row) => ({ ...row, number: Number(row.ref.replace('issue#', '')) }));
+    if (!rows.length) return;
+    const wanted = (row) => (!row.confidence || SETTLED_RE.test(row.body)) && ownIssue(repo, row.number);
+    const pulls = rows.some(wanted) ? (await client.listOpenPulls(repoRow.installation_id, repo)) || [] : [];
+    const taken = (n) => pulls.some((p) => !String(p.head?.ref || '').startsWith(BRANCH_PREFIX) && new RegExp(`#${n}\\b`).test(`${p.title || ''}\n${p.body || ''}`));
+    for (const row of rows) {
+      noteExtra(row, { v: HANDOFF_V });
+      if (wanted(row) && !taken(row.number)) db.prepare("UPDATE github_findings SET status = 'retry' WHERE id = ?").run(row.id);
+    }
+  }
+
   /**
    * One issue: a fix PR when the model is confident, else a handoff comment.
    * `force` (an @AI-vall request) tries again even if the issue was handled before;
@@ -1723,6 +1815,8 @@ export function createGitHubReviewer(
     const issue = (await client.getIssue(repoRow.installation_id, repo, number).catch(() => listed)) || listed;
     const hash = force ? sha('issue_request', repo, number, request, Date.now()) : issueHash(repo, issue);
     if (!force && handled(hash)) return {};
+    const prior = force ? null : db.prepare('SELECT id, extra_json FROM github_findings WHERE source_hash = ?').get(hash); // to be fixed again
+    const earlier = parseJson(prior?.extra_json, {});
 
     result.attempted += 1;
     progress(ws, repo, TASK.fix, number);
@@ -1736,6 +1830,7 @@ export function createGitHubReviewer(
     let summary = '';
     let confidence = 0;
     let model = '';
+    let settled = ''; // why there is nothing to fix, once two checks agree
     const attempt = async () => {
       const { output, provider } = await runToolAgent({
         db,
@@ -1753,6 +1848,7 @@ export function createGitHubReviewer(
           `Issue #${number}: ${issue.title}`,
           String(issue.body || '').slice(0, 3000),
           request ? `Request from @${by || 'the team'}: ${String(request).slice(0, 1500)}` : '',
+          earlier.note || '',
           `Default branch: ${base}`,
         ]
           .filter(Boolean)
@@ -1767,6 +1863,14 @@ export function createGitHubReviewer(
           output?.can_fix === false
             ? String(output?.handoff_reason || 'the AI was not confident').slice(0, 500)
             : `confidence ${confidence.toFixed(2)} is below the ${gh.fixConfidence ?? 0.9} threshold`;
+        const claim = output?.can_fix !== true ? output?.no_change_needed : '';
+        if (!force && ['fixed', 'wrong'].includes(claim) && ownIssue(repo, number)) {
+          const why = await settledReason(ws, repoRow, issue, base);
+          if (why) {
+            await client.closeIssue(repoRow.installation_id, repo, number, claim === 'fixed' ? 'completed' : 'not_planned');
+            settled = why;
+          }
+        }
       } else {
         const ready = await preparePatches(ws, repoRow, output, base, `${TASK.fix} #${number}`);
         const prepared = ready.prepared;
@@ -1776,7 +1880,7 @@ export function createGitHubReviewer(
           const baseRef = await client.getRef(repoRow.installation_id, repo, base);
           const baseSha = baseRef?.object?.sha;
           if (!baseSha) throw new Error(`could not read ref ${base}`);
-          const name = `${BRANCH_PREFIX}issue-${number}-${String(baseSha).slice(0, 7)}`;
+          const name = `${BRANCH_PREFIX}issue-${number}-${String(baseSha).slice(0, 7)}${earlier.tries ? `-r${earlier.tries}` : ''}`;
           const existing = await client.getRef(repoRow.installation_id, repo, name).catch((err) => {
             if (err.status === 404) return null;
             throw err; // no answer does not mean no branch
@@ -1816,6 +1920,7 @@ export function createGitHubReviewer(
                 summary,
                 details,
                 version.note,
+                ready.note,
                 autoMerge
                   ? `${mention} this is merged automatically once every CI check passes (never without CI). Close it to stop that.`
                   : `${mention} please review before merging. Written by AI; verify every line and run the tests.`,
@@ -1862,13 +1967,15 @@ export function createGitHubReviewer(
         ? `${mention} I opened ${pr.html_url || 'a pull request'} with a fix for this issue. ${summary}\n\n_Written by AI${model}; ${
             autoMerge ? 'it is merged automatically once every CI check passes._' : 'please review every line before merging._'
           }`
-        : [
+        : settled
+          ? `I checked this twice against \`${base}\` and there is nothing left to fix, so I closed it. ${settled}\n\n_Written by AI${model}. Reopen it if I am wrong; I will not close it again._`
+          : [
             `${quiet ? '' : `${handoffMention(mention, owner)} `}I could not safely solve this issue: ${reason || 'no confident fix found'}.`,
             'Hand this to a coding AI (Claude Code / Antigravity CLI) with this prompt:',
             codeBlock(clipText(handoffPrompt(ws, repoRow, issue, reason, files), 7000)), // the issue quotes code itself
           ].join('\n\n');
       comment = await postComment(repoRow.installation_id, repo, number, body);
-      if (!pr) {
+      if (!pr && !settled) {
         result.handoffs += 1;
         // Organizations cannot be assigned; the mention above still reaches the configured people.
         if (!quiet && !issue.assignees?.length) await client.addAssignee?.(repoRow.installation_id, repo, number, owner).catch(() => {});
@@ -1877,25 +1984,24 @@ export function createGitHubReviewer(
       result.errors.push(`issue #${number} comment: ${err.message}`);
     }
 
-    saveFinding(
-      ws,
-      repo,
-      force ? 'issue_request' : 'issue_fix', // a person's request never uses up the daily fix limit
-      `issue#${number}`,
-      {
-        title: String(issue.title || '').slice(0, 160),
-        body: summary || reason,
-        severity: 'low',
-        confidence,
-        path: files[0] || '',
-      },
-      hash,
-      pr ? 'posted' : 'handoff',
-      pr?.html_url || comment?.html_url || '',
-    );
-    publish(ws, pr ? 'ai_github_fix' : 'ai_github_handoff', `${pr ? 'Opened fix PR' : 'Handed off issue'} on ${repo}#${number}`, {
+    const url = pr?.html_url || comment?.html_url || '';
+    const status = pr ? 'posted' : settled ? 'resolved' : 'handoff';
+    const saved = { title: String(issue.title || '').slice(0, 160), body: settled || summary || reason, severity: 'low', confidence, path: files[0] || '' };
+    if (prior) {
+      const ts = new Date().toISOString(); // a new fix: it counts for today
+      db.prepare('UPDATE github_findings SET title = ?, body = ?, confidence = ?, path = ?, status = ?, github_url = ?, created_at = ?, updated_at = ? WHERE id = ?').run(
+        saved.title, saved.body, confidence, saved.path, status, url, ts, ts, prior.id,
+      );
+      noteExtra(prior, { v: HANDOFF_V, note: undefined, left: undefined, ciAgain: undefined });
+    } else {
+      // A person's request never uses up the daily fix limit.
+      const id = saveFinding(ws, repo, force ? 'issue_request' : 'issue_fix', `issue#${number}`, saved, hash, status, url);
+      if (id) noteExtra({ id }, { v: HANDOFF_V });
+    }
+    const [tool, said] = pr ? ['ai_github_fix', 'Opened fix PR'] : settled ? ['ai_github_close', 'Closed settled issue'] : ['ai_github_handoff', 'Handed off issue'];
+    publish(ws, tool, `${said} on ${repo}#${number}`, {
       nodeIds: memNodes(ws, repo),
-      meta: { repo, number, url: pr?.html_url || comment?.html_url || '', files, confidence, pr: Boolean(pr) },
+      meta: { repo, number, url, files, confidence, pr: Boolean(pr) },
     });
     return { pr: Boolean(pr), url: pr?.html_url || comment?.html_url || '', reason };
   }
@@ -1922,6 +2028,7 @@ export function createGitHubReviewer(
     let summary = '';
     let prepared = [];
     let version = { files: [], note: '' };
+    let docsNote = '';
     try {
       const { output } = await runToolAgent({
         db,
@@ -1955,6 +2062,7 @@ export function createGitHubReviewer(
       } else {
         const ready = await preparePatches(ws, repoRow, output, headRef, task);
         prepared = ready.prepared;
+        docsNote = ready.note || '';
         reason = ready.reason;
         if (!reason && own && repoRow.bump_version) {
           // Once per PR: compare with where the branch started, not with a base that moved on.
@@ -1983,7 +2091,7 @@ export function createGitHubReviewer(
       }
       pushed = true;
       count('fixes', 1);
-      body = [`${who}I pushed the change to \`${headRef}\`. ${summary}`, prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n'), version.note, '_Written by AI; CI runs again before anything merges._']
+      body = [`${who}I pushed the change to \`${headRef}\`. ${summary}`, prepared.map((p) => `- \`${p.path}\`${p.explanation ? `: ${p.explanation}` : ''}`).join('\n'), version.note, docsNote, '_Written by AI; CI runs again before anything merges._']
         .filter(Boolean)
         .join('\n\n');
     } else {
@@ -2025,7 +2133,7 @@ export function createGitHubReviewer(
   async function fixIssues(ws, repoRow) {
     const result = { attempted: 0, prs: 0, handoffs: 0, errors: [] };
     const scope = aiOptions(db, config).issues.value;
-    if (gh.autoFix === false || !repoRow.auto_fix || scope === 'off' || !projectAiOptions(db, ws.id).issues) return result;
+    if (!mayFix(ws, repoRow)) return result;
     const repo = repoRow.full_name;
     const solvable = await solvableIssues(repoRow, scope);
     const open = solvable.slice(0, gh.maxFixesPerPass ?? DEFAULT_MAX_FIXES_PER_PASS);
@@ -2056,6 +2164,55 @@ export function createGitHubReviewer(
     }
     if (checks.some((c) => c.status !== 'completed') || statuses.some((st) => st.state === 'pending')) return 'pending';
     return 'green';
+  }
+
+  /** The checks that failed on a commit, for whoever fixes it next. */
+  async function failedChecks(repoRow, headSha) {
+    const [runs, combined] = await Promise.all([
+      client.getCheckRuns(repoRow.installation_id, repoRow.full_name, headSha).catch(() => null),
+      client.getCombinedStatus(repoRow.installation_id, repoRow.full_name, headSha).catch(() => null),
+    ]);
+    return [
+      ...(runs?.check_runs || []).filter((c) => c.status === 'completed' && !CHECK_OK.has(c.conclusion)).map((c) => [c.name, c.output?.title, c.output?.summary].filter(Boolean).join(': ').slice(0, 500)),
+      ...(combined?.statuses || []).filter((st) => st.state === 'failure' || st.state === 'error').map((st) => [st.context, st.description].filter(Boolean).join(': ').slice(0, 500)),
+    ].filter(Boolean);
+  }
+
+  /**
+   * Gives up on a fix PR that conflicts or fails CI: closes it and lets its issues be fixed again
+   * from the code as it is now. False when it must stay for a person: no tries left, fixing is
+   * off, or a person had a hand in its branch, whose work must not be thrown away.
+   */
+  async function redoPull(ws, repoRow, pr, rows, why, failed = []) {
+    const free = rows.filter((row) => (row.extra.tries || 0) < MAX_REDOS);
+    if (!free.length || !mayFix(ws, repoRow)) return false;
+    const repo = repoRow.full_name;
+    const inst = repoRow.installation_id;
+    const commits = (await client.getPullCommits(inst, repo, pr.number)) || [];
+    const ours = (c) => c.author?.type === 'Bot' && !String(c.commit?.message || '').startsWith('Requested by @');
+    if (!commits.length || commits.length >= 100 || !commits.every(ours)) return false;
+    // One issue's PR shows what was tried; a combined one would mix in other fixes.
+    const patch = rows.length > 1 ? '' : ((await client.getPullFiles(inst, repo, pr.number)) || []).map((f) => `${f.filename}\n${f.patch || ''}`).join('\n\n');
+    const note = [
+      `Your earlier fix in #${pr.number} was not merged: ${why} Read the code as it is now and fix the issue again; do not assume the earlier change is there.`,
+      failed.length ? `Failed checks: ${failed.join('; ')}. Work out what broke before you repeat anything.` : '',
+      patch ? `The earlier change:\n${clipText(patch, 3000)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    await client.updatePull(inst, repo, pr.number, { state: 'closed' });
+    for (const row of free) {
+      noteExtra(row, { tries: (row.extra.tries || 0) + 1, note, left: undefined, ciAgain: undefined });
+      markFinding(row.id, 'retry', row.github_url);
+      fixTries.delete(row.source_hash);
+    }
+    await postComment(inst, repo, pr.number, `${why} I am closing this pull request and will fix ${free.map((r) => r.ref.replace('issue', '')).join(', ')} again from the current code.`).catch(() => {});
+    for (const row of rows.filter((r) => !free.includes(r))) {
+      markFinding(row.id, 'handoff', row.github_url);
+      await postComment(inst, repo, Number(row.ref.replace('issue#', '')), `${mentionFor(config, repo)} I tried this ${MAX_REDOS + 1} times and none could be merged. The last was #${pr.number}: ${why} Please take a look.`).catch(() => {});
+    }
+    await client.deleteBranch(inst, repo, pr.head.ref).catch(() => {});
+    return true;
   }
 
   /** What the AI's own review says about this commit. Findings are stored once per repo, whichever project ran the review. */
@@ -2136,11 +2293,26 @@ export function createGitHubReviewer(
   }
 
   /**
+   * Should the ready fixes wait, so they go out as one bigger PR? Yes while others are still in CI or
+   * review, or there are issues the AI can solve today. It also keeps main still, so fewer PRs conflict.
+   */
+  async function moreFixesComing(ws, repoRow, ready, waiting) {
+    if (ready.flatMap((r) => r.rows).length >= BUNDLE_FIXES) return false;
+    if (ready.some((r) => Date.now() - Date.parse(r.pr.created_at || 0) >= BUNDLE_WAIT_MS)) return false;
+    if (waiting) return true;
+    if (!mayFix(ws, repoRow)) return false;
+    const open = (await solvableIssues(repoRow, aiOptions(db, config).issues.value).catch(() => [])).length;
+    const today = fixesToday(repoRow.full_name);
+    return open > 0 && today < fixLimit(open, gh.maxFixesPerDay ?? 1, today);
+  }
+
+  /**
    * Looks after the open fix PRs this AI opened: keeps their version current, and
    * combines the ready ones (CI green or none, nothing serious in its own review) into one PR.
    * With auto-merge on it squash-merges a ready PR (a combined one before it takes in more
-   * fixes), and one it cannot merge gets one
-   * comment and is left to a person. Only PRs recorded as its own fixes and on its own
+   * fixes). One that fails CI runs it once more on the newest code; one that fails again or
+   * conflicts is closed and its issues are fixed anew (redoPull). Only when that is not
+   * possible does it get one comment and is left to a person. Only PRs recorded as its own fixes and on its own
    * branch; never a PR a person opened.
    */
   async function mergeOwnPulls(ws, repoRow) {
@@ -2150,16 +2322,19 @@ export function createGitHubReviewer(
     const mention = mentionFor(config, repo);
     const pulls = new Map(); // PR number -> its findings; a combined PR has several
     for (const row of db
-      .prepare("SELECT id, ref, title, body, status, github_url FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'issue_fix' AND status IN ('posted', 'needs_merge') ORDER BY created_at")
+      .prepare("SELECT id, ref, title, body, status, github_url, source_hash, extra_json FROM github_findings WHERE workspace_id = ? AND repo = ? AND kind = 'issue_fix' AND status IN ('posted', 'needs_merge', 'merge_conflict', 'checks_failed') ORDER BY created_at")
       .all(ws.id, repo)) {
       const number = Number(String(row.github_url).match(/\/pull\/(\d+)/)?.[1]);
+      row.extra = parseJson(row.extra_json, {});
       if (number) pulls.set(number, [...(pulls.get(number) || []), row]);
     }
     const mark = (rows, status) => rows.forEach((row) => markFinding(row.id, status, row.github_url));
     const ready = [];
     for (const [number, rows] of pulls) {
+      let headSha = '';
       const leave = async (status, why) => {
         if (!autoMerge) return; // a person merges here anyway
+        if (STUCK.has(status)) rows.forEach((row) => noteExtra(row, { left: headSha }));
         if (rows.every((row) => row.status === status)) return; // already said; it stays open to be combined
         mark(rows, status);
         await postComment(repoRow.installation_id, repo, number, `${mention} I am not merging this automatically: ${why} Please review and merge it yourself.`).catch(() => {});
@@ -2174,22 +2349,32 @@ export function createGitHubReviewer(
         }
         const branch = String(pr.head?.ref || '');
         if (!branch.startsWith(BRANCH_PREFIX) || pr.draft) continue;
-        const headSha = pr.head?.sha;
+        headSha = pr.head?.sha || '';
+        // Left to a person: nothing to do until somebody changes it.
+        if (headSha && rows.every((row) => STUCK.has(row.status) && row.extra.left === headSha)) continue;
         const review = ownReview(repo, number, headSha);
+        if (review.flagged) {
+          await leave('review_flagged', `my own review found a serious problem: ${review.flagged}.`);
+          continue;
+        }
+        const conflicts = async (why) => {
+          if (autoMerge && (await redoPull(ws, repoRow, pr, rows, `It conflicts with ${repoRow.default_branch || 'main'}.`))) result.waiting += 1;
+          else await leave('merge_conflict', why);
+        };
+        const headMoved = (err) => /expected.?head|head sha/i.test(err.message); // also a 422, but no conflict
         // Before CI: a version check fails, or the version line conflicts, once main moved on.
-        if (!review.flagged) {
-          let refreshed;
-          try {
-            refreshed = await refreshVersion(repoRow, pr, number);
-          } catch (err) {
-            if (err.status !== 422) throw err;
-            await leave('merge_conflict', `I could not bring it up to date with ${repoRow.default_branch || 'main'}.`);
-            continue;
-          }
-          if (refreshed) {
-            result.waiting += 1;
-            continue;
-          }
+        let refreshed;
+        try {
+          refreshed = await refreshVersion(repoRow, pr, number);
+        } catch (err) {
+          if (err.status !== 422) throw err;
+          if (headMoved(err)) result.waiting += 1;
+          else await conflicts(`I could not bring it up to date with ${repoRow.default_branch || 'main'}.`);
+          continue;
+        }
+        if (refreshed) {
+          result.waiting += 1;
+          continue;
         }
         const since = Math.max(Date.parse(pr.created_at || 0), refreshedAt.get(`${repo}#${number}`) || 0);
         const ci = await ciState(repoRow, headSha);
@@ -2198,7 +2383,26 @@ export function createGitHubReviewer(
           continue;
         }
         if (ci === 'failed') {
-          await leave('checks_failed', 'a CI check failed on this branch.');
+          if (autoMerge && !rows.every((row) => row.extra.ciAgain)) {
+            // Once more on top of the newest code: the failure may come from there, or from an unstable test.
+            const { behind_by: behind } = await client.compare(repoRow.installation_id, repo, repoRow.default_branch || 'main', headSha);
+            if (behind > 0) {
+              try {
+                await client.updateBranch(repoRow.installation_id, repo, number, headSha);
+              } catch (err) {
+                if (err.status !== 422) throw err;
+                if (headMoved(err)) result.waiting += 1;
+                else await conflicts(`a CI check failed and it conflicts with ${repoRow.default_branch || 'main'}.`);
+                continue;
+              }
+              rows.forEach((row) => noteExtra(row, { ciAgain: true }));
+              refreshedAt.set(`${repo}#${number}`, Date.now());
+              result.waiting += 1;
+              continue;
+            }
+          }
+          if (autoMerge && (await redoPull(ws, repoRow, pr, rows, 'A CI check failed on it.', await failedChecks(repoRow, headSha)))) result.waiting += 1;
+          else await leave('checks_failed', 'a CI check failed on this branch.');
           continue;
         }
         if (pr.mergeable == null) {
@@ -2206,11 +2410,7 @@ export function createGitHubReviewer(
           continue;
         }
         if (pr.mergeable === false) {
-          await leave('merge_conflict', `it conflicts with ${repoRow.default_branch || 'main'}.`);
-          continue;
-        }
-        if (review.flagged) {
-          await leave('review_flagged', `my own review found a serious problem: ${review.flagged}.`);
+          await conflicts(`it conflicts with ${repoRow.default_branch || 'main'}.`);
           continue;
         }
         // Without CI a person merges it, so there is nothing to wait for.
@@ -2219,6 +2419,7 @@ export function createGitHubReviewer(
           else await leave('needs_merge', 'I could not finish reviewing it within a day.');
           continue;
         }
+        if (rows.some((row) => STUCK.has(row.status))) mark(rows, 'posted'); // it works again
         ready.push({ number, pr, rows, leave, noCi: ci === 'none' });
       } catch (err) {
         result.errors.push(`merge #${number}: ${err.message}`);
@@ -2227,6 +2428,10 @@ export function createGitHubReviewer(
 
     // A combined PR that is ready goes in first: adding to it would start its CI and review over, again and again.
     const bundle = autoMerge ? ready.find((r) => !r.noCi && r.pr.head.ref.startsWith(COMBINED_PREFIX)) : null;
+    if (ready.length && !bundle && (await moreFixesComing(ws, repoRow, ready, result.waiting))) {
+      result.waiting += ready.length;
+      return result;
+    }
     if (ready.length > 1 && !bundle) {
       try {
         // The combined PR is a new commit, so its own CI and review come first.
@@ -2257,6 +2462,71 @@ export function createGitHubReviewer(
       }
     }
     return result;
+  }
+
+  const releaseAfter = new Map(); // repo -> when to try a release again
+
+  /**
+   * Publishes one release for the fixes merged since the last one: when RELEASE_FIXES are waiting, or
+   * the oldest has waited RELEASE_AFTER_MS. The notes also list what people changed. Only for repos
+   * that ask for it, and only from a commit whose CI passed: a tag often starts a deploy or publishes a package.
+   */
+  async function publishRelease(ws, repoRow) {
+    const repo = repoRow.full_name;
+    if (!repoRow.make_releases || (releaseAfter.get(repo) || 0) > Date.now()) return '';
+    const rows = db
+      .prepare(
+        `SELECT id, ref, title, body, github_url, updated_at, extra_json FROM github_findings
+          WHERE workspace_id = ? AND repo = ? AND kind = 'issue_fix' AND status = 'merged' AND json_extract(extra_json, '$.release') IS NULL ORDER BY updated_at`,
+      )
+      .all(ws.id, repo);
+    if (!rows.length || (rows.length < RELEASE_FIXES && Date.now() - Date.parse(rows[0].updated_at) < RELEASE_AFTER_MS)) return '';
+    const inst = repoRow.installation_id;
+    const base = repoRow.default_branch || 'main';
+    releaseAfter.set(repo, Date.now() + RELEASE_RETRY_MS); // whatever goes wrong below: not again at once
+    const head = (await client.getRef(inst, repo, base)).object.sha;
+    const ci = await ciState(repoRow, head);
+    if (ci === 'pending') releaseAfter.delete(repo);
+    if (ci === 'pending' || ci === 'failed') return '';
+    const last = latestTag((await client.listTags(inst, repo)).map((t) => t.name));
+    const since = last ? await client.compare(inst, repo, last, head) : null;
+    const done = (tag) => rows.forEach((row) => noteExtra(row, { release: tag }));
+    const commits = (since?.commits || []).map((c) => ({ title: String(c.commit?.message || '').split('\n')[0], login: c.author?.login || '', merge: (c.parents || []).length > 1 }));
+    // A fix that is in the last tag already went out with it.
+    const cut = since && (since.total_commits || 0) > commits.length; // GitHub lists the first 250 only
+    const inRange = (row) => !since || cut || commits.some((c) => pullOf(c.title) === row.github_url.split('/').at(-1));
+    const fixes = rows.filter(inRange);
+    if (!fixes.length) {
+      done('earlier');
+      return '';
+    }
+    const versions = [];
+    for (const path of ['package.json', 'pyproject.toml', 'Cargo.toml', 'VERSION']) {
+      const file = await client.getFile(inst, repo, path, head);
+      if (file) versions.push(readVersion(path, file.text));
+    }
+    const tag = releaseTag(versions, last);
+    const body = releaseNotes({ repo, web: gh.webUrl || 'https://github.com', last, tag, fixes, commits, header: HEADER });
+    const release = await createOnce(
+      () => client.createRelease(inst, repo, { tag, sha: head, name: tag, body }),
+      () => client.findRelease(inst, repo, tag),
+    );
+    done(tag);
+    releaseAfter.delete(repo);
+    publish(ws, 'ai_github_release', `Released ${repo} ${tag} with ${fixes.length} fix${fixes.length === 1 ? '' : 'es'}`, {
+      nodeIds: memNodes(ws, repo),
+      meta: { repo, tag, fixes: fixes.length, url: release?.html_url || '' },
+    });
+    return tag;
+  }
+
+  /** The steps around merging that need no model: old handoffs, its own PRs, then a release. */
+  async function lookAfterPulls(ws, repoRow) {
+    const errors = [];
+    await reviveHandoffs(ws, repoRow).catch((err) => errors.push(`handoffs: ${err.message}`));
+    const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
+    await publishRelease(ws, repoRow).catch((err) => errors.push(`release: ${err.message}`));
+    return { merged: merges.merged, errors: [...merges.errors, ...errors] };
   }
 
   /** Merged PRs the AI reviewed become a proposed (held) memory, once. `open`: the PRs known to be open still. */
@@ -2402,7 +2672,7 @@ export function createGitHubReviewer(
         if (phase !== 'reviews') {
           const due = !repoRow.last_sweep_at || Date.now() - Date.parse(repoRow.last_sweep_at) >= aiSchedules(db, config).github.intervalMs;
           if (repoRow.sweep && due && !(await solveFirst(repoRow, ws))) result.swept = (await sweepRepo(ws, repoRow)).swept;
-          const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
+          const merges = await lookAfterPulls(ws, repoRow);
           result.merged = merges.merged;
           result.errors.push(...merges.errors);
           await recheckFindings(ws, repoRow).then((r) => result.errors.push(...r.errors), noteError(result.errors, 'recheck: '));
@@ -2470,7 +2740,7 @@ export function createGitHubReviewer(
       if (task === 'readme') result.readme = await improveReadme(ws, repoRow);
       if (task === 'merge') {
         await followReadmePull(repoRow).catch((err) => result.errors.push(`readme: ${err.message}`));
-        const merges = await mergeOwnPulls(ws, repoRow).catch((err) => ({ merged: 0, errors: [err.message] }));
+        const merges = await lookAfterPulls(ws, repoRow);
         result.merged = merges.merged;
         result.errors.push(...merges.errors);
         await openWaitingFindings(ws, repoRow).catch((err) => result.errors.push(`findings: ${err.message}`));
