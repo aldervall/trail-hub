@@ -224,8 +224,8 @@ export async function rankLearningsSemantic(
     const ids = lexical.map((item) => item.id);
     const placeholders = ids.map(() => '?').join(',');
     const rows = db
-      .prepare(`SELECT learning_id, vector_json FROM learning_embeddings WHERE workspace_id = ? AND learning_id IN (${placeholders})`)
-      .all(workspaceId, ...ids);
+      .prepare(`SELECT learning_id, vector_json FROM learning_embeddings WHERE workspace_id = ? AND model = ? AND learning_id IN (${placeholders})`)
+      .all(workspaceId, cfg.model, ...ids);
     const byId = new Map(rows.map((row) => [row.learning_id, row.vector_json]));
     const blended = lexical.map((item, index) => {
       const stored = byId.get(item.id);
