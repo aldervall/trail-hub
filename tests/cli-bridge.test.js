@@ -139,6 +139,44 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(lastCall.args[0], '-p');
   });
 
+  it('answers 413 to a prompt too long for one CLI argument, without running a CLI', async () => {
+    for (const route of ['agy', 'claude']) {
+      lastCall = null;
+      const res = await fetch(`${baseUrl}/${route}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer bridge-secret-123',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: 'x'.repeat(200 * 1024) }],
+        }),
+      });
+      assert.equal(res.status, 413);
+      const data = await res.json();
+      assert.match(data.error.message, /Prompt too long/);
+      assert.equal(lastCall, null);
+    }
+  });
+
+  it('still runs the CLI for a prompt that just fits in one argument', async () => {
+    const content = 'x'.repeat(128 * 1024 - 16 - '[USER]\n'.length);
+    for (const route of ['agy', 'claude']) {
+      lastCall = null;
+      const res = await fetch(`${baseUrl}/${route}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer bridge-secret-123',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ messages: [{ role: 'user', content }] }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(lastCall.bin, `/mock/${route}`);
+      assert.ok(lastCall.args.some((a) => a.endsWith(`[USER]\n${content}`)));
+    }
+  });
+
   it('flattens multi-turn chat messages cleanly', () => {
     const p = flattenMessagesToPrompt([
       { role: 'system', content: 'Sys' },
