@@ -183,7 +183,7 @@ function upsertLearnings(db, ws, user, body) {
       const path = String(l?.path || '').slice(0, 500);
       const title = String(l?.title || '').trim().slice(0, 300);
       const text = String(l?.body || '');
-      if (!path || !title || !text.trim() || text.length > MAX_LEARNING_BYTES) continue;
+      if (!path || !title || !text.trim() || Buffer.byteLength(text) > MAX_LEARNING_BYTES) continue;
       const kind = l.kind === 'skill' ? 'skill' : 'learning';
       const files = JSON.stringify(Array.isArray(l.touches) ? l.touches.map(String).slice(0, 50) : []);
       const hash = String(l.hash || sha(text));
