@@ -34,7 +34,9 @@ function clip(text, max) {
   if (s.length <= max) return s;
   const cut = s.slice(0, max);
   const kept = cut.slice(0, Math.max(cut.search(/\s\S*$/), Math.floor(max * 0.8))).trimEnd();
-  return `${kept}…${(kept.match(/^\s*```/gm) || []).length % 2 ? '\n```' : ''}`;
+  // A fence must stay alone on its line, or it no longer closes the block.
+  const dots = /\n\s*```+$/.test(kept) ? '\n…' : '…';
+  return `${kept}${dots}${(kept.match(/^\s*```/gm) || []).length % 2 ? '\n```' : ''}`;
 }
 const text = (value, max) => (typeof value === 'string' ? clip(value, max) : '');
 const oneLine = (value, max) => (typeof value === 'string' ? clip(value.replace(/\s+/g, ' '), max) : '');
