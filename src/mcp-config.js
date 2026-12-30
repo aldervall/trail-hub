@@ -15,7 +15,7 @@ const MAX_VALUE_CHARS = 4096;
 export const CLIENT_OPTIONS = [
   { id: 'claude', label: 'Claude Code (.mcp.json)', filename: '.mcp.json' },
   { id: 'cursor', label: 'Cursor (.cursor/mcp.json)', filename: 'mcp.json' },
-  { id: 'vscode', label: 'VS Code (.vscode/mcp.json)', filename: 'mcp.json' },
+  { id: 'vscode', label: 'VS Code (.mcp.json)', filename: '.mcp.json' },
   { id: 'opencode', label: 'OpenCode (opencode.json)', filename: 'opencode.json' },
   { id: 'codex', label: 'Codex (.codex/config.toml)', filename: 'config.toml' },
 ];
