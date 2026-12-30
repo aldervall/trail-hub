@@ -22,6 +22,7 @@ import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -153,6 +154,7 @@ public class MainActivity extends Activity {
 
     /** Loads the TV page, and starts over when the load hangs without an error. */
     private void load() {
+        pageFailed = false;
         watch.begin();
         restartWatch();
         web.loadUrl(entry.toString());
@@ -215,8 +217,8 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-            pageFailed = false;
             watch.pageStarted();
+            if (pageFailed) return; // an HTTP error can be reported before the page starts
             status.setText(R.string.connecting);
             status.setTextColor(SPLASH_MUTED);
         }
@@ -235,6 +237,11 @@ public class MainActivity extends Activity {
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             if (request.isForMainFrame()) showOffline();
+        }
+
+        @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+            if (request.isForMainFrame() && response.getStatusCode() >= 500) showOffline();
         }
 
         @Override
