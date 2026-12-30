@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PROVIDER_PRESETS, callAiModel } from '../src/ai.js';
 import { loadConfig } from '../src/config.js';
-import { LocalAiOffError, allTargetsOff, callLocalChat, localTargets, orderedTargets, parseJsonObject, repairJson, setTargetEnabled } from '../src/local-llm.js';
+import { LocalAiOffError, allTargetsOff, callLocalChat, hasTargetFor, localTargets, orderedTargets, parseJsonObject, repairJson, setTargetEnabled } from '../src/local-llm.js';
 
 describe('tolerant JSON from the small local model', () => {
   const good = '{"summary":"s","findings":[{"path":"a.js","line":1,"title":"t"},{"path":"b.js","line":2,"title":"u"}]}';
@@ -85,6 +85,23 @@ describe('round-robin across equivalent local servers', () => {
     const plain = { ai: { localChat: { primary: cfg.ai.localChat.primary } } };
     assert.deepEqual(orderedTargets(plain, 5).map((t) => t.baseUrl), ['http://a/v1']);
   });
+
+  for (const check of [false, true]) {
+    it(`alternates the first server ${check ? 'when hasTargetFor runs before each call' : 'over consecutive calls'}`, async () => {
+      const first = [];
+      const fetchImpl = async (url) => {
+        first.push(url.slice(7, 8));
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+      };
+      for (let i = 0; i < 4; i += 1) {
+        if (check) assert.equal(hasTargetFor(cfg, 'memory'), true);
+        await callLocalChat({ prompt: 'hi', purpose: 'memory', config: cfg, fetchImpl });
+      }
+      assert.equal(first.length, 4);
+      assert.notEqual(first[0], first[1]);
+      assert.deepEqual(first.slice(2), first.slice(0, 2));
+    });
+  }
 
   it('spreads real calls across the servers and fails over when one is down', async () => {
     const seen = [];
