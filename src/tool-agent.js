@@ -210,8 +210,10 @@ export async function runToolAgent({
     provider = reply.provider || provider;
 
     if (reply.tool_calls?.length && !last) {
-      messages.push({ role: 'assistant', content: reply.result || '', tool_calls: reply.tool_calls });
-      for (const call of reply.tool_calls.slice(0, MAX_CALLS_PER_STEP)) {
+      // Keep only the calls that run: chat APIs require a result for every call id.
+      const calls = reply.tool_calls.slice(0, MAX_CALLS_PER_STEP);
+      messages.push({ role: 'assistant', content: reply.result || '', tool_calls: calls });
+      for (const call of calls) {
         const name = call.function?.name || '';
         const tool = byName.get(name);
         let args = {};

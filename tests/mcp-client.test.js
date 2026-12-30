@@ -436,6 +436,46 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.match(bodies[2].messages.at(-1).content, /JSON object only/);
   });
 
+  it('keeps only the tool calls it runs in the history, so each one has a result', async () => {
+    const bodies = [];
+    const model = async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      const message =
+        bodies.length === 1
+          ? { content: '', tool_calls: [1, 2, 3, 4].map((n) => ({ id: `t${n}`, function: { name: 'note', arguments: `{"n":${n}}` } })) }
+          : { content: '{"done":true}' };
+      return new Response(JSON.stringify({ choices: [{ message }] }), { headers: { 'content-type': 'application/json' } });
+    };
+    const ran = [];
+    const note = {
+      name: 'note',
+      description: 'Note a number',
+      parameters: { type: 'object', properties: { n: { type: 'integer' } } },
+      run: async ({ n }) => {
+        ran.push(n);
+        return `noted ${n}`;
+      },
+    };
+    const result = await runToolAgent({
+      db,
+      config: { ...config, ai: { localChat: { primary: { baseUrl: 'http://m.test/v1', model: 'm' } }, embeddings: { enabled: false } } },
+      workspace: ws,
+      system: 's',
+      prompt: 'p',
+      schema: { type: 'object' },
+      tools: [note],
+      maxSteps: 3,
+      fetchImpl: model,
+    });
+    assert.deepEqual(result.output, { done: true });
+    assert.deepEqual(ran, [1, 2, 3], 'no more than 3 tools run in one step');
+    const { messages } = bodies[1];
+    const asked = messages.filter((m) => m.role === 'assistant').flatMap((m) => m.tool_calls.map((c) => c.id));
+    const answered = messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id);
+    assert.deepEqual(asked, ['t1', 't2', 't3']);
+    assert.deepEqual(answered, asked);
+  });
+
   it('hands allowed MCP tools to the agent and stops after the step limit', async () => {
     const tools = projectTools({ db, config: { ...config, ai: { embeddings: { enabled: false } } }, workspace: ws, mcpPool: pool });
     const names = tools.map((t) => t.name);
