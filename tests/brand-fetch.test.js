@@ -203,6 +203,21 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     assert.deepEqual([brand.website, brand.siteName], ['https://www.site.example/', 'Site']);
   });
 
+  it('never takes a text colour variable as the brand accent', async () => {
+    const lookup = async () => [{ address: '93.184.216.34' }];
+    const site = async (url) =>
+      url === 'https://site.example/'
+        ? new Response(
+            '<style>:root { --bg: #08121E; --text-primary: #F4F7FA; --accent: #E5534B; }</style>',
+            { headers: { 'content-type': 'text/html' } },
+          )
+        : new Response('', { status: 404 });
+    const brand = await fetchBrandFromWebsite('site.example', tempDir, site, { lookup });
+    const hexFor = (role) => brand.colors.find((c) => c.role === role)?.hex;
+    assert.equal(hexFor('accent'), '#E5534B');
+    assert.equal(hexFor('text'), '#F4F7FA');
+  });
+
   it('strips !important from font names and lists each font once', async () => {
     const lookup = async () => [{ address: '93.184.216.34' }];
     const site = async (url) =>
