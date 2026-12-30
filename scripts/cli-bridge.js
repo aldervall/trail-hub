@@ -22,6 +22,9 @@ import { delimiter, join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+// Linux caps one command-line argument at 128 KB; leave room for `--print=` and the terminating byte.
+const MAX_PROMPT_BYTES = 128 * 1024 - 16;
+
 function firstExisting(candidates, fallback) {
   for (const c of candidates) {
     if (c && existsSync(c)) return c;
@@ -300,6 +303,11 @@ export function createBridgeServer(overrides = {}) {
       const useClaude =
         path.startsWith('/claude/') || rawModel.toLowerCase().startsWith('claude:');
       const prompt = flattenMessagesToPrompt(messages);
+      if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) {
+        return sendJson(res, 413, {
+          error: { message: 'Prompt too long for the CLI (max 128 KB): shorten the conversation' },
+        });
+      }
 
       let output = '';
       let usedModel = rawModel;
