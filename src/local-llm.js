@@ -344,7 +344,8 @@ function answeringFirst(config, targets) {
   return [...targets.filter((t) => !quiet(t)), ...targets.filter(quiet)];
 }
 
-function targetsFor(config, purpose = null) {
+/** Enabled targets for a purpose, in the order turn `n` tries them. Only reads the turn; callLocalChat advances it. */
+function targetsFor(config, purpose = null, n = turn) {
   const { off } = switchesFor(config);
   const pool = poolOf(config);
   if (purpose === 'memory' || purpose === 'github' || purpose === 'gateway') {
@@ -352,11 +353,9 @@ function targetsFor(config, purpose = null) {
     if (claude && claude.functions?.[purpose] !== false) {
       return off.has('claude-code') ? [] : [claude];
     }
-    turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
-    return answeringFirst(config, orderedTargets(config, turn).filter((t) => t.id !== 'claude-code' && !off.has(t.id)));
+    return answeringFirst(config, orderedTargets(config, n).filter((t) => t.id !== 'claude-code' && !off.has(t.id)));
   }
-  turn = (turn + 1) % Number.MAX_SAFE_INTEGER;
-  return answeringFirst(config, orderedTargets(config, turn).filter((t) => !off.has(t.id)));
+  return answeringFirst(config, orderedTargets(config, n).filter((t) => !off.has(t.id)));
 }
 
 /**
@@ -377,7 +376,9 @@ export async function callLocalChat({
   fetchImpl = fetch,
   claudeRunner = null,
 } = {}) {
-  const targets = targetsFor(config, purpose);
+  const next = (turn + 1) % Number.MAX_SAFE_INTEGER;
+  const targets = targetsFor(config, purpose, next);
+  if (targets.length > 1) turn = next; // a call with one possible server does not use up a turn
   if (!targets.length) {
     if (allTargetsOff(config)) throw new LocalAiOffError();
     if (purpose) throw new Error(`No AI endpoint is configured for ${purpose}`);

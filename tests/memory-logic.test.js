@@ -7,6 +7,7 @@ import { createApp } from '../src/server.js';
 import {
   checkDiffAgainstMemories,
   normTerm,
+  parseUnifiedDiff,
   secretReason,
   splitIdentifier,
   trailTerms,
@@ -64,6 +65,53 @@ describe('semantic recall', () => {
     // The same vector from the configured model lifts it to the top
     storeVector('new-model');
     assert.equal((await rank(true))[0], lastId);
+  });
+});
+
+describe('deleted files in a diff', () => {
+  const diff = [
+    'diff --git a/src/app.js b/src/app.js',
+    '--- a/src/app.js',
+    '+++ b/src/app.js',
+    '@@ -1,1 +1,1 @@',
+    '-old app line',
+    '+new app line',
+    'diff --git a/src/auth.js b/src/auth.js',
+    'deleted file mode 100644',
+    '--- a/src/auth.js',
+    '+++ /dev/null',
+    '@@ -1,2 +0,0 @@',
+    '-first auth line',
+    '-second auth line',
+  ].join('\n');
+
+  it('lists a deleted file under its old path with its removed lines', () => {
+    assert.deepEqual(parseUnifiedDiff(diff), [
+      { path: 'src/app.js', added: [{ line: 1, text: 'new app line' }], removed: [{ text: 'old app line' }] },
+      { path: 'src/auth.js', added: [], removed: [{ text: 'first auth line' }, { text: 'second auth line' }] },
+    ]);
+  });
+
+  it('reports a conflict when a file named by an always_follow learning is deleted', () => {
+    const result = checkDiffAgainstMemories({
+      diff,
+      learnings: [
+        {
+          id: 'keep-auth',
+          kind: 'rule',
+          status: 'active',
+          always_follow: true,
+          title: 'Sign-in stays in one module',
+          body: 'Every login goes through the same module.',
+          files: ['src/auth.js'],
+        },
+      ],
+    });
+    assert.equal(result.passed, false);
+    assert.deepEqual(result.changed_files, ['src/app.js', 'src/auth.js']);
+    assert.equal(result.conflicts.length, 1);
+    assert.equal(result.conflicts[0].learning_id, 'keep-auth');
+    assert.deepEqual(result.conflicts[0].matched_files, ['src/auth.js']);
   });
 });
 
@@ -236,6 +284,42 @@ describe('Trail-Code parity memory logic', () => {
   it('ignores punctuation around words when building terms', () => {
     assert.deepEqual(trailTerms('Cache retries.'), trailTerms('Cache retries'));
     assert.deepEqual(trailTerms('Cache -- retries.'), ['cache', 'retry']);
+  });
+
+  it('drops stop words that end in s', () => {
+    assert.deepEqual(trailTerms('this always does'), []);
+    assert.deepEqual(trailTerms('This Always retries'), ['retry']);
+  });
+
+  it('does not report a conflict when a diff shares only stop words with a rule', () => {
+    const rule = {
+      id: 'rule-1',
+      status: 'active',
+      kind: 'rule',
+      always_follow: true,
+      title: 'Never skip this step',
+      body: 'Always ask first.',
+      files: [],
+    };
+    const check = (comment) =>
+      checkDiffAgainstMemories({
+        diff: [
+          'diff --git a/src/worker.js b/src/worker.js',
+          '--- a/src/worker.js',
+          '+++ b/src/worker.js',
+          '@@ -1,1 +1,2 @@',
+          ' const a = 1;',
+          `+// ${comment}`,
+        ].join('\n'),
+        learnings: [rule],
+      });
+
+    const unrelated = check('this is always set');
+    assert.equal(unrelated.passed, true);
+    assert.deepEqual(unrelated.conflicts, []);
+
+    // Real shared terms still conflict
+    assert.equal(check('skip this step').passed, false);
   });
 
   it('refuses secrets, status logs, and duplicates on save_learning unless superseded', async () => {

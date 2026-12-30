@@ -117,9 +117,27 @@ http_headers = { "X-Channel" = "#general" } # note
     assert.deepEqual(entries[0].command, ['npx', 'x,}', 'y, ]']);
   });
 
+  it('uses the own name of a single entry unless a name override is given', () => {
+    const named = '{"name":"docs","url":"https://mcp.example.com/mcp"}';
+    assert.equal(parseMcpConfig(named).entries[0].name, 'docs');
+    assert.equal(parseMcpConfig(named, { name: 'custom' }).entries[0].name, 'custom');
+    assert.equal(parseMcpConfig('{"url":"https://mcp.example.com/mcp"}').entries[0].name, 'mcp-server');
+    assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].name, 'mcp-server');
+  });
+
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
+  });
+
+  it('selects a single unnamed entry by index 0 and rejects index 1', () => {
+    const url = 'https://mcp.example.com/mcp';
+    const { entries } = parseMcpConfig(url, { index: 0 });
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].url, url);
+    assert.deepEqual(parseMcpConfig('node server.mjs', { index: 0 }).entries[0].command, ['node', 'server.mjs']);
+    assert.equal(parseMcpConfig({ url }, { index: 0 }).entries[0].url, url);
+    assert.throws(() => parseMcpConfig(url, { index: 1 }), /MCP server index is out of range/);
   });
 
   it('keeps backslashes in double-quoted Windows paths', () => {

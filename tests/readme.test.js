@@ -139,6 +139,11 @@ describe('README rules', () => {
     assert.ok(lostFacts('Port 8080 and `X`', 'Port and `X`, whatever').includes('8080'));
   });
 
+  it('counts a number as kept only when it stands on its own', () => {
+    assert.ok(lostFacts('Listens on port 80.', 'Listens on port 8080.').includes('80'));
+    assert.deepEqual(lostFacts('Listens on port 8080.', 'Listens on port `8080`.'), []);
+  });
+
   it('never moves over a file that exists or outside docs/', () => {
     for (const doc of ['docs/notes.md', '../x.md', 'src/x.md', '']) {
       const r = composeReadme(OLD, { sections: [{ ...MOVE, doc }] }, ctx());

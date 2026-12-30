@@ -113,7 +113,8 @@ export function trailTerms(text, max = 0) {
 
   const push = (w) => {
     const norm = normTerm(w);
-    if (!norm || norm.length < 2 || STOP_WORDS.has(norm) || seen.has(norm)) return;
+    // Check the word as written too: folding turns 'this' into 'thi', which is not in the list.
+    if (!norm || norm.length < 2 || STOP_WORDS.has(norm) || STOP_WORDS.has(w.toLowerCase()) || seen.has(norm)) return;
     seen.add(norm);
     out.push(norm);
   };
@@ -229,10 +230,17 @@ export function parseUnifiedDiff(diffText) {
   const files = [];
   let current = null;
   let newLine = 0;
+  let oldPath = '';
 
   for (const line of String(diffText || '').replace(/\r\n/g, '\n').split('\n')) {
+    if (line.startsWith('--- ')) {
+      oldPath = line.slice(4).trim().replace(/^a\//, '');
+      continue;
+    }
     if (line.startsWith('+++ ')) {
-      const rawPath = line.slice(4).trim().replace(/^b\//, '');
+      const newPath = line.slice(4).trim().replace(/^b\//, '');
+      // A deleted file has no new path, so it keeps its old one
+      const rawPath = newPath === '/dev/null' ? oldPath : newPath;
       if (rawPath && rawPath !== '/dev/null') {
         current = { path: rawPath, added: [], removed: [] };
         files.push(current);
