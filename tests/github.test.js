@@ -186,6 +186,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
       reactions.push({ commentId: reactionMatch[1] || '', number: Number(reactionMatch[2] || 0), ...JSON.parse(init.body) });
       return json({ id: 1, content: 'eyes' });
     }
+    // A person pushed to these: the AI must not close them and start over.
+    if (/^\/repos\/acme\/widget\/pulls\/\d+\/commits/.test(path)) return json([{ author: { type: 'User' }, commit: { message: 'x' } }]);
+    if (path.startsWith('/repos/acme/widget/compare/')) return json({ behind_by: 0 });
     const pullFilesMatch = path.match(/^\/repos\/acme\/widget\/pulls\/(\d+)\/files/);
     if (pullFilesMatch && pulls.has(Number(pullFilesMatch[1]))) return json([{ filename: 'src/db.js', patch: '@@ -1 +1 @@\n-a\n+b' }]);
     const checkMatch = path.match(/^\/repos\/acme\/widget\/commits\/([^/]+)\/(check-runs|status)/);
@@ -571,7 +574,7 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
   });
 
   it('never merges without CI, on a failed check, or a PR it did not open', async () => {
-    const old = new Date(Date.now() - 3_600_000).toISOString();
+    const old = new Date(Date.now() - 4 * 3_600_000).toISOString();
     const ts = new Date().toISOString();
     const add = (number, pr, checks) => {
       pulls.set(number, { number, state: 'open', title: `PR ${number}`, mergeable: true, created_at: old, html_url: `https://github.test/acme/widget/pull/${number}`, ...pr });
@@ -620,9 +623,9 @@ describe('GitHub App: connect, review and sweep with the local AI', () => {
         .run(`f${number}`, ws.id, `issue#${number}`, `https://github.test/acme/widget/pull/${number}`, `h${number}`, ts, ts);
     };
     const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
-    add(30, hoursAgo(1));
+    add(30, hoursAgo(4));
     reviewed(30, 'r30', { severity: 'high', title: 'Drops the users table', confidence: 0.95 });
-    add(31, hoursAgo(1));
+    add(31, hoursAgo(4));
     reviewed(31, 'r31', { severity: 'high', title: 'Just a hunch', confidence: 0.3 });
     add(32, hoursAgo(30)); // never reviewed, for over a day
 

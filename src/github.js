@@ -273,6 +273,17 @@ export function createGitHubClient(github, { fetchImpl = fetch, timeoutMs = TIME
         (err) => (err.status === 409 ? false : Promise.reject(err)),
       ),
     updatePull: (installationId, fullName, number, fields) => as(installationId, 'PATCH', `${repoPath(fullName)}/pulls/${number}`, { body: fields }),
+    getPullCommits: (installationId, fullName, number) => as(installationId, 'GET', `${repoPath(fullName)}/pulls/${number}/commits?per_page=100`),
+    /** Only for issues the AI opened itself. reason: 'completed' or 'not_planned'. */
+    closeIssue: (installationId, fullName, number, reason) =>
+      as(installationId, 'PATCH', `${repoPath(fullName)}/issues/${number}`, { body: { state: 'closed', state_reason: reason } }),
+    listTags: async (installationId, fullName) => (await as(installationId, 'GET', `${repoPath(fullName)}/tags?per_page=100`)) || [],
+    /** Tags the commit and publishes the release. */
+    createRelease: (installationId, fullName, { tag, sha, name, body }) =>
+      as(installationId, 'POST', `${repoPath(fullName)}/releases`, { body: { tag_name: tag, target_commitish: sha, name, body } }),
+    /** The release with this tag, or null: after a lost answer to createRelease. */
+    findRelease: (installationId, fullName, tag) =>
+      as(installationId, 'GET', `${repoPath(fullName)}/releases/tags/${encodeURIComponent(tag)}`).catch((err) => (err.status === 404 ? null : Promise.reject(err))),
     /** Merges the base branch into a PR's branch; refused if the head moved. */
     updateBranch: (installationId, fullName, number, sha) =>
       as(installationId, 'PUT', `${repoPath(fullName)}/pulls/${number}/update-branch`, { body: { expected_head_sha: sha } }),

@@ -26,7 +26,7 @@ describe('combining the AI\'s own PRs', () => {
       `INSERT INTO github_repos (workspace_id, full_name, installation_id, default_branch, enabled, review_prs, auto_merge, created_at)
        VALUES ('w1', 'acme/w', '1', 'main', 1, 0, 1, ?)`,
     ).run(ts);
-    gh = { pulls: new Map(), ci: {}, conflicts: new Set(), merges: [], comments: [], created: [], refs: [], deleted: [], joins: 0, next: 50 };
+    gh = { pulls: new Map(), ci: {}, conflicts: new Set(), merges: [], comments: [], created: [], refs: [], deleted: [], joins: 0, next: 50, issues: [] };
     const client = {
       getPull: async (i, r, n) => gh.pulls.get(n),
       getCheckRuns: async (i, r, sha) => ({ check_runs: gh.ci[sha] === 'none' ? [] : [{ status: 'completed', conclusion: gh.ci[sha] || 'success' }] }),
@@ -47,9 +47,14 @@ describe('combining the AI\'s own PRs', () => {
       updatePull: async (i, r, n, fields) => Object.assign(gh.pulls.get(n), fields),
       mergePull: async (i, r, n) => gh.merges.push(n),
       deleteBranch: async (i, r, b) => gh.deleted.push(b),
+      compare: async () => ({ behind_by: 0 }),
+      getPullCommits: async () => [{ author: { type: 'User' }, commit: { message: 'by a person' } }],
+      listIssues: async (i, r, { labels }) => (labels ? gh.issues : []),
       createIssueComment: async (i, r, n, body) => gh.comments.push([n, body]),
     };
-    reviewer = createGitHubReviewer(db, loadConfig({ DATA_DIR: dir }), { client });
+    const config = loadConfig({ DATA_DIR: dir, GITHUB_MAX_FIXES_PER_DAY: '50' });
+    config.github = { ...config.github, enabled: true, webUrl: 'https://github.test' };
+    reviewer = createGitHubReviewer(db, config, { client });
   });
   afterEach(() => {
     db.close();
@@ -87,6 +92,40 @@ describe('combining the AI\'s own PRs', () => {
     await pass();
     assert.deepEqual(gh.merges, [50]);
     assert.deepEqual(rows().f2, ['merged', 50]);
+  });
+
+  it('fixes the open issues first and then makes one bigger PR, but does not wait for ever', async () => {
+    const issue = { number: 9, title: 'Still open', body: 'b', state: 'open', labels: [] };
+    gh.issues = [issue];
+    add(1);
+    add(2);
+    await pass();
+    assert.equal(gh.created.length, 0, 'an issue it can still solve today: wait for that fix');
+    gh.issues = [];
+    add(3);
+    gh.pulls.get(3).mergeable = null;
+    await pass();
+    assert.equal(gh.created.length, 0, 'a fix still being checked: wait for it too');
+    gh.pulls.get(3).mergeable = true;
+    await pass();
+    assert.equal(gh.created[0].title, '[Trail AI] 3 fixes: #1, #2, #3');
+
+    gh.issues = [issue];
+    await pass();
+    assert.deepEqual(gh.merges, [50], 'a finished bundle never waits');
+    add(4);
+    add(5);
+    gh.pulls.get(4).created_at = new Date(Date.now() - 4 * 3_600_000).toISOString();
+    await pass();
+    assert.equal(gh.created.length, 2, 'three hours is the limit');
+  });
+
+  it('does not wait for more once ten fixes are ready', async () => {
+    gh.issues = [{ number: 99, title: 'Still open', body: 'b', state: 'open', labels: [] }];
+    for (let n = 1; n <= 10; n++) add(n);
+    db.prepare("UPDATE github_findings SET created_at = '2026-01-01T00:00:00.000Z'").run(); // not today's
+    await pass();
+    assert.match(gh.created[0].title, /10 fixes/);
   });
 
   it('adds later fixes to the open combined PR, also when a person does the merging', async () => {

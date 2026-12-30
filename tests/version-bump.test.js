@@ -110,6 +110,7 @@ describe('the AI raises the version in its own PRs', () => {
       },
       mergePull: async (i, r, number) => calls.merges.push(number),
       deleteBranch: async () => {},
+      getPullCommits: async () => [{ author: { type: 'User' }, commit: { message: 'x' } }],
       createIssueComment: async (i, r, n, body) => (calls.comments.push(body), { html_url: 'c' }),
       addAssignee: async () => {},
     };
