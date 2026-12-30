@@ -101,13 +101,14 @@ function extractCssColors(cssText, themeColors = []) {
     const hex = normalizeHex6(vm[2]);
     if (!hex) continue;
     counts.set(hex, (counts.get(hex) || 0) + 6);
+    const isText = /(^|-)(text|fg|foreground|ink)($|-)/.test(name);
     if (!roleHints.background && /(^|-)(bg|background|canvas)($|-)/.test(name)) {
       roleHints.background = hex;
     } else if (!roleHints.surface && /(surface|card|panel|elevated)/.test(name)) {
       roleHints.surface = hex;
-    } else if (!roleHints.accent && /(accent|primary|brand|highlight|cta)/.test(name)) {
+    } else if (!roleHints.accent && !isText && /(accent|primary|brand|highlight|cta)/.test(name)) {
       roleHints.accent = hex;
-    } else if (!roleHints.text && /(^|-)(text|fg|foreground|ink)($|-)/.test(name)) {
+    } else if (!roleHints.text && isText) {
       roleHints.text = hex;
     }
   }

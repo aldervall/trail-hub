@@ -149,6 +149,31 @@ describe('Trail CLI API (/api/cli)', () => {
     assert.equal(copies()[0].status, 'active');
   });
 
+  it('revives a removed memory when its unchanged file is restored, but not one a memory check archived', async () => {
+    const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
+    const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
+    const auth = { authorization: `Bearer ${token}` };
+    const repo = { key: 'github.com/x/small-hours', name: 'small-hours' };
+    const note = { path: '.trail/learnings/restore-me.md', title: 'Restore me', body: 'A note that is deleted and restored.', hash: 'r1', author: 'n' };
+    const push = (body) => call('PUT', '/api/cli/learnings', { repo, learnings: [], ...body }, auth);
+    const rows = () => app.db.prepare('SELECT id, status FROM learnings WHERE cli_path = ?').all(note.path);
+
+    assert.equal((await push({ learnings: [note] })).json.added, 1);
+    await push({ removed: [note.path] });
+    assert.equal(rows()[0].status, 'archived');
+    // The same path and hash again: the file is back, so the memory is too, as the same row.
+    const restored = await push({ learnings: [note] });
+    assert.equal(restored.json.added, 0);
+    assert.equal(restored.json.updated, 1);
+    assert.equal(rows().length, 1);
+    assert.equal(rows()[0].status, 'active');
+
+    // A memory check archives it: the unchanged file leaves it archived.
+    app.db.prepare("UPDATE learnings SET status = 'archived' WHERE id = ?").run(rows()[0].id);
+    assert.equal((await push({ learnings: [note] })).json.updated, 0);
+    assert.equal(rows()[0].status, 'archived');
+  });
+
   it('lists CLI devices with kind and IP, and renames them', async () => {
     const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
     const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;

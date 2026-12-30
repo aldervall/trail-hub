@@ -11,6 +11,61 @@ import {
   splitIdentifier,
   trailTerms,
 } from '../src/memory-guard.js';
+import { openDatabase } from '../src/db.js';
+import { createUserWithStarterWorkspace } from '../src/auth.js';
+import { createLearning, listLearnings } from '../src/memory.js';
+import { rankLearningsSemantic } from '../src/embeddings.js';
+
+describe('semantic recall', () => {
+  it('only ranks with vectors stored by the configured model', async () => {
+    const db = openDatabase(':memory:');
+    const { workspace, user } = createUserWithStarterWorkspace(db, {
+      username: 'a',
+      password: 'passw0rd-long-enough',
+      displayName: 'A',
+    });
+    const author = { id: user.id, display_name: 'A' };
+    createLearning(db, workspace.id, author, {
+      title: 'Cache entries expire after one hour',
+      body: 'Stale prices confused customers, so old entries are dropped hourly.',
+      status: 'active',
+    });
+    createLearning(db, workspace.id, author, {
+      title: 'Image thumbnails use a separate cache',
+      body: 'Large pictures pushed other data out, so thumbnails live in their own store.',
+      status: 'active',
+    });
+    const items = listLearnings(db, workspace.id, { status: 'active', excludePersonal: true });
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const rank = async (enabled) => {
+      const config = { ai: { embeddings: { enabled, baseUrl: 'http://embed.test/v1', model: 'new-model' } } };
+      const ranked = await rankLearningsSemantic(items, 'cache', { db, config, workspaceId: workspace.id, fetchImpl });
+      return ranked.map((item) => item.id);
+    };
+    const lexical = await rank(false);
+    assert.ok(lexical.length >= 2);
+    const lastId = lexical.at(-1);
+    const storeVector = (model) =>
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO learning_embeddings (learning_id, workspace_id, model, content_hash, dim, vector_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(lastId, workspace.id, model, 'hash', 2, '[1,0]', new Date().toISOString());
+
+    // A perfect match from another model must not move the learning
+    storeVector('old-model');
+    assert.deepEqual(await rank(true), lexical);
+
+    // The same vector from the configured model lifts it to the top
+    storeVector('new-model');
+    assert.equal((await rank(true))[0], lastId);
+  });
+});
 
 describe('Trail-Code parity memory logic', () => {
   let app;
