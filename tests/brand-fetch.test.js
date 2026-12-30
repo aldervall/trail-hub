@@ -203,6 +203,19 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     assert.deepEqual([brand.website, brand.siteName], ['https://www.site.example/', 'Site']);
   });
 
+  it('strips !important from font names and lists each font once', async () => {
+    const lookup = async () => [{ address: '93.184.216.34' }];
+    const site = async (url) =>
+      url === 'https://site.example/'
+        ? new Response(
+            '<style>h1 { font-family: "Inter" !important; } body { font-family: Inter, sans-serif; }</style>',
+            { headers: { 'content-type': 'text/html' } },
+          )
+        : new Response('', { status: 404 });
+    const brand = await fetchBrandFromWebsite('site.example', tempDir, site, { lookup });
+    assert.deepEqual(brand.fonts.map((f) => f.name), ['Inter']);
+  });
+
   it('decodes &amp; in a logo URL before requesting it', async () => {
     const lookup = async () => [{ address: '93.184.216.34' }];
     const logoUrl = 'https://site.example/_next/image?url=%2Flogo.png&w=256&q=75';
