@@ -140,7 +140,12 @@ describe('Shared LLM endpoint (/api/llm/v1)', () => {
       structuredTarget({ response_format: { type: 'json_schema', json_schema: { schema: { type: 'object' } } } }).kind,
       'json_schema',
     );
-    assert.equal(structuredTarget({ tools: [{ function: { name: 'x' } }], tool_choice: 'none' }), null);
+    const tools = [{ function: { name: 'x' } }];
+    assert.equal(structuredTarget({ tools, tool_choice: 'none' }), null);
+    assert.equal(structuredTarget({ tools }), null);
+    assert.equal(structuredTarget({ tools, tool_choice: 'auto' }), null);
+    assert.equal(structuredTarget({ tools, tool_choice: 'required' }).name, 'x');
+    assert.equal(structuredTarget({ tools, tool_choice: { type: 'function', function: { name: 'x' } } }).name, 'x');
   });
 
   it('limits how many claude calls run at once', async () => {

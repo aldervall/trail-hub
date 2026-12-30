@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatClientConfig, parseMcpConfig } from '../src/mcp-config.js';
+import { formatClientConfig, parseMcpConfig, splitCommandLine } from '../src/mcp-config.js';
 
 describe('MCP client config import/export', () => {
   it('parses a Claude/Cursor .mcp.json block, including JSONC comments', () => {
@@ -120,6 +120,18 @@ http_headers = { "X-Channel" = "#general" } # note
   it('accepts a bare URL or command and tokenises quoted arguments', () => {
     assert.equal(parseMcpConfig('https://mcp.example.com/mcp').entries[0].transport, 'http');
     assert.deepEqual(parseMcpConfig('node server.mjs --label "two words"').entries[0].command, ['node', 'server.mjs', '--label', 'two words']);
+  });
+
+  it('keeps backslashes in double-quoted Windows paths', () => {
+    assert.deepEqual(
+      splitCommandLine('"C:\\Program Files\\nodejs\\node.exe" server.js'),
+      ['C:\\Program Files\\nodejs\\node.exe', 'server.js'],
+    );
+  });
+
+  it('still unescapes quotes and backslashes inside double quotes', () => {
+    assert.deepEqual(splitCommandLine('node --label "say \\"hi\\""'), ['node', '--label', 'say "hi"']);
+    assert.deepEqual(splitCommandLine('node "a\\\\b"'), ['node', 'a\\b']);
   });
 
   it('rejects unsupported environment placeholders, transports and bad shapes', () => {

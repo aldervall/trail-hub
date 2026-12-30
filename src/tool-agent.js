@@ -58,7 +58,7 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
       },
       {
         name: 'read_repo_file',
-        description: `Read one file from ${repo}. Long files are cut: pass start_line (1-based) to read on from that line.`,
+        description: `Read one file from ${repo}. Long files are cut: pass start_line (1-based) to read on from that line. Each line starts with its number and ": ", which are not part of the file: leave them out when you copy text.`,
         parameters: {
           type: 'object',
           properties: { path: { type: 'string' }, start_line: { type: 'integer', minimum: 1 } },
@@ -67,7 +67,7 @@ export function projectTools({ db, config, workspace, mcpPool = null, github = n
         async run({ path, start_line: startLine }) {
           const file = await client.getFile(installationId, repo, String(path || ''), ref);
           if (!file) return 'There is no file at that path.';
-          const lines = String(file.text ?? '').split('\n');
+          const lines = String(file.text ?? '').split('\n').map((line, i) => `${i + 1}: ${line}`);
           const start = Math.max(1, Math.trunc(Number(startLine)) || 1);
           if (start > lines.length) return `The file has only ${lines.length} lines.`;
           const text = lines.slice(start - 1).join('\n');
