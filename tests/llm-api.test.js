@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
-import { createLimiter, structuredTarget, toClaudePrompt } from '../src/llm-api.js';
+import { createLimiter, structuredTarget } from '../src/llm-api.js';
+import { flattenMessagesForClaude } from '../src/local-llm.js';
 
 describe('Shared LLM endpoint (/api/llm/v1)', () => {
   let app, base, dir, token;
@@ -127,7 +128,7 @@ describe('Shared LLM endpoint (/api/llm/v1)', () => {
   });
 
   it('flattens multi-turn conversations and picks structured targets', () => {
-    const { systemPrompt, prompt } = toClaudePrompt([
+    const { systemPrompt, prompt } = flattenMessagesForClaude([
       { role: 'system', content: 'S' },
       { role: 'user', content: 'a' },
       { role: 'assistant', content: null, tool_calls: [{ function: { name: 't', arguments: '{}' } }] },
@@ -146,6 +147,33 @@ describe('Shared LLM endpoint (/api/llm/v1)', () => {
     assert.equal(structuredTarget({ tools, tool_choice: 'auto' }), null);
     assert.equal(structuredTarget({ tools, tool_choice: 'required' }).name, 'x');
     assert.equal(structuredTarget({ tools, tool_choice: { type: 'function', function: { name: 'x' } } }).name, 'x');
+  });
+
+  it('sends every message role and content shape to the runner as one prompt', async () => {
+    const r = await chat({
+      messages: [
+        { role: 'system', content: 'S' },
+        { role: 'developer', content: [{ type: 'text', text: 'D1' }, 'D2'] },
+        { role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image_url' }, 'b'] },
+        { role: 'assistant', content: null, tool_calls: [{ function: { name: 't', arguments: '{"x":1}' } }] },
+        { role: 'tool', content: [{ type: 'text', text: 'r' }] },
+        { role: 'assistant', content: 'done' },
+        { role: 'user', content: { k: 1 } },
+      ],
+    });
+    assert.equal(r.status, 200);
+    const last = calls.at(-1);
+    assert.equal(last.systemPrompt, 'S\n\nD1D2');
+    assert.equal(
+      last.prompt,
+      [
+        '[USER]\nab',
+        '[PREVIOUS ASSISTANT REPLY]\n[TOOL CALL t] {"x":1}',
+        '[TOOL RESULT]\nr',
+        '[PREVIOUS ASSISTANT REPLY]\ndone',
+        '[USER]\n{"k":1}',
+      ].join('\n\n'),
+    );
   });
 
   it('limits how many claude calls run at once', async () => {
