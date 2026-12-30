@@ -389,7 +389,8 @@ export function parseMcpConfig(text, { name: nameOverride = '', index = null } =
   const chosen = index !== null ? [keys[index]] : nameOverride ? [keys[0]] : keys;
   const warnings = [];
   const entries = chosen.map((key) => {
-    const fallback = chosen.length === 1 && nameOverride ? nameOverride : key || 'mcp-server';
+    const ownName = key || normalizeServerName(wrappers.get(key)?.name) || 'mcp-server';
+    const fallback = chosen.length === 1 && nameOverride ? nameOverride : ownName;
     const entry = normalizeEntry(wrappers.get(key), fallback, warnings);
     if (!entry.name) throw new Error(`Invalid server name: ${key}`);
     return entry;
