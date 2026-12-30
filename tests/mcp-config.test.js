@@ -134,6 +134,17 @@ http_headers = { "X-Channel" = "#general" } # note
     assert.deepEqual(splitCommandLine('node "a\\\\b"'), ['node', 'a\\b']);
   });
 
+  it('keeps empty quoted arguments in a command line', () => {
+    assert.deepEqual(splitCommandLine('a "" b'), ['a', '', 'b']);
+    assert.deepEqual(splitCommandLine("a b ''"), ['a', 'b', '']);
+    assert.deepEqual(splitCommandLine('npx server --prefix "" --port 3000'), ['npx', 'server', '--prefix', '', '--port', '3000']);
+  });
+
+  it('adds no empty arguments for repeated spaces in a command line', () => {
+    assert.deepEqual(splitCommandLine('  a   b \t c  '), ['a', 'b', 'c']);
+    assert.deepEqual(splitCommandLine('   '), []);
+  });
+
   it('rejects unsupported environment placeholders, transports and bad shapes', () => {
     assert.throws(() => parseMcpConfig('{"mcpServers":{"x":{"url":"https://a.test/mcp","headers":{"Authorization":"Bearer ${TOKEN}"}}}}'), /placeholders/);
     assert.throws(() => parseMcpConfig('{"mcpServers":{"x":{"type":"sse","url":"https://a.test/sse"}}}'), /not supported/);
