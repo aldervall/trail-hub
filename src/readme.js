@@ -244,10 +244,13 @@ export function factsIn(md) {
   return { code, commands, words, links: [...new Set([...linksOf(md), ...bare])] };
 }
 
+/** True when `text` has `word` on its own, not as a part of a longer word or number. */
+const hasWord = (text, word) => new RegExp(`(?<![\\p{L}\\p{N}])${word.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u').test(text);
+
 /** Facts of `before` that `after` no longer has. */
 export function lostFacts(before, after) {
   const f = factsIn(before);
-  const lost = [...f.code, ...f.commands, ...f.words, ...f.links].filter((fact) => !after.includes(fact));
+  const lost = [...[...f.code, ...f.commands, ...f.links].filter((fact) => !after.includes(fact)), ...f.words.filter((word) => !hasWord(after, word))];
   if (after.trim().length < before.trim().length * 0.5) lost.push('more than half of the text');
   return [...new Set(lost)];
 }
