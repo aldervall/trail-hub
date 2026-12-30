@@ -256,7 +256,8 @@ function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
 
 /** One shared pool of live MCP connections for the whole hub. */
 export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn } = {}) {
-  const live = new Map(); // server id -> { conn, version, lastUsed, transport }
+  // server id -> { conn, version, lastUsed, transport, ready }; ready settles when the handshake does
+  const live = new Map();
 
   const secretJson = (stored) => parse(decryptSecret(stored, config.sessionSecret) || '{}', {});
   const getRow = (id) => db.prepare('SELECT * FROM workspace_mcp_servers WHERE id = ?').get(id);
@@ -272,6 +273,7 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
     const existing = live.get(row.id);
     if (existing && existing.version === version && !existing.conn.dead) {
       existing.lastUsed = Date.now();
+      await existing.ready;
       return existing.conn;
     }
     if (existing) evict(row.id);
@@ -286,14 +288,21 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
       row.transport === 'stdio'
         ? stdioConnection(row, { env: secretJson(row.env_enc), config, spawnImpl })
         : httpConnection(row, { headers: secretJson(row.headers_enc), fetchImpl });
-    try {
+    const handshake = async () => {
       await conn.request('initialize', { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO });
       await conn.notify('notifications/initialized');
+    };
+    // Stored before the handshake is done, so overlapping calls share it and the pool can always close it.
+    const entry = { conn, version, lastUsed: Date.now(), transport: row.transport, ready: handshake() };
+    live.set(row.id, entry);
+    try {
+      await entry.ready;
     } catch (err) {
       conn.close();
+      if (live.get(row.id) === entry) live.delete(row.id);
       throw err;
     }
-    live.set(row.id, { conn, version, lastUsed: Date.now(), transport: row.transport });
+    entry.lastUsed = Date.now();
     return conn;
   }
 
@@ -305,8 +314,9 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
   async function test(id) {
     const row = getRow(id);
     if (!row) return null;
+    let conn = null;
     try {
-      const conn = await connect(row);
+      conn = await connect(row);
       const result = await conn.request('tools/list', {});
       const tools = (result?.tools || []).map((t) => ({
         name: String(t.name),
@@ -322,7 +332,7 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
       ).run(JSON.stringify(tools), JSON.stringify(nextAllowed), id);
       return serializeMcpServer(getRow(id));
     } catch (err) {
-      evict(id);
+      if (live.get(id)?.conn === conn) evict(id);
       setStatus(id, 'error', err.message);
       return serializeMcpServer(getRow(id));
     }

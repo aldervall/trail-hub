@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -232,6 +233,58 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const server = await own.test(id);
       assert.equal(server.status, 'ok', server.last_error);
       assert.equal(toolResultText(await own.call(ws.id, id, 'q')), 'real');
+    } finally {
+      own.close();
+      db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+    }
+  });
+
+  it('shares one stdio process between overlapping connects', async () => {
+    const children = [];
+    const spawnImpl = (...args) => {
+      const child = spawn(...args);
+      children.push(child);
+      return child;
+    };
+    const own = createMcpPool(db, config, { spawnImpl });
+    const id = saveMcpServer(db, config, ws.id, admin, { name: 'overlap stdio', transport: 'stdio', command: [process.execPath, scriptPath] });
+    try {
+      const servers = await Promise.all([own.test(id), own.test(id)]);
+      for (const server of servers) assert.equal(server.status, 'ok', server.last_error);
+      assert.equal(children.length, 1);
+      own.close();
+      assert.ok(children.every((child) => child.killed));
+    } finally {
+      own.close();
+      db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+    }
+  });
+
+  it('connects again after a failed connect and closes a connect in progress', async () => {
+    const children = [];
+    const spawnImpl = (cmd, args, options) => {
+      // Only the first process fails.
+      const child = spawn(cmd, children.length ? args : ['-e', 'process.exit(1)'], options);
+      children.push(child);
+      return child;
+    };
+    const own = createMcpPool(db, config, { spawnImpl });
+    const id = saveMcpServer(db, config, ws.id, admin, { name: 'retry stdio', transport: 'stdio', command: [process.execPath, scriptPath] });
+    try {
+      await Promise.all([own.test(id), own.test(id)]);
+      assert.equal(db.prepare('SELECT status FROM workspace_mcp_servers WHERE id = ?').get(id).status, 'error');
+      assert.equal(children.length, 1);
+
+      const server = await own.test(id);
+      assert.equal(server.status, 'ok', server.last_error);
+      assert.equal(children.length, 2);
+
+      own.evict(id);
+      const connecting = own.test(id);
+      assert.equal(children.length, 3);
+      own.close();
+      assert.equal(children[2].killed, true);
+      await connecting;
     } finally {
       own.close();
       db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
