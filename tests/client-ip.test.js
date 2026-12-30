@@ -1,6 +1,6 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { clientIp } from '../src/auth.js';
+import { clientIp, parseCookies } from '../src/auth.js';
 import { esc } from '../public/js/esc.js';
 
 it('trusts only the forwarded address our own proxy added', () => {
@@ -11,6 +11,11 @@ it('trusts only the forwarded address our own proxy added', () => {
   assert.equal(ip('<script>'), '10.0.0.9', 'not an address: use the socket');
   assert.equal(ip(undefined), '10.0.0.9');
   assert.equal(ip('203.0.113.7', { trustProxy: false }), '10.0.0.9');
+});
+
+it('keeps a malformed cookie raw and still reads the others', () => {
+  assert.deepEqual(parseCookies('other=100%; trail_session=abc'), { other: '100%', trail_session: 'abc' });
+  assert.deepEqual(parseCookies('name=a%20b%3Dc; trail_session=abc'), { name: 'a b=c', trail_session: 'abc' }, 'valid encoding is still decoded');
 });
 
 it('escapes text for the page, quotes included', () => {
