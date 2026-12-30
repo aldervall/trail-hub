@@ -80,6 +80,12 @@ describe('Shared LLM endpoint (/api/llm/v1)', () => {
     assert.equal((await chat({ messages: [{ role: 'user', content: 'hi' }] }, 'trl_nope')).status, 401);
   });
 
+  it('answers 400 when the JSON body is null', async () => {
+    const r = await chat(null);
+    assert.equal(r.status, 400);
+    assert.equal(r.json.error.message, 'messages array is required');
+  });
+
   it('lists only the allowed models', async () => {
     const r = await fetch(`${base}/api/llm/v1/models`, { headers: { authorization: `Bearer ${token}` } });
     const j = await r.json();
