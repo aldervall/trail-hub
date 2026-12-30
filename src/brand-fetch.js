@@ -233,8 +233,7 @@ function extractLogoCandidates(html, baseUrl) {
   const seen = new Set();
 
   const push = (rawUrl, source, priority) => {
-    // Only &amp; is decoded: decodeHtmlEntities also collapses whitespace, which would change other URLs
-    const abs = resolveAbsUrl(rawUrl.replace(/&amp;/g, '&'), baseUrl);
+    const abs = resolveAbsUrl(rawUrl, baseUrl);
     if (!abs || seen.has(abs)) return;
     seen.add(abs);
     candidates.push({ url: abs, source, priority });
