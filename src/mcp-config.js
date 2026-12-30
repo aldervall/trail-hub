@@ -382,7 +382,7 @@ export function parseMcpConfig(text, { name: nameOverride = '', index = null } =
   const wrappers = unwrap(doc);
   const keys = [...wrappers.keys()];
   if (!keys.length) throw new Error('No MCP servers found in the config');
-  if (index !== null && !keys[index]) throw new Error('MCP server index is out of range');
+  if (index !== null && keys[index] === undefined) throw new Error('MCP server index is out of range');
   if (index === null && nameOverride && keys.length > 1) {
     throw new Error('This config contains several servers; choose one to install');
   }
