@@ -102,7 +102,7 @@ export function parseJsonObject(text) {
   const candidate = fence ? raw.slice(fence.index + fence[0].length) : raw;
   const start = candidate.search(/\{\s*["}]/);
   const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) throw new Error('Local model did not return a JSON object');
+  if (start < 0) throw new Error('Local model did not return a JSON object');
   try {
     return JSON.parse(candidate.slice(start, end + 1));
   } catch (err) {
@@ -115,6 +115,7 @@ export function parseJsonObject(text) {
         /* fall through to the original error */
       }
     }
+    if (end <= start) throw new Error('Local model did not return a JSON object');
     throw err;
   }
 }

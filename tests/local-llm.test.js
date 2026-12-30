@@ -44,9 +44,14 @@ describe('tolerant JSON from the small local model', () => {
     assert.deepEqual(parsed.findings, [{ body: 'use } and ] and " carefully' }]);
   });
 
+  it('keeps a finished array when the answer is cut off before any closing brace', () => {
+    assert.deepEqual(parseJsonObject('{"tags":["a","b"],"summ'), { tags: ['a', 'b'] });
+  });
+
   it('gives up when nothing complete is left', () => {
     assert.equal(repairJson('{"summary":"half'), null);
-    assert.throws(() => parseJsonObject('{"summary":"half'));
+    assert.throws(() => parseJsonObject('{"summary":"half'), /Local model did not return a JSON object/);
+    assert.throws(() => parseJsonObject('no object here'), /Local model did not return a JSON object/);
   });
 
   it('names finish reason and the tail of the answer when parsing fails', async () => {
