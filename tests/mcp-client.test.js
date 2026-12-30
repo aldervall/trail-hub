@@ -211,6 +211,58 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(JSON.parse(toolResultText(await pool.call(ws.id, id, 'echo', { text: 'over http' }))).echo, 'over http');
   });
 
+  it('does not take a stdio server request with the same id for the reply', async () => {
+    const script = join(dir, 'pings-first.mjs');
+    writeFileSync(
+      script,
+      `import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'tools/list'
+    ? { tools: [{ name: 'q', annotations: { readOnlyHint: true } }] }
+    : { content: [{ type: 'text', text: 'real' }] };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' }) + '\\n');
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+});`,
+    );
+    const own = createMcpPool(db, config);
+    const id = saveMcpServer(db, config, ws.id, admin, { name: 'pings stdio', transport: 'stdio', command: [process.execPath, script] });
+    try {
+      const server = await own.test(id);
+      assert.equal(server.status, 'ok', server.last_error);
+      assert.equal(toolResultText(await own.call(ws.id, id, 'q')), 'real');
+    } finally {
+      own.close();
+      db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+    }
+  });
+
+  it('does not take a server request in an event stream with the same id for the reply', async () => {
+    const fetchImpl = async (url, init) => {
+      const { id, method } = JSON.parse(init.body);
+      if (id === undefined) return new Response(null, { status: 202 });
+      const result =
+        method === 'tools/list'
+          ? { tools: [{ name: 'q', annotations: { readOnlyHint: true } }] }
+          : { content: [{ type: 'text', text: 'real' }] };
+      const frames = [{ jsonrpc: '2.0', id, method: 'ping' }, { jsonrpc: '2.0', id, result }];
+      return new Response(frames.map((m) => `event: message\ndata: ${JSON.stringify(m)}\n\n`).join(''), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    };
+    const own = createMcpPool(db, config, { fetchImpl });
+    const id = saveMcpServer(db, config, ws.id, admin, { name: 'pings http', transport: 'http', url: 'https://m.test' });
+    try {
+      const server = await own.test(id);
+      assert.equal(server.status, 'ok', server.last_error);
+      assert.equal(toolResultText(await own.call(ws.id, id, 'q')), 'real');
+    } finally {
+      own.close();
+      db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+    }
+  });
+
   it('survives a command that exits at once or closes its input', async () => {
     const uncaught = [];
     const note = (err) => uncaught.push(err);

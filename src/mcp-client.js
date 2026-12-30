@@ -121,7 +121,8 @@ function httpConnection(server, { headers = {}, fetchImpl }) {
             .map((line) => line.slice(5).trimStart())
             .join('\n');
           const msg = data ? parse(data, null) : null;
-          if (msg && msg.id === message.id) return msg;
+          // A message with a method is the server's own request; its ids may equal ours.
+          if (msg && msg.method === undefined && msg.id === message.id) return msg;
         }
         throw new Error('MCP server sent no reply in the event stream');
       }
@@ -174,7 +175,8 @@ function stdioConnection(server, { env = {}, config, spawnImpl = spawn }) {
       const line = buffer.slice(0, nl).trim();
       buffer = buffer.slice(nl + 1);
       const msg = line ? parse(line, null) : null;
-      if (msg && msg.id !== undefined && pending.has(msg.id)) {
+      // A message with a method is the server's own request; its ids may equal ours.
+      if (msg && msg.method === undefined && msg.id !== undefined && pending.has(msg.id)) {
         const { resolve, timer } = pending.get(msg.id);
         clearTimeout(timer);
         pending.delete(msg.id);
