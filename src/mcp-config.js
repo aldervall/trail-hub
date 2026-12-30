@@ -80,6 +80,7 @@ function jsoncToJson(text) {
 export function splitCommandLine(text) {
   const out = [];
   let word = '';
+  let started = false; // a word has begun, even if it is still empty ("")
   let quote = '';
   let escaped = false;
   for (const ch of String(text).trim()) {
@@ -93,15 +94,18 @@ export function splitCommandLine(text) {
       else word += ch;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
+      started = true;
     } else if (/\s/.test(ch)) {
-      if (word) out.push(word);
+      if (started) out.push(word);
       word = '';
+      started = false;
     } else {
       word += ch;
+      started = true;
     }
   }
   if (quote) throw new Error('Unclosed quote in command');
-  if (word) out.push(word);
+  if (started) out.push(word);
   return out;
 }
 
