@@ -238,6 +238,42 @@ describe('Trail-Code parity memory logic', () => {
     assert.deepEqual(trailTerms('Cache -- retries.'), ['cache', 'retry']);
   });
 
+  it('drops stop words that end in s', () => {
+    assert.deepEqual(trailTerms('this always does'), []);
+    assert.deepEqual(trailTerms('This Always retries'), ['retry']);
+  });
+
+  it('does not report a conflict when a diff shares only stop words with a rule', () => {
+    const rule = {
+      id: 'rule-1',
+      status: 'active',
+      kind: 'rule',
+      always_follow: true,
+      title: 'Never skip this step',
+      body: 'Always ask first.',
+      files: [],
+    };
+    const check = (comment) =>
+      checkDiffAgainstMemories({
+        diff: [
+          'diff --git a/src/worker.js b/src/worker.js',
+          '--- a/src/worker.js',
+          '+++ b/src/worker.js',
+          '@@ -1,1 +1,2 @@',
+          ' const a = 1;',
+          `+// ${comment}`,
+        ].join('\n'),
+        learnings: [rule],
+      });
+
+    const unrelated = check('this is always set');
+    assert.equal(unrelated.passed, true);
+    assert.deepEqual(unrelated.conflicts, []);
+
+    // Real shared terms still conflict
+    assert.equal(check('skip this step').passed, false);
+  });
+
   it('refuses secrets, status logs, and duplicates on save_learning unless superseded', async () => {
     // Secret refused (HTTP 422)
     const sec = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/learnings`, {
