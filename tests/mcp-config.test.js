@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatClientConfig, parseMcpConfig, splitCommandLine } from '../src/mcp-config.js';
+import { CLIENT_OPTIONS, formatClientConfig, parseMcpConfig, splitCommandLine } from '../src/mcp-config.js';
 
 describe('MCP client config import/export', () => {
   it('parses a Claude/Cursor .mcp.json block, including JSONC comments', () => {
@@ -187,6 +187,12 @@ http_headers = { "X-Channel" = "#general" } # note
     const codex = formatClientConfig(entry, 'codex');
     assert.match(codex, /\[mcp_servers\.my-server\]/);
     assert.match(codex, /http_headers = \{ "Authorization" = "<YOUR_VALUE>" \}/);
+  });
+
+  it('points VS Code at the workspace-root .mcp.json, which reads mcpServers', () => {
+    const vscode = CLIENT_OPTIONS.find((c) => c.id === 'vscode');
+    assert.equal(vscode.filename, '.mcp.json');
+    assert.ok(!vscode.label.includes('.vscode/mcp.json'));
   });
 
   it('exports stdio commands and env vars for VS Code and Codex', () => {
