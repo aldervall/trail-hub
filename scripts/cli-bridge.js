@@ -18,6 +18,7 @@ import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
@@ -30,16 +31,17 @@ function firstExisting(candidates, fallback) {
 
 export function loadBridgeConfig(env = process.env) {
   const home = env.HOME || '/root';
+  const pathDirs = (env.PATH || '').split(delimiter).filter(Boolean);
   return {
     host: env.CLI_BRIDGE_HOST || '172.17.0.1',
     port: Number.parseInt(env.CLI_BRIDGE_PORT || '3411', 10),
     token: (env.CLI_BRIDGE_TOKEN || '').trim(),
     agyBin: firstExisting(
-      [env.AGY_BIN, `${home}/.local/bin/agy`, '/usr/local/bin/agy'],
+      [env.AGY_BIN, `${home}/.local/bin/agy`, '/usr/local/bin/agy', ...pathDirs.map((d) => join(d, 'agy'))],
       'agy',
     ),
     claudeBin: firstExisting(
-      [env.CLAUDE_BIN, `${home}/.local/bin/claude`, '/usr/local/bin/claude'],
+      [env.CLAUDE_BIN, `${home}/.local/bin/claude`, '/usr/local/bin/claude', ...pathDirs.map((d) => join(d, 'claude'))],
       'claude',
     ),
     defaultAgyModel: (env.AGY_DEFAULT_MODEL || 'gemini-4-neon-medium').trim(),
@@ -64,8 +66,8 @@ function readJson(req, maxBytes = 2 * 1024 * 1024) {
     req.on('data', (c) => {
       total += c.length;
       if (total > maxBytes) {
-        reject(new Error('Payload too large'));
-        req.destroy();
+        // Keep the socket open so the handler can reply; later chunks are discarded.
+        reject(Object.assign(new Error('Payload too large'), { status: 413 }));
         return;
       }
       chunks.push(c);
@@ -349,7 +351,7 @@ export function createBridgeServer(overrides = {}) {
         ],
       });
     } catch (err) {
-      return sendJson(res, 502, {
+      return sendJson(res, err.status || 502, {
         error: { message: err.message || 'CLI bridge execution failed' },
       });
     }

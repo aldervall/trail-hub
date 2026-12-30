@@ -216,7 +216,7 @@ function extractFonts(html, cssText) {
   const ffRe = /font-family\s*:\s*([^;{}]+)/gi;
   let cm;
   while ((cm = ffRe.exec(cssText))) {
-    const first = cm[1].split(',')[0];
+    const first = cm[1].replace(/\s*!\s*important\s*$/i, '').split(',')[0];
     const role = /mono|code/i.test(cm[1])
       ? 'code'
       : found.some((f) => f.role === 'heading')
@@ -233,8 +233,7 @@ function extractLogoCandidates(html, baseUrl) {
   const seen = new Set();
 
   const push = (rawUrl, source, priority) => {
-    // Only &amp; is decoded: decodeHtmlEntities also collapses whitespace, which would change other URLs
-    const abs = resolveAbsUrl(rawUrl.replace(/&amp;/g, '&'), baseUrl);
+    const abs = resolveAbsUrl(rawUrl, baseUrl);
     if (!abs || seen.has(abs)) return;
     seen.add(abs);
     candidates.push({ url: abs, source, priority });

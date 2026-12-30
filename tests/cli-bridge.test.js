@@ -1,9 +1,13 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import {
   checkBridgeExposure,
   createBridgeServer,
   flattenMessagesToPrompt,
+  loadBridgeConfig,
   modelQuotaGroup,
   parseAgyModels,
   parseAgyUsage,
@@ -97,6 +101,27 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(h.status, 200);
   });
 
+  it('answers 413 to a body over 2 MB without running a CLI, and keeps serving', async () => {
+    lastCall = null;
+    const res = await fetch(`${baseUrl}/agy/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer bridge-secret-123',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: 'x'.repeat(2 * 1024 * 1024 + 1) }],
+      }),
+    });
+    assert.equal(res.status, 413);
+    const data = await res.json();
+    assert.equal(data.error.message, 'Payload too large');
+    assert.equal(lastCall, null);
+
+    const h = await fetch(`${baseUrl}/health`);
+    assert.equal(h.status, 200);
+  });
+
   it('routes /claude/v1/chat/completions to claude -p', async () => {
     const res = await fetch(`${baseUrl}/claude/v1/chat/completions`, {
       method: 'POST',
@@ -165,6 +190,55 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(modelQuotaGroup('gpt-oss-120b-medium'), 'Claude and GPT models');
     assert.equal(parseAgyModels('Fetching available models...\n').length, 0);
     assert.equal(parseAgyUsage('garbage\nGemini Models\tWeekly Limit Remaining\t50%\t').length, 1);
+  });
+});
+
+describe('loadBridgeConfig binary lookup', () => {
+  let root;
+  let env;
+
+  before(() => {
+    root = mkdtempSync(join(tmpdir(), 'cli-bridge-'));
+    mkdirSync(join(root, 'empty'));
+    mkdirSync(join(root, 'bin'));
+    for (const name of ['agy', 'claude']) {
+      writeFileSync(join(root, 'bin', name), '#!/bin/sh\n', { mode: 0o755 });
+    }
+    env = { HOME: join(root, 'empty') };
+  });
+
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function health(config) {
+    const server = createBridgeServer({ ...config, token: 'x' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/health`);
+      return await res.json();
+    } finally {
+      server.close();
+    }
+  }
+
+  it('finds a CLI that is only on PATH, and health reports it', async () => {
+    const PATH = [join(root, 'empty'), join(root, 'bin')].join(delimiter);
+    const config = loadBridgeConfig({ ...env, PATH });
+    assert.equal(config.claudeBin, join(root, 'bin', 'claude'));
+    assert.equal(config.agyBin, join(root, 'bin', 'agy'));
+    const h = await health(config);
+    assert.equal(h.claude_available, true);
+    assert.equal(h.agy_available, true);
+  });
+
+  it('falls back to the bare name when there is no binary, and health reports false', async () => {
+    const config = loadBridgeConfig({ ...env, PATH: join(root, 'empty') });
+    assert.equal(config.claudeBin, 'claude');
+    assert.equal(config.agyBin, 'agy');
+    const h = await health(config);
+    assert.equal(h.claude_available, false);
+    assert.equal(h.agy_available, false);
   });
 });
 

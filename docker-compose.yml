@@ -27,9 +27,3 @@ services:
       - OIDC_DISABLE_LOCAL_LOGIN=${OIDC_DISABLE_LOCAL_LOGIN:-0}
     volumes:
       - ./data:/data
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3400/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s

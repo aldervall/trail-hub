@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   authenticateRequest,
   clientIp,
@@ -6,6 +6,7 @@ import {
   findAccessibleWorkspace,
   generateApiToken,
   logActivity,
+  sha256,
 } from './auth.js';
 import { nowIso } from './db.js';
 import { getTeamOverview, isProjectRepo, projectRepo, setProjectRepo } from './memory.js';
@@ -26,7 +27,6 @@ const CODE_TTL_MS = 10 * 60_000;
 const HANDOFF_TTL_MS = 24 * 3600_000;
 const MAX_LEARNING_BYTES = 256 * 1024;
 
-const sha = (v) => createHash('sha256').update(String(v)).digest('hex');
 const future = (ms) => new Date(Date.now() + ms).toISOString();
 
 export function generateLoginCode() {
@@ -186,7 +186,7 @@ function upsertLearnings(db, ws, user, body) {
       if (!path || !title || !text.trim() || Buffer.byteLength(text) > MAX_LEARNING_BYTES) continue;
       const kind = l.kind === 'skill' ? 'skill' : 'learning';
       const files = JSON.stringify(Array.isArray(l.touches) ? l.touches.map(String).slice(0, 50) : []);
-      const hash = String(l.hash || sha(text));
+      const hash = String(l.hash || sha256(text));
       const author = String(l.author || displayName).slice(0, 200);
       const ts = nowIso();
       const row = find.get(ws.id, path);
@@ -235,7 +235,7 @@ export async function handleCliRequest(db, config, req, res, url) {
       const body = await readJsonBody(req, config.maxBodyBytes);
       const code = normalizeLoginCode(body.code);
       if (!code) return sendJson(res, 400, { error: 'That is not a Trail sign-in code' });
-      const row = db.prepare('SELECT * FROM cli_login_codes WHERE code_hash = ?').get(sha(code));
+      const row = db.prepare('SELECT * FROM cli_login_codes WHERE code_hash = ?').get(sha256(code));
       if (!row || row.used_at || row.expires_at < nowIso()) {
         return sendJson(res, 410, { error: 'That sign-in code was already used or has expired' });
       }
@@ -262,7 +262,7 @@ export async function handleCliRequest(db, config, req, res, url) {
          VALUES (?, ?, ?, ?, 'pending', ?, ?)
          ON CONFLICT(state_hash) DO NOTHING`,
       ).run(
-        sha(state),
+        sha256(state),
         JSON.stringify(body.repo ? cleanRepo(body.repo) : null),
         JSON.stringify(repos),
         String(body.pair || '').slice(0, 40),
@@ -277,7 +277,7 @@ export async function handleCliRequest(db, config, req, res, url) {
 
     if (path === '/api/cli/handoffs/claim' && method === 'POST') {
       const body = await readJsonBody(req, config.maxBodyBytes);
-      const row = db.prepare('SELECT * FROM cli_handoffs WHERE state_hash = ?').get(sha(body.state || ''));
+      const row = db.prepare('SELECT * FROM cli_handoffs WHERE state_hash = ?').get(sha256(body.state || ''));
       if (!row) return sendJson(res, 404, { error: 'Unknown sign-in link · open a new one with trail login' });
       if (row.status === 'claimed' || row.expires_at < nowIso()) {
         return sendJson(res, 410, { error: 'That sign-in link was already used or has expired' });
@@ -294,7 +294,7 @@ export async function handleCliRequest(db, config, req, res, url) {
 
     if (path === '/api/cli/handoffs/progress' && method === 'POST') {
       const body = await readJsonBody(req, config.maxBodyBytes);
-      const row = db.prepare('SELECT expires_at FROM cli_handoffs WHERE state_hash = ?').get(sha(body.state || ''));
+      const row = db.prepare('SELECT expires_at FROM cli_handoffs WHERE state_hash = ?').get(sha256(body.state || ''));
       if (!row) return sendJson(res, 404, { error: 'Unknown link' });
       if (row.expires_at < nowIso()) return sendJson(res, 410, { error: 'Link expired' });
       return sendJson(res, 200, { ok: true });
@@ -320,7 +320,7 @@ export async function handleCliRequest(db, config, req, res, url) {
         db.prepare('DELETE FROM cli_login_codes WHERE expires_at < ?').run(nowIso());
         db.prepare(
           'INSERT INTO cli_login_codes (code_hash, user_id, workspace_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
-        ).run(sha(code), user.id, ws.id, expires, nowIso());
+        ).run(sha256(code), user.id, ws.id, expires, nowIso());
         return sendJson(res, 201, {
           code,
           expires_at: expires,
@@ -332,7 +332,7 @@ export async function handleCliRequest(db, config, req, res, url) {
       if (path === '/api/cli/web/handoffs/info' && method === 'GET') {
         const row = db
           .prepare('SELECT * FROM cli_handoffs WHERE state_hash = ?')
-          .get(sha(url.searchParams.get('state') || ''));
+          .get(sha256(url.searchParams.get('state') || ''));
         if (!row || row.expires_at < nowIso() || row.status === 'claimed') {
           return sendJson(res, 410, { error: 'This sign-in link has expired or was already used' });
         }
@@ -352,7 +352,7 @@ export async function handleCliRequest(db, config, req, res, url) {
             `UPDATE cli_handoffs SET status = 'approved', user_id = ?, workspace_id = ?
              WHERE state_hash = ? AND status = 'pending' AND expires_at > ?`,
           )
-          .run(user.id, ws.id, sha(body.state || ''), nowIso());
+          .run(user.id, ws.id, sha256(body.state || ''), nowIso());
         if (!info.changes) return sendJson(res, 410, { error: 'This sign-in link has expired or was already used' });
         return sendJson(res, 200, { ok: true, workspace: ws.slug });
       }
