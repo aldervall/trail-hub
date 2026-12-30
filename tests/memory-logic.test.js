@@ -337,4 +337,72 @@ describe('Trail-Code parity memory logic', () => {
     assert.ok(parsedTeam.total_active >= 2);
     assert.ok(parsedTeam.always_follow_count >= 1);
   });
+
+  it("lets a personal note replace only the author's own personal note", async () => {
+    const save = (cookie, payload) =>
+      fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/learnings`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    const activeIds = async () => {
+      const list = await (
+        await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/learnings`, {
+          headers: { Cookie: adminCookie },
+        })
+      ).json();
+      return list.learnings.filter((l) => l.status === 'active').map((l) => l.id);
+    };
+
+    const teamRes = await save(adminCookie, {
+      title: 'Invoice exports use semicolon separators',
+      body: 'Swedish Excel reads commas as decimals, so invoice exports must use semicolons.',
+      scope: 'team',
+    });
+    assert.equal(teamRes.status, 201);
+    const teamNote = (await teamRes.json()).learning;
+
+    const ownRes = await save(adminCookie, {
+      title: 'Prefer the dark terminal palette at night',
+      body: 'The bright palette causes glare on my monitor, so my shell profile selects dark colours.',
+      scope: 'personal',
+    });
+    assert.equal(ownRes.status, 201);
+    const ownNote = (await ownRes.json()).learning;
+
+    // A personal note cannot hide a team note
+    const overTeam = await save(adminCookie, {
+      title: 'My spreadsheet opens tab separated files',
+      body: 'LibreOffice on my laptop detects tabs automatically, so I choose that format locally.',
+      scope: 'personal',
+      replaces_id: teamNote.id,
+    });
+    assert.equal(overTeam.status, 422);
+    assert.ok((await activeIds()).includes(teamNote.id));
+
+    // Nobody can replace another person's personal note, whatever the new scope is
+    for (const scope of ['personal', 'team']) {
+      const overOther = await save(memberCookie, {
+        title: 'Choose a light editor theme outdoors',
+        body: 'Sunlight washes out low contrast themes, so a light theme is easier to read.',
+        scope,
+        replaces_id: ownNote.id,
+      });
+      assert.notEqual(overOther.status, 201);
+      assert.ok((await activeIds()).includes(ownNote.id));
+    }
+
+    // Replacing your own personal note still works
+    const overOwn = await save(adminCookie, {
+      title: 'Prefer the dim terminal palette at night',
+      body: 'The dark palette causes eye strain on my new monitor, so my shell profile selects dim colours.',
+      scope: 'personal',
+      replaces_id: ownNote.id,
+    });
+    assert.equal(overOwn.status, 201);
+    const newNote = (await overOwn.json()).learning;
+    const active = await activeIds();
+    assert.ok(active.includes(newNote.id));
+    assert.ok(!active.includes(ownNote.id));
+  });
 });

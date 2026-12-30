@@ -229,10 +229,16 @@ export function createLearning(db, workspaceId, user, payload) {
     // Personal scope privacy: only the author may replace a personal note
     const prev = db
       .prepare(
-        "SELECT id FROM learnings WHERE id = ? AND workspace_id = ? AND (scope != 'personal' OR author_id = ?)",
+        "SELECT id, scope FROM learnings WHERE id = ? AND workspace_id = ? AND (scope != 'personal' OR author_id = ?)",
       )
       .get(replacesId, workspaceId, user?.id || null);
     if (!prev) throw new Error('replaces_id not found in workspace');
+    // Only the author would see the replacement, so the team would lose the note
+    if (scope === 'personal' && prev.scope !== 'personal') {
+      const err = new Error('A personal note cannot replace a shared note');
+      err.status = 422;
+      throw err;
+    }
     db.prepare("UPDATE learnings SET status = 'superseded', updated_at = ? WHERE id = ?").run(
       ts,
       replacesId,
