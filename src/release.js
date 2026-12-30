@@ -27,11 +27,21 @@ const oneLine = (text) => String(text || '').replace(/\s+/g, ' ').trim();
 const bare = (title) => oneLine(title).replace(/^\[(?:trail|local) ai\]\s*/i, '');
 // A name in a title must not notify anyone.
 const quiet = (text) => text.replace(/@(?=[a-z\d])/gi, '@\u200b');
-/** The first sentence of a summary, so the notes stay easy to scan. */
+const SENTENCE_END = /(?<!\b(?:e\.g|i\.e|etc|vs|t\.ex|bl\.a|d\.v\.s))[.!?](?=\s|$)/;
+// "The issue is correct." is the AI's answer to the issue; a reader of the notes wants to know what changed.
+const VERDICT = /^(?:confirmed|(?:the|this) (?:issue|bug|problem|report|finding)(?: described)? (?:is|was) (?:correct|right|real|valid|confirmed|accurate)(?: and [^.]{0,40})?)[.!]$/i;
+/** The first sentence of a summary that says something, so the notes stay easy to scan. */
 const gist = (text) => {
-  const line = oneLine(text);
-  const first = /^.{20,}?[.!?](?=\s|$)/.exec(line)?.[0] || line;
-  return first.length > 240 ? `${first.slice(0, 239)}…` : first;
+  let rest = oneLine(text);
+  while (rest) {
+    const end = SENTENCE_END.exec(rest);
+    const first = end ? rest.slice(0, end.index + 1) : rest;
+    rest = rest.slice(first.length).trim();
+    if (VERDICT.test(first)) continue;
+    const said = first.replace(/^confirmed: */i, '').replace(/^\p{Ll}/u, (c) => (/^confirmed:/i.test(first) ? c.toUpperCase() : c));
+    return said.length > 240 ? `${said.slice(0, 239)}…` : said;
+  }
+  return '';
 };
 
 /**
