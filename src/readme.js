@@ -261,7 +261,11 @@ function knownCommand(line, { corpus, paths, repo, scripts }) {
     const file = (p) => Boolean(p) && paths.has(posix.normalize(p));
     if (!bin) return true;
     if (bin === 'git' && args[0] === 'clone') return args.length === 2 && args[1].replace(/\.git$/, '').toLowerCase().endsWith(`github.com/${repo}`.toLowerCase());
-    if (bin === 'cd') return args.length === 1 && (args[0] === short || [...paths].some((p) => p.startsWith(`${posix.normalize(args[0])}/`)));
+    if (bin === 'cd') {
+      if (args.length !== 1) return false;
+      const dir = args[0].replace(/\/$/, '');
+      return dir === short || [...paths].some((p) => p.startsWith(`${posix.normalize(dir)}/`));
+    }
     if (bin === 'npm') {
       if (!paths.has('package.json')) return false;
       if (['install', 'ci', 'i'].includes(args[0])) return args.length === 1;
