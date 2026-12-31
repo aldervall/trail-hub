@@ -613,7 +613,7 @@ export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) 
     }
 
     if (name === 'use_skill') {
-      const skills = listLearnings(db, ws.id, { kind: 'skill', status: 'active' });
+      const skills = listLearnings(db, ws.id, { kind: 'skill', status: 'active', viewerUserId: user.id });
       const needle = String(a.name || '').trim().toLowerCase();
       const match =
         skills.find((s) => s.id === a.name || s.title.toLowerCase() === needle) ||
@@ -658,7 +658,7 @@ export function createMcpHandler(db, config, liveHub = null, fetchImpl = fetch) 
     }
 
     if (name === 'finish_skill') {
-      const skills = listLearnings(db, ws.id, { kind: 'skill', status: 'active' });
+      const skills = listLearnings(db, ws.id, { kind: 'skill', status: 'active', viewerUserId: user.id });
       const needle = String(a.name || '').trim().toLowerCase();
       const match =
         skills.find((s) => s.id === a.name || s.title.toLowerCase() === needle) ||
