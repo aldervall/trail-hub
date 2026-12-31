@@ -170,6 +170,21 @@ http_headers = { "X-Channel" = "#general" } # note
     assert.throws(() => parseMcpConfig('{ not json at all }'), /Invalid JSON/);
   });
 
+  it('rejects array entries whose names normalize to the same server name', () => {
+    assert.throws(
+      () => parseMcpConfig('[{"name":"Docs","url":"https://a.test/mcp"},{"name":"docs","url":"https://b.test/mcp"}]'),
+      /Duplicate MCP server name/,
+    );
+  });
+
+  it('keeps array entries with different names in order', () => {
+    const { entries } = parseMcpConfig('[{"name":"Docs","url":"https://a.test/mcp"},{"name":"api","url":"https://b.test/mcp"}]');
+    assert.deepEqual(entries.map((e) => [e.name, e.url]), [
+      ['docs', 'https://a.test/mcp'],
+      ['api', 'https://b.test/mcp'],
+    ]);
+  });
+
   it('applies a single name override and warns about ignored fields', () => {
     const { entries, warnings } = parseMcpConfig(
       { mcpServers: { old: { url: 'https://a.test/mcp', enabled: false, cwd: '/etc' } } },
