@@ -144,6 +144,13 @@ describe('README rules', () => {
     assert.deepEqual(lostFacts('Listens on port 8080.', 'Listens on port `8080`.'), []);
   });
 
+  it('accepts cd with a trailing slash, but only into a folder that exists', () => {
+    const facts = { repo: 'acme/widget', paths: new Set(PATHS), corpus: '', scripts: new Set() };
+    const cd = (dir) => unbackedFacts(['```bash', `cd ${dir}`, '```'].join('\n'), facts);
+    for (const dir of ['docs', 'docs/', 'widget', 'widget/']) assert.deepEqual(cd(dir), [], dir);
+    assert.deepEqual(cd('missing/'), ['cd missing/']);
+  });
+
   it('never moves over a file that exists or outside docs/', () => {
     for (const doc of ['docs/notes.md', '../x.md', 'src/x.md', '']) {
       const r = composeReadme(OLD, { sections: [{ ...MOVE, doc }] }, ctx());
