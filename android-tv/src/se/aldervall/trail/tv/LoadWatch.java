@@ -43,7 +43,7 @@ final class LoadWatch {
 
     /** True when the load got further, so it gets its full time again. */
     boolean progressed(int percent) {
-        if (!waiting || percent <= progress) return false;
+        if (!waiting || !started || percent <= progress) return false;
         progress = percent;
         return true;
     }
