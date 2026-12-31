@@ -238,16 +238,23 @@ describe('Continuous improvement with self-hosted local AI', () => {
 
   it('with auto-apply off, proposes reviewable suggestions and applies them explicitly', async () => {
     const manual = { ...app.config, ai: { ...app.config.ai, curation: { ...app.config.ai.curation, autoApply: false } } };
+    // Put coffee first deliberately: this test exercises explicit application,
+    // not the curation batch's timestamp-dependent ordering.
+    app.db.prepare('UPDATE learnings SET last_curated_at = ? WHERE id = ?').run('2000-01-01', coffee.id);
+    app.db.prepare('UPDATE learnings SET last_curated_at = ? WHERE id = ?').run('2000-01-02', deploy.id);
     let run = 0;
     curationReply = (prompt) => {
       run += 1;
-      const id = prompt.match(/id=([0-9a-f-]+)/)?.[1] || '';
+      // The second pass proposes a different note, not a no-op rewrite of the
+      // deployment note that was just applied.
+      const target = run === 1 ? deploy : coffee;
+      assert.ok(prompt.includes(`id=${target.id}`), 'the target note is in the curation batch');
       return {
         suggestions: [
           {
             kind: 'sharpen',
-            learning_id: id,
-            title: 'Clear deployment guide',
+            learning_id: target.id,
+            title: run === 1 ? 'Clear deployment guide' : 'Clear coffee guide',
             body: 'A sharper body with the same facts.',
             rationale: `Clearer wording (pass ${run})`,
           },
@@ -270,6 +277,7 @@ describe('Continuous improvement with self-hosted local AI', () => {
     assert.equal(second.suggested, 1);
     const next = listSuggestions(app.db, ws.id, { status: 'pending' })[0];
     assert.ok(next);
+    assert.equal(next.learning_id, coffee.id);
     assert.equal(dismissLearningSuggestion(app.db, ws.id, next.id), true);
     assert.equal(listSuggestions(app.db, ws.id, { status: 'pending' }).length, 0);
   });
