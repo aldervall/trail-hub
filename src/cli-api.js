@@ -9,7 +9,7 @@ import {
   sha256,
 } from './auth.js';
 import { nowIso } from './db.js';
-import { getTeamOverview, isProjectRepo, projectRepo, setProjectRepo } from './memory.js';
+import { isProjectRepo, listLearnings, projectRepo, setProjectRepo } from './memory.js';
 import { readJsonBody, sendJson } from './http-utils.js';
 
 /**
@@ -26,6 +26,8 @@ const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 const CODE_TTL_MS = 10 * 60_000;
 const HANDOFF_TTL_MS = 24 * 3600_000;
 const MAX_LEARNING_BYTES = 256 * 1024;
+const DAY_MS = 24 * 3600_000;
+const MAX_TEAM_DAYS = 90; // what `trail team --days` allows, and how long uses are kept
 
 const future = (ms) => new Date(Date.now() + ms).toISOString();
 
@@ -225,6 +227,110 @@ function upsertLearnings(db, ws, user, body) {
   return { status: 200, body: { ok: true, added, updated, learnings: Number(total) } };
 }
 
+/** `.trail/learnings/a.md` → `a`: the name the CLI's uses know a learning by. */
+const learningName = (path) => String(path || '').split('/').pop().replace(/\.md$/, '');
+
+/** Keep the CLI's uses (searches, checks, skills): who, which session and which learnings were shown. */
+function storeUses(db, ws, user, events) {
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO cli_uses (id, workspace_id, user_id, asker, session, kind, shown_json, used_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  let stored = 0;
+  db.exec('BEGIN');
+  try {
+    for (const e of (Array.isArray(events) ? events : []).slice(0, 500)) {
+      const at = Date.parse(e?.at);
+      if (!['search', 'check', 'skill'].includes(e?.kind) || !Number.isFinite(at)) continue;
+      if (!isProjectRepo(db, ws.id, e.repo)) continue;
+      const asker = String(e.asker || userInfo(db, user.id).name).slice(0, 200);
+      const session = String(e.session || '').slice(0, 200);
+      const shown = JSON.stringify(
+        (Array.isArray(e.shown_paths) ? e.shown_paths : []).slice(0, 50).map((n) => learningName(n).slice(0, 300)),
+      );
+      const usedAt = new Date(Math.min(at, Date.now())).toISOString();
+      // The CLI sends a batch again when it saw no answer: the same use gets the same id.
+      const id = sha256(JSON.stringify([ws.id, user.id, asker, session, e.kind, shown, e.at]));
+      stored += Number(insert.run(id, ws.id, user.id, asker, session, e.kind, shown, usedAt).changes);
+    }
+    db.prepare('DELETE FROM cli_uses WHERE used_at < ?').run(future(-MAX_TEAM_DAYS * DAY_MS));
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return stored;
+}
+
+/** What `trail team` prints (the CLI's TeamView): who learned what lately, and how often it was used again. */
+function teamView(db, config, ws, { repo, days }) {
+  const since = future(-days * DAY_MS);
+  const all = listLearnings(db, ws.id, { status: 'all', kind: 'learning', excludePersonal: true });
+  const uses = db
+    .prepare('SELECT user_id, asker, session, shown_json FROM cli_uses WHERE workspace_id = ? AND used_at >= ? ORDER BY used_at')
+    .all(ws.id, since);
+
+  // A learning saved in the hub carries the full name, the CLI a short one: same user, one member.
+  const askerOf = new Map(uses.map((u) => [u.user_id, u.asker]));
+  const cliPaths = new Map(
+    db.prepare('SELECT id, cli_path FROM learnings WHERE workspace_id = ?').all(ws.id).map((r) => [r.id, r.cli_path]),
+  );
+  const authorOf = (l) => (!cliPaths.get(l.id) && askerOf.get(l.author_id)) || l.author_name;
+
+  const members = new Map();
+  const member = (name) => {
+    if (!members.has(name)) members.set(name, { name, files: new Map(), learnings: 0, reused: 0 });
+    return members.get(name);
+  };
+  const fresh = all.filter((l) => l.status === 'active' && l.created_at >= since);
+  const fileAuthors = new Map();
+  for (const l of fresh) {
+    const m = member(authorOf(l));
+    m.learnings += 1;
+    for (const f of l.files) {
+      m.files.set(f, (m.files.get(f) || 0) + 1);
+      fileAuthors.set(f, (fileAuthors.get(f) || new Set()).add(m.name));
+    }
+  }
+
+  // Reused: a learning shown in a session, once per session however often it came up there.
+  const byName = new Map(all.filter((l) => cliPaths.get(l.id)).map((l) => [learningName(cliPaths.get(l.id)), l]));
+  const sessions = new Set();
+  const counted = new Set();
+  for (const u of uses) {
+    member(u.asker);
+    sessions.add(u.session);
+    for (const name of parseJson(u.shown_json, [])) {
+      const l = byName.get(name);
+      const key = JSON.stringify([u.session, name]);
+      if (!l || counted.has(key)) continue;
+      counted.add(key);
+      member(authorOf(l)).reused += 1;
+    }
+  }
+
+  return {
+    workspace: ws.name,
+    repo: repo && isProjectRepo(db, ws.id, repo) ? cleanRepo({ key: repo }).name : '',
+    days,
+    people: members.size,
+    sessions: sessions.size,
+    new_learnings: fresh.length,
+    reused: counted.size,
+    members: [...members.values()]
+      .sort((a, b) => b.learnings - a.learnings || b.reused - a.reused || a.name.localeCompare(b.name))
+      .map(({ files, ...m }) => ({
+        ...m,
+        topics: [...files].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([f]) => f.split('/').pop()),
+      })),
+    overlaps: [...fileAuthors]
+      .filter(([, names]) => names.size > 1)
+      .slice(0, 5)
+      .map(([file, names]) => ({ kind: 'file', text: `${[...names].join(' and ')} have new learnings about ${file}` })),
+    url: workspaceInfo(config, ws).url,
+  };
+}
+
 export async function handleCliRequest(db, config, req, res, url) {
   const path = url.pathname.replace(/\/+$/, '');
   const method = req.method.toUpperCase();
@@ -396,16 +502,12 @@ export async function handleCliRequest(db, config, req, res, url) {
 
     if (path === '/api/cli/activity' && method === 'POST') {
       const body = await readJsonBody(req, config.maxBodyBytes);
-      const n = Array.isArray(body.events) ? body.events.length : 0;
-      return sendJson(res, 200, { ok: true, accepted: n });
+      return sendJson(res, 200, { stored: storeUses(db, ws, user, body.events) });
     }
 
     if (path === '/api/cli/team' && method === 'GET') {
-      return sendJson(res, 200, {
-        workspace: workspaceInfo(config, ws),
-        overview: getTeamOverview(db, ws.id, user.id),
-        repos: repoRows(db, ws.id),
-      });
+      const days = Math.max(1, Math.min(MAX_TEAM_DAYS, Number(url.searchParams.get('days')) || 7));
+      return sendJson(res, 200, teamView(db, config, ws, { repo: url.searchParams.get('repo') || '', days }));
     }
 
     // Onboarding-page helpers for `trail init --pair`: accepted, nothing to show yet.

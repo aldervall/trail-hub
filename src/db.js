@@ -309,6 +309,19 @@ export function openDatabase(dbPath) {
       created_at TEXT NOT NULL
     );
 
+    -- Uses of learnings the CLI reports (POST /api/cli/activity), for 'trail team'. Names only, never a query.
+    CREATE TABLE IF NOT EXISTS cli_uses (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      asker TEXT NOT NULL,
+      session TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      shown_json TEXT NOT NULL DEFAULT '[]',
+      used_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_cli_uses_ws ON cli_uses(workspace_id, used_at);
+
     CREATE TABLE IF NOT EXISTS workspace_repos (
       workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
       key TEXT NOT NULL,
