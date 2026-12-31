@@ -190,7 +190,7 @@ function sanitizeSlide(s) {
     metrics: Array.isArray(s?.metrics)
       ? s.metrics
           .map((m) => ({
-            value: String(m?.value || '').trim(),
+            value: String(m?.value ?? '').trim(),
             label: String(m?.label || '').trim(),
           }))
           .filter((m) => m.value || m.label)
