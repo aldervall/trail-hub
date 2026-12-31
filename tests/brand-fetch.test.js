@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -168,6 +168,51 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     );
     assert.ok(logo.pulled < 10, `read ${logo.pulled} chunks`);
     assert.equal(logo.cancelled, true);
+  });
+
+  it('rejects a web page served at an image URL and writes no file', async () => {
+    const uploadsDir = mkdtempSync(join(tempDir, 'logos-'));
+    const fetchImpl = async () =>
+      new Response('<!doctype html><title>App</title>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    await assert.rejects(
+      downloadLogoToUploads('https://spa.example/img/logo.png', uploadsDir, fetchImpl, {
+        lookup: async () => [{ address: '93.184.216.34' }],
+      }),
+      /web page/,
+    );
+    assert.deepEqual(readdirSync(uploadsDir), []);
+  });
+
+  it('uses the next logo candidate when the first one returns a web page', async () => {
+    const uploadsDir = mkdtempSync(join(tempDir, 'logos-'));
+    const fetched = [];
+    const fetchImpl = async (url) => {
+      fetched.push(String(url));
+      if (url === 'https://spa.example/favicon.webp') {
+        return new Response('webp', { headers: { 'Content-Type': 'image/webp' } });
+      }
+      return new Response(
+        '<title>App</title><link rel="icon" href="/favicon.webp" /><img class="logo" src="/img/logo.png" />',
+        { headers: { 'Content-Type': 'text/html' } },
+      );
+    };
+    const brand = await fetchBrandFromWebsite('https://spa.example/', uploadsDir, fetchImpl, {
+      lookup: async () => [{ address: '93.184.216.34' }],
+    });
+    assert.ok(fetched.includes('https://spa.example/img/logo.png'));
+    assert.match(brand.logo_url, /^\/uploads\/brand-.+\.webp$/);
+    assert.equal(readdirSync(uploadsDir).length, 1);
+  });
+
+  it('still saves a .png URL served as application/octet-stream', async () => {
+    const uploadsDir = mkdtempSync(join(tempDir, 'logos-'));
+    const fetchImpl = async () =>
+      new Response('png', { headers: { 'Content-Type': 'application/octet-stream' } });
+    const logoUrl = await downloadLogoToUploads('https://big.example/logo.png', uploadsDir, fetchImpl, {
+      lookup: async () => [{ address: '93.184.216.34' }],
+    });
+    assert.match(logoUrl, /^\/uploads\/brand-.+\.png$/);
+    assert.equal(readdirSync(uploadsDir).length, 1);
   });
 
   it('truncates large pages and stylesheets without reading them in full', async () => {

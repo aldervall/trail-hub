@@ -318,6 +318,8 @@ export async function downloadLogoToUploads(imageUrl, uploadsDir, fetchImpl = fe
     );
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    // Some sites answer unknown paths with their index page, so the extension in the URL proves nothing
+    if (contentType === 'text/html') throw new Error('Logo address returned a web page, not an image');
     let ext = MIME_TO_EXT[contentType];
     if (!ext) {
       const pathLower = u.pathname.toLowerCase();
