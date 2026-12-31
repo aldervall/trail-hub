@@ -188,6 +188,32 @@ describe('Brand auto-fetch & always-prepared presentation', () => {
     assert.ok(page.cancelled && css.cancelled);
   });
 
+  it('decodes numeric HTML entities, and each entity only once', async () => {
+    const fetched = [];
+    const fetchImpl = async (url) => {
+      fetched.push(String(url));
+      if (url === 'https://entities.example/') {
+        return new Response(
+          `<title>Acme &#8211; Outdoor&#x27;s</title>
+          <meta name="description" content="Use &amp;lt; and &#99999999; here" />
+          <img class="logo" src="/logo.php?id=1&#038;size=2" />`,
+          { headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+      if (url === 'https://entities.example/logo.php?id=1&size=2') {
+        return new Response('png', { headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const brand = await fetchBrandFromWebsite('https://entities.example/', tempDir, fetchImpl, {
+      lookup: async () => [{ address: '93.184.216.34' }],
+    });
+    assert.equal(brand.siteName, "Acme – Outdoor's");
+    assert.equal(brand.tagline, 'Use &lt; and &#99999999; here');
+    assert.ok(fetched.includes('https://entities.example/logo.php?id=1&size=2'));
+    assert.ok(brand.logo_url.endsWith('.png'));
+  });
+
   it('blocks loopback and metadata SSRF targets', async () => {
     const res = await fetch(`${baseUrl}/api/v1/workspaces/${wsSlug}/brand/fetch`, {
       method: 'POST',
