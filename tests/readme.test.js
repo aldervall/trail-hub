@@ -72,6 +72,16 @@ describe('README rules', () => {
     assert.match(readme, /prefers-color-scheme: dark/);
   });
 
+  it('measures the description as a whole line, inline code included', () => {
+    const described = (md) => assessReadme(md).checks.find((c) => c.id === 'description').ok;
+    assert.equal(described('# X\n\nRuns `npm` and `pip` audits.'), true);
+    assert.equal(described('# X\n\nRuns `x <name>` for you.'), true, 'a tag in inline code does not split the line');
+    const long = `Runs \`npm\` audits for every package you have, ${'and then some more '.repeat(6)}with \`pip\` too.`;
+    assert.ok(long.length > 120);
+    assert.equal(described(`# X\n\n${long}`), false);
+    assert.equal(described('# X\n\n```\nRuns all the audits for you.\n```'), false, 'a fenced block is not a description');
+  });
+
   it('finds a link with inline code in its label', () => {
     assert.deepEqual(linksOf('See [`a.js`](src/a.js)'), ['src/a.js']);
     assert.deepEqual(linksOf('See [`a` and `b`](src/a.js "Title") or [c](src/c.js)').sort(), ['src/a.js', 'src/c.js']);
@@ -142,6 +152,13 @@ describe('README rules', () => {
   it('counts a number as kept only when it stands on its own', () => {
     assert.ok(lostFacts('Listens on port 80.', 'Listens on port 8080.').includes('80'));
     assert.deepEqual(lostFacts('Listens on port 8080.', 'Listens on port `8080`.'), []);
+  });
+
+  it('accepts cd with a trailing slash, but only into a folder that exists', () => {
+    const facts = { repo: 'acme/widget', paths: new Set(PATHS), corpus: '', scripts: new Set() };
+    const cd = (dir) => unbackedFacts(['```bash', `cd ${dir}`, '```'].join('\n'), facts);
+    for (const dir of ['docs', 'docs/', 'widget', 'widget/']) assert.deepEqual(cd(dir), [], dir);
+    assert.deepEqual(cd('missing/'), ['cd missing/']);
   });
 
   it('never moves over a file that exists or outside docs/', () => {

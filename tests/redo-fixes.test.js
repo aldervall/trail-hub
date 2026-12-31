@@ -292,8 +292,11 @@ describe('fixes that got stuck, settled issues and releases', () => {
       const line = (body) => releaseNotes({ repo: REPO, web: 'w', last: '', tag: 'v1.0.0', fixes: [{ ref: 'issue#1', title: 'T', body, github_url: link('pull', 2) }] }).split('\n')[3];
       assert.equal(line('The issue is correct. The parser now skips empty rows. More.'), '  The parser now skips empty rows.');
       assert.equal(line('Confirmed: the menu stayed open. It now closes.'), '  The menu stayed open.');
+      assert.equal(line('Confirmed: the issue is correct. The parser now skips empty rows.'), '  The parser now skips empty rows.');
       assert.equal(line('Also matches compounds (e.g. "x-key") now. More.'), '  Also matches compounds (e.g. "x-key") now.');
       assert.equal(line('src/db.js 1.2 now closes the file.'), '  src/db.js 1.2 now closes the file.');
+      assert.equal(line('The issue is valid and the parser now skips empty rows.'), '  The issue is valid and the parser now skips empty rows.');
+      assert.equal(line('The issue is real and reproducible. The parser now skips empty rows.'), '  The parser now skips empty rows.');
       assert.equal(line('The issue is correct.'), '', 'better nothing than that');
     });
 

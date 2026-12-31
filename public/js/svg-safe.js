@@ -21,7 +21,7 @@ const escAttr = (s) => escText(s).replace(/"/g, '&quot;');
  * CSS may only point inside the drawing: no imports, outside files or escaped spellings of them.
  * The browser decodes character references after this check, so only the harmless basic ones pass.
  */
-const cssOk = (css) => !/\\|@import|expression\s*\(|image-set|&(?!(?:amp|lt|gt|quot|apos);)[#a-z]|url\s*\(\s*(?!["']?#)/i.test(css);
+const cssOk = (css) => !/\\|@import|expression\s*\(|image-set|&(?!(?:amp|lt|gt|quot|apos);)[#a-z]|url\s*\((?!\s*["']?#)/i.test(css);
 
 function attrOk(tag, name, value) {
   if (!/^[a-z_][\w:.-]*$/i.test(name) || /^on/i.test(name)) return false;
