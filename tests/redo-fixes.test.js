@@ -317,6 +317,10 @@ describe('fixes that got stuck, settled issues and releases', () => {
       assert.equal(line('The issue is valid and the parser now skips empty rows.'), '  The issue is valid and the parser now skips empty rows.');
       assert.equal(line('The issue is real and reproducible. The parser now skips empty rows.'), '  The parser now skips empty rows.');
       assert.equal(line('The issue is correct.'), '', 'better nothing than that');
+      assert.equal(line('Fixed. The parser now skips empty rows. More.'), '  Fixed. The parser now skips empty rows.', 'a short opener is not the whole note');
+      assert.equal(line('1. The parser now skips empty rows.'), '  1. The parser now skips empty rows.');
+      assert.equal(line('Confirmed: it broke. The parser now skips empty rows.'), '  It broke. The parser now skips empty rows.');
+      assert.equal(line('Fixed.'), '  Fixed.');
     });
 
     it('picks the tag', () => {
