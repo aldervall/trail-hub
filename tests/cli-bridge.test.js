@@ -1,8 +1,8 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import {
   checkBridgeExposure,
   createBridgeServer,
@@ -174,6 +174,41 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
       assert.equal(res.status, 200);
       assert.equal(lastCall.bin, `/mock/${route}`);
       assert.ok(lastCall.args.some((a) => a.endsWith(`[USER]\n${content}`)));
+    }
+  });
+
+  it('runs each CLI in its own temp directory and removes it afterwards', async () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'trail-fake-bin-'));
+    const fakeBin = join(binDir, 'fake-cli');
+    writeFileSync(fakeBin, '#!/bin/sh\npwd -P\n', { mode: 0o755 });
+    const realServer = createBridgeServer({
+      token: 'bridge-secret-123',
+      agyBin: fakeBin,
+      claudeBin: fakeBin,
+    });
+    await new Promise((resolve) => realServer.listen(0, '127.0.0.1', resolve));
+    try {
+      for (const route of ['agy', 'claude']) {
+        const res = await fetch(
+          `http://127.0.0.1:${realServer.address().port}/${route}/v1/chat/completions`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer bridge-secret-123',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+          },
+        );
+        assert.equal(res.status, 200);
+        const cwd = (await res.json()).choices[0].message.content;
+        assert.equal(dirname(cwd), realpathSync(tmpdir()));
+        assert.ok(basename(cwd).startsWith('trail-cli-'));
+        assert.equal(existsSync(cwd), false);
+      }
+    } finally {
+      await new Promise((resolve) => realServer.close(resolve));
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 
