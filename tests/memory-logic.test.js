@@ -214,6 +214,23 @@ describe('Trail-Code parity memory logic', () => {
     assert.equal(secretReason('Commit 418d9a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f fixed retries'), null);
   });
 
+  it('detects secrets assigned to quoted keys but allows placeholders and environment references', () => {
+    for (const text of [
+      '{"password": "hunter2hunter2"}',
+      "{'password': 'hunter2hunter2'}",
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+    for (const text of [
+      '{"api_key": "your_api_key"}',
+      "{'api_key': 'your_api_key'}",
+      '{"api_key": "${OPENAI_API_KEY}"}',
+      '{"api_key": process.env.OPENAI_API_KEY}',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+  });
+
   it('detects OpenAI keys but allows hyphenated words starting with sk-', () => {
     for (const text of [
       'Use sk-aB3dE6gH9jK2mN5pQ8sT1vW4 in prod',
