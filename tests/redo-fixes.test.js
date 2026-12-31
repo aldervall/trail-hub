@@ -294,6 +294,8 @@ describe('fixes that got stuck, settled issues and releases', () => {
       assert.equal(line('Confirmed: the menu stayed open. It now closes.'), '  The menu stayed open.');
       assert.equal(line('Also matches compounds (e.g. "x-key") now. More.'), '  Also matches compounds (e.g. "x-key") now.');
       assert.equal(line('src/db.js 1.2 now closes the file.'), '  src/db.js 1.2 now closes the file.');
+      assert.equal(line('The issue is valid and the parser now skips empty rows.'), '  The issue is valid and the parser now skips empty rows.');
+      assert.equal(line('The issue is real and reproducible. The parser now skips empty rows.'), '  The parser now skips empty rows.');
       assert.equal(line('The issue is correct.'), '', 'better nothing than that');
     });
 
