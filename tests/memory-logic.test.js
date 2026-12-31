@@ -15,7 +15,7 @@ import {
 import { openDatabase } from '../src/db.js';
 import { createUserWithStarterWorkspace } from '../src/auth.js';
 import { createLearning, listLearnings } from '../src/memory.js';
-import { rankLearningsSemantic } from '../src/embeddings.js';
+import { indexLearnings, rankLearningsSemantic } from '../src/embeddings.js';
 
 describe('semantic recall', () => {
   it('only ranks with vectors stored by the configured model', async () => {
@@ -50,21 +50,74 @@ describe('semantic recall', () => {
     const lexical = await rank(false);
     assert.ok(lexical.length >= 2);
     const lastId = lexical.at(-1);
-    const storeVector = (model) =>
+    const storeVector = (id, model, vector) =>
       db
         .prepare(
           `INSERT OR REPLACE INTO learning_embeddings (learning_id, workspace_id, model, content_hash, dim, vector_json, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(lastId, workspace.id, model, 'hash', 2, '[1,0]', new Date().toISOString());
+        .run(id, workspace.id, model, 'hash', 2, JSON.stringify(vector), new Date().toISOString());
 
     // A perfect match from another model must not move the learning
-    storeVector('old-model');
+    storeVector(lastId, 'old-model', [1, 0]);
     assert.deepEqual(await rank(true), lexical);
 
-    // The same vector from the configured model lifts it to the top
-    storeVector('new-model');
+    // The same vector from the configured model lifts it above an unrelated note
+    storeVector(lexical[0], 'new-model', [0, 1]);
+    storeVector(lastId, 'new-model', [1, 0]);
     assert.equal((await rank(true))[0], lastId);
+  });
+
+  it('keeps the lexical place of a personal note that has no vector', async () => {
+    const db = openDatabase(':memory:');
+    const { workspace, user } = createUserWithStarterWorkspace(db, {
+      username: 'a',
+      password: 'passw0rd-long-enough',
+      displayName: 'A',
+    });
+    const author = { id: user.id, display_name: 'A' };
+    const personalTitle = 'Cache entries expire after one hour';
+    const teamTitle = 'Image thumbnails use a separate cache';
+    createLearning(db, workspace.id, author, {
+      title: personalTitle,
+      body: 'Stale prices confused customers, so old entries are dropped hourly.',
+      scope: 'personal',
+      status: 'active',
+    });
+    createLearning(db, workspace.id, author, {
+      title: teamTitle,
+      body: 'Large pictures pushed other data out, so thumbnails live in their own store.',
+      status: 'active',
+    });
+    const query = 'cache entries';
+    const sent = [];
+    const fetchImpl = async (_url, opts) => {
+      const { input } = JSON.parse(opts.body);
+      sent.push(...input);
+      const data = input.map((text, index) => ({ index, embedding: text === query ? [1, 0] : [0.6, 0.8] }));
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const config = { ai: { embeddings: { enabled: true, baseUrl: 'http://embed.test/v1', model: 'personal-test-model' } } };
+    const items = listLearnings(db, workspace.id, { status: 'active', viewerUserId: user.id });
+    const rank = async () => {
+      const ranked = await rankLearningsSemantic(items, query, { db, config, workspaceId: workspace.id, fetchImpl });
+      return ranked.map((item) => item.title);
+    };
+
+    // No stored vectors at all: lexical order
+    assert.deepEqual(await rank(), [personalTitle, teamTitle]);
+
+    // Only the team note is sent to the embedder and gets a vector
+    const result = await indexLearnings(db, config, { workspaceId: workspace.id, fetchImpl });
+    assert.equal(result.indexed, 1);
+    assert.ok(sent.some((text) => text.includes(teamTitle)));
+    assert.ok(!sent.some((text) => text.includes(personalTitle)));
+
+    // The indexed note's average similarity must not lift it above the personal note
+    assert.deepEqual(await rank(), [personalTitle, teamTitle]);
   });
 });
 
