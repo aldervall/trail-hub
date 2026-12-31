@@ -154,4 +154,46 @@ describe('MCP workspace selection', () => {
     const list = await listWorkspaces('new-session-3');
     assert.equal(list.active_workspace.id, list.workspaces[0].id);
   });
+
+  it('use_skill and finish_skill only see personal skills of the caller', async () => {
+    const title = 'Prepare quarterly invoice export';
+    const call = (name, args) => callTool(name, { ...args, workspace: 'second' }, 'skill-session');
+    const savedResult = await call('save_learning', {
+      title,
+      body: '## When this applies\nExporting invoices at the end of a quarter.\n\n## Steps\n1. Run the export in src/invoices.js for the closed quarter.\n2. Compare the total with the ledger, because late credit notes are easy to miss.',
+      kind: 'skill',
+      scope: 'personal',
+    });
+    assert.ok(!savedResult.isError, savedResult.content[0].text);
+    const { saved } = JSON.parse(savedResult.content[0].text);
+    const row = () =>
+      app.db.prepare('SELECT scope, reuse_count FROM learnings WHERE id = ?').get(saved.id);
+    assert.equal(row().scope, 'personal');
+
+    // The owner can fetch their own personal skill.
+    const own = await call('use_skill', { name: title });
+    assert.ok(!own.isError, own.content[0].text);
+    assert.equal(JSON.parse(own.content[0].text).skill.id, saved.id);
+
+    // Give the skill to a teammate, so the caller is now another member.
+    app.db
+      .prepare(
+        "INSERT INTO users (id, username, display_name, password_hash, role, created_at) VALUES ('teammate-id', 'teammate', 'Teammate', 'unused', 'member', ?)",
+      )
+      .run(new Date().toISOString());
+    app.db.prepare("UPDATE learnings SET author_id = 'teammate-id' WHERE id = ?").run(saved.id);
+    const reuseBefore = row().reuse_count;
+
+    // Ask by id, because the error repeats the requested name.
+    const other = await call('use_skill', { name: saved.id });
+    assert.equal(other.isError, true);
+    assert.match(other.content[0].text, /not found/);
+    assert.ok(!other.content[0].text.includes(title));
+    assert.equal((await call('use_skill', { name: title })).isError, true);
+
+    // A partial name must not match, reveal or count the teammate's skill.
+    const finished = await call('finish_skill', { name: 'quarterly invoice' });
+    assert.equal(JSON.parse(finished.content[0].text).skill, 'quarterly invoice');
+    assert.equal(row().reuse_count, reuseBefore);
+  });
 });
