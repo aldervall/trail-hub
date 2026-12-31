@@ -16,7 +16,7 @@
  */
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
@@ -115,27 +115,33 @@ export function flattenMessagesToPrompt(messages = []) {
   return parts.join('\n\n');
 }
 
-function runCommand(bin, args, { timeoutMs, env }) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      bin,
-      args,
-      {
-        cwd: tmpdir(),
-        timeout: timeoutMs,
-        maxBuffer: 8 * 1024 * 1024,
-        env,
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const detail = (stderr || stdout || err.message || 'CLI execution failed').trim();
-          reject(new Error(detail.slice(0, 600)));
-          return;
-        }
-        resolve(String(stdout || '').trim());
-      },
-    );
-  });
+async function runCommand(bin, args, { timeoutMs, env }) {
+  // A fresh private directory: the CLIs load project files from their working directory.
+  const cwd = mkdtempSync(join(tmpdir(), 'trail-cli-'));
+  try {
+    return await new Promise((resolve, reject) => {
+      execFile(
+        bin,
+        args,
+        {
+          cwd,
+          timeout: timeoutMs,
+          maxBuffer: 8 * 1024 * 1024,
+          env,
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            const detail = (stderr || stdout || err.message || 'CLI execution failed').trim();
+            reject(new Error(detail.slice(0, 600)));
+            return;
+          }
+          resolve(String(stdout || '').trim());
+        },
+      );
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 /** Which quota bucket (as named by `/usage`) a model id draws from. */
