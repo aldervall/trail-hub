@@ -58,6 +58,19 @@ describe('SVG filter for slide diagrams', () => {
     }
   });
 
+  it('keeps links inside the drawing with spaces after url(', () => {
+    for (const fill of ['url( #g)', "url( '#g')", 'url( #g )']) {
+      const svg = `<svg><rect fill="${fill}"/></svg>`;
+      assert.equal(safeSvg(svg), svg);
+    }
+  });
+
+  it('drops outside links with or without spaces after url(', () => {
+    for (const fill of ['url( https://example.com/a)', 'url(https://example.com/a)']) {
+      assert.equal(safeSvg(`<svg><rect fill="${fill}"/></svg>`), '<svg><rect/></svg>', fill);
+    }
+  });
+
   it('drops every way to run script or reach outside the drawing', () => {
     const bad = [
       '<svg/onload=alert(1)><rect/></svg>',
