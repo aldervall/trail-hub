@@ -19,6 +19,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -52,6 +53,7 @@ public class MainActivity extends Activity {
     private TextView status;
     private Uri entry;
     private boolean pageFailed;
+    private boolean paused;
     private long lastBackPress;
 
     private final Runnable retry = new Runnable() {
@@ -162,7 +164,7 @@ public class MainActivity extends Activity {
 
     private void restartWatch() {
         handler.removeCallbacks(hung);
-        if (watch.isWaiting()) handler.postDelayed(hung, watch.waitMs());
+        if (!paused && watch.isWaiting()) handler.postDelayed(hung, watch.waitMs());
     }
 
     private int dp(int value) {
@@ -200,7 +202,7 @@ public class MainActivity extends Activity {
         status.setTextColor(SPLASH_SKY);
         overlay.setVisibility(View.VISIBLE);
         handler.removeCallbacks(retry);
-        handler.postDelayed(retry, RETRY_MS);
+        if (!paused) handler.postDelayed(retry, RETRY_MS); // onResume loads a failed page again
     }
 
     private class LiveMapOnlyClient extends WebViewClient {
@@ -248,6 +250,13 @@ public class MainActivity extends Activity {
         @SuppressWarnings("deprecation")
         public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) showOffline();
+        }
+
+        /** A WebView without its renderer is unusable: start over with a new one, or Android ends the app. */
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            recreate();
+            return true;
         }
     }
 
@@ -299,7 +308,12 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         web.onResume();
-        restartWatch();
+        paused = false;
+        if (pageFailed) {
+            load();
+        } else {
+            restartWatch();
+        }
     }
 
     @Override
@@ -307,7 +321,9 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             CookieManager.getInstance().flush();
         }
-        handler.removeCallbacks(hung); // the load stands still while another app is shown
+        paused = true; // no retry or hang timer runs while another app is shown
+        handler.removeCallbacks(retry);
+        handler.removeCallbacks(hung);
         web.onPause();
         super.onPause();
     }

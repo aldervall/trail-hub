@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/server.js';
 import { createLearning } from '../src/memory.js';
 import { foldProjectRepos, serializeWorkspace } from '../src/db.js';
+import { createDeck, deleteDeck, getDeck } from '../src/slides.js';
 
 describe('Trail Hub end-to-end', () => {
   let app;
@@ -332,6 +333,27 @@ describe('Trail Hub end-to-end', () => {
     assert.equal(visualHtml.res.status, 200);
     assert.ok(visualHtml.text.includes(mediaUpload.json.asset.url));
     assert.ok(visualHtml.text.includes('<rect width="100" height="40"/>'));
+  });
+
+  it('keeps a slide metric with the number 0 and drops metrics with no value and no label', () => {
+    const db = app.db;
+    const workspaceId = db.prepare('SELECT id FROM workspaces WHERE slug = ?').get(workspaceSlug).id;
+    const user = db.prepare('SELECT * FROM users LIMIT 1').get();
+    const deck = createDeck(db, workspaceId, user, {
+      title: 'Zero Metric Deck',
+      slides: [
+        {
+          layout: 'metrics',
+          title: 'Status',
+          metrics: [{ value: 0, label: 'Open incidents' }, { value: 0 }, { value: null }, {}],
+        },
+      ],
+    });
+    assert.deepEqual(getDeck(db, workspaceId, deck.id).slides[0].metrics, [
+      { value: '0', label: 'Open incidents' },
+      { value: '0', label: '' },
+    ]);
+    deleteDeck(db, workspaceId, deck.id, user);
   });
 
   it('serves Streamable HTTP MCP over /mcp and /v1/mcp with workspace switching and slide creation', async () => {

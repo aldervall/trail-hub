@@ -239,6 +239,51 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
   });
 
+  /** Tests a fake HTTP server whose tools/list replies come from listTools(params). */
+  async function testListing(name, listTools) {
+    const fetchImpl = async (_url, { body }) => {
+      const msg = JSON.parse(body);
+      const result = msg.method === 'tools/list' ? listTools(msg.params) : {};
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const own = createMcpPool(db, config, { fetchImpl });
+    const id = saveMcpServer(db, config, ws.id, admin, { name, transport: 'http', url: 'http://fake.test/mcp' });
+    try {
+      return await own.test(id);
+    } finally {
+      own.close();
+      db.prepare('DELETE FROM workspace_mcp_servers WHERE id = ?').run(id);
+    }
+  }
+
+  it('saves the tools from every tools/list page', async () => {
+    const seen = [];
+    const server = await testListing('two pages', (params) => {
+      seen.push(params);
+      return params.cursor === 'p2'
+        ? { tools: [{ name: 'second', annotations: { readOnlyHint: true } }] }
+        : { tools: [{ name: 'first', annotations: { readOnlyHint: true } }], nextCursor: 'p2' };
+    });
+    assert.equal(server.status, 'ok', server.last_error);
+    assert.deepEqual(server.tools.map((t) => t.name), ['first', 'second']);
+    assert.deepEqual(server.allowed_tools, ['first', 'second']);
+    assert.deepEqual(seen, [{}, { cursor: 'p2' }]);
+  });
+
+  it('stops when a server always returns a nextCursor', async () => {
+    let requests = 0;
+    const server = await testListing('endless pages', () => {
+      requests += 1;
+      // Ends the test with a clear failure if the page limit is ever lost.
+      return requests > 200 ? { tools: [] } : { tools: [{ name: 'again' }], nextCursor: 'more' };
+    });
+    assert.equal(requests, 50);
+    assert.equal(server.status, 'error');
+    assert.match(server.last_error, /more than 50 pages/);
+  });
+
   it('shares one stdio process between overlapping connects', async () => {
     const children = [];
     const spawnImpl = (...args) => {

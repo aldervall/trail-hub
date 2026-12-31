@@ -26,6 +26,7 @@ describe('Shared LLM endpoint (/api/llm/v1)', () => {
         runner: async (opts) => {
           calls.push(opts);
           if (opts.prompt === 'fail') throw new Error('You have hit your usage limit');
+          if (opts.prompt === 'fail generate') throw new Error('Failed to generate a response');
           return {
             result: 'plain answer',
             usage: { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 3 },
@@ -131,6 +132,12 @@ describe('Shared LLM endpoint (/api/llm/v1)', () => {
     const r = await chat({ messages: [{ role: 'user', content: 'fail' }] });
     assert.equal(r.status, 429);
     assert.match(r.json.error.message, /usage limit/);
+  });
+
+  it('reports an ordinary model failure as 502, even when it says "generate"', async () => {
+    const r = await chat({ messages: [{ role: 'user', content: 'fail generate' }] });
+    assert.equal(r.status, 502);
+    assert.equal(r.json.error.message, 'Failed to generate a response');
   });
 
   it('flattens multi-turn conversations and picks structured targets', () => {
