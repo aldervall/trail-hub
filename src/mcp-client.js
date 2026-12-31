@@ -20,6 +20,7 @@ const CALL_TIMEOUT_MS = 30_000;
 const IDLE_MS = 5 * 60_000;
 const MAX_STDIO = 4;
 const MAX_RESULT_CHARS = 3000;
+const MAX_TOOL_PAGES = 50;
 const CLIENT_INFO = { name: 'trail-hub-local-ai', version: '0.1.0' };
 
 const parse = (text, fallback) => {
@@ -317,8 +318,17 @@ export function createMcpPool(db, config, { fetchImpl = fetch, spawnImpl = spawn
     let conn = null;
     try {
       conn = await connect(row);
-      const result = await conn.request('tools/list', {});
-      const tools = (result?.tools || []).map((t) => ({
+      const listed = [];
+      let cursor;
+      let pages = 0;
+      do {
+        // A faulty server may return a cursor every time.
+        if (pages++ >= MAX_TOOL_PAGES) throw new Error(`MCP tools/list: more than ${MAX_TOOL_PAGES} pages`);
+        const result = await conn.request('tools/list', cursor ? { cursor } : {});
+        listed.push(...(result?.tools || []));
+        cursor = result?.nextCursor;
+      } while (cursor);
+      const tools = listed.map((t) => ({
         name: String(t.name),
         description: String(t.description || '').slice(0, 600),
         inputSchema: t.inputSchema || { type: 'object', properties: {} },
