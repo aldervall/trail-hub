@@ -227,10 +227,11 @@ export async function rankLearningsSemantic(
       .prepare(`SELECT learning_id, vector_json FROM learning_embeddings WHERE workspace_id = ? AND model = ? AND learning_id IN (${placeholders})`)
       .all(workspaceId, cfg.model, ...ids);
     const byId = new Map(rows.map((row) => [row.learning_id, row.vector_json]));
+    const similarities = new Map([...byId].map(([id, stored]) => [id, cosine(queryVector, JSON.parse(stored))]));
+    // Personal and not-yet-indexed notes have no vector: the average lets their lexical rank decide
+    const neutral = similarities.size ? [...similarities.values()].reduce((sum, s) => sum + s, 0) / similarities.size : 0;
     const blended = lexical.map((item, index) => {
-      const stored = byId.get(item.id);
-      const vector = stored ? JSON.parse(stored) : null;
-      const similarity = vector ? cosine(queryVector, vector) : 0;
+      const similarity = similarities.get(item.id) ?? neutral;
       const rankScore = 1 - index / lexical.length;
       return { item, score: rankScore * 0.4 + similarity * 0.6 + (item.always_follow ? 0.05 : 0) };
     });
