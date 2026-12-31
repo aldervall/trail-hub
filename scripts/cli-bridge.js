@@ -80,7 +80,7 @@ function readJson(req, maxBytes = 2 * 1024 * 1024) {
         const raw = Buffer.concat(chunks).toString('utf8').trim();
         resolve(raw ? JSON.parse(raw) : {});
       } catch {
-        reject(new Error('Invalid JSON'));
+        reject(Object.assign(new Error('Invalid JSON'), { status: 400 }));
       }
     });
     req.on('error', reject);
