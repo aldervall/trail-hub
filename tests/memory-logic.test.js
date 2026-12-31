@@ -205,6 +205,22 @@ describe('Trail-Code parity memory logic', () => {
     }
   });
 
+  it('detects secrets under quoted keys but allows placeholders there', () => {
+    for (const text of [
+      '{"DB_PASSWORD": "real_secret_value_123456"}',
+      "'api_key': 'real_secret_value_123456'",
+    ]) {
+      assert.ok(secretReason(text), text);
+    }
+    for (const text of [
+      '{"API_KEY": "${API_KEY}"}',
+      '{"API_KEY": "<your-key>"}',
+      '{"API_KEY": process.env.API_KEY}',
+    ]) {
+      assert.equal(secretReason(text), null, text);
+    }
+  });
+
   it('detects real secrets while allowing placeholders and git SHAs', () => {
     assert.ok(secretReason('Use sk-ant-api03-abcdefghijklmnopqrstuvwx in prod'));
     assert.ok(secretReason('Token: trl_HUVA81VT4XoLSaU8W5wUWmTT4bNNeNVB'));
