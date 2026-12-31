@@ -174,6 +174,40 @@ describe('Trail CLI API (/api/cli)', () => {
     assert.equal(rows()[0].status, 'archived');
   });
 
+  it('answers trail team in the shape the CLI prints, from synced learnings and reported uses', async () => {
+    const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
+    const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
+    const auth = { authorization: `Bearer ${token}` };
+    const repo = 'github.com/x/small-hours';
+    const team = async (q = `?days=7&repo=${encodeURIComponent(repo)}`) => (await call('GET', `/api/cli/team${q}`, null, auth)).json;
+    app.db.prepare('DELETE FROM learnings').run();
+
+    const empty = await team();
+    assert.deepEqual([empty.people, empty.sessions, empty.new_learnings, empty.reused], [0, 0, 0, 0]);
+    assert.deepEqual([empty.members, empty.overlaps], [[], []]);
+
+    const note = (name, author) => ({ path: `.trail/learnings/${name}.md`, title: name, body: 'Why.', hash: name, author, touches: ['src/a.js'] });
+    await call('PUT', '/api/cli/learnings', { repo: { key: repo, name: 'small-hours' }, learnings: [note('one', 'Ana'), note('two', 'Bo')] }, auth);
+    const use = { repo, kind: 'search', asker: 'Bo', session: 's1', file_count: 1, shown_paths: ['one'], shown_authors: ['Ana'], at: new Date().toISOString() };
+    const old = { ...use, session: 's0', at: new Date(Date.now() - 30 * 86400_000).toISOString() };
+    const events = [use, { ...use, kind: 'check' }, old, { ...use, repo: 'github.com/x/other' }, { ...use, at: 'never' }, null];
+    assert.equal((await call('POST', '/api/cli/activity', { events }, auth)).json.stored, 3);
+    // A batch sent again counts once.
+    assert.equal((await call('POST', '/api/cli/activity', { events }, auth)).json.stored, 0);
+
+    const t = await team();
+    assert.equal(t.workspace, 'Small Hours');
+    assert.equal(t.repo, 'small-hours');
+    assert.deepEqual([t.people, t.sessions, t.new_learnings, t.reused], [2, 1, 2, 1]);
+    assert.deepEqual(t.members, [
+      { name: 'Ana', learnings: 1, reused: 1, topics: ['a.js'] },
+      { name: 'Bo', learnings: 1, reused: 0, topics: ['a.js'] },
+    ]);
+    assert.deepEqual(t.overlaps, [{ kind: 'file', text: 'Ana and Bo have new learnings about src/a.js' }]);
+    assert.match(t.url, /#workspace=/);
+    assert.equal((await team('?days=60')).sessions, 2);
+  });
+
   it('lists CLI devices with kind and IP, and renames them', async () => {
     const code = (await call('POST', '/api/cli/web/login-codes', { workspace: slug }, { cookie })).json.code;
     const { token } = (await call('POST', '/api/cli/login-codes/claim', { code })).json;
