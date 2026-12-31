@@ -37,8 +37,9 @@ const gist = (text) => {
     const end = SENTENCE_END.exec(rest);
     const first = end ? rest.slice(0, end.index + 1) : rest;
     rest = rest.slice(first.length).trim();
-    if (VERDICT.test(first)) continue;
-    const said = first.replace(/^confirmed: */i, '').replace(/^\p{Ll}/u, (c) => (/^confirmed:/i.test(first) ? c.toUpperCase() : c));
+    const plain = first.replace(/^confirmed: */i, '');
+    if (VERDICT.test(plain)) continue;
+    const said = plain === first ? first : plain.replace(/^\p{Ll}/u, (c) => c.toUpperCase());
     return said.length > 240 ? `${said.slice(0, 239)}…` : said;
   }
   return '';
