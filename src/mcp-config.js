@@ -329,6 +329,7 @@ function unwrap(doc) {
     const entries = new Map();
     doc.forEach((item, index) => {
       const name = normalizeServerName(item?.name || `server-${index + 1}`);
+      if (entries.has(name)) throw new Error(`Duplicate MCP server name: ${name}`);
       entries.set(name, item);
     });
     return entries;
