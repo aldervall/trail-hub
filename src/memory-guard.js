@@ -45,7 +45,8 @@ const SECRET_RULES = [
   },
   {
     name: 'Hardcoded secret assignment',
-    re: /\b(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CLIENT_SECRET))\s*[:=]\s*["']?([^\s"'`;,]{10,})["']?/i,
+    // The key may be quoted, as in JSON, so a closing quote can come before the `:` or `=`.
+    re: /\b(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CLIENT_SECRET))["']?\s*[:=]\s*["']?([^\s"'`;,]{10,})["']?/i,
     checkCapture: 1,
   },
 ];
