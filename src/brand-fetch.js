@@ -27,14 +27,17 @@ function validateUrl(raw) {
   return u;
 }
 
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ' };
+
+/** Decodes each entity once, in a single pass, so `&amp;lt;` becomes `&lt;` and not `<`. */
 function decodeHtmlEntities(str) {
   return String(str || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ')
+    .replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|nbsp));/g, (match, dec, hex, name) => {
+      if (name) return NAMED_ENTITIES[name];
+      const code = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+      // String.fromCodePoint throws above 0x10FFFF
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    })
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -50,9 +53,10 @@ function parseAttrs(tag) {
 }
 
 function resolveAbsUrl(href, baseUrl) {
-  if (!href || href.startsWith('data:') || href.startsWith('javascript:')) return null;
+  const url = decodeHtmlEntities(href);
+  if (!url || url.startsWith('data:') || url.startsWith('javascript:')) return null;
   try {
-    return new URL(decodeHtmlEntities(href), baseUrl).toString();
+    return new URL(url, baseUrl).toString();
   } catch {
     return null;
   }
