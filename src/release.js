@@ -29,7 +29,7 @@ const bare = (title) => oneLine(title).replace(/^\[(?:trail|local) ai\]\s*/i, ''
 const quiet = (text) => text.replace(/@(?=[a-z\d])/gi, '@\u200b');
 const SENTENCE_END = /(?<!\b(?:e\.g|i\.e|etc|vs|t\.ex|bl\.a|d\.v\.s))[.!?](?=\s|$)/;
 // "The issue is correct." is the AI's answer to the issue; a reader of the notes wants to know what changed.
-const VERDICT = /^(?:confirmed|(?:the|this) (?:issue|bug|problem|report|finding)(?: described)? (?:is|was) (?:correct|right|real|valid|confirmed|accurate)(?: and [^.]{0,40})?)[.!]$/i;
+const VERDICT = /^(?:confirmed|(?:the|this) (?:issue|bug|problem|report|finding)(?: described)? (?:is|was) (?:correct|right|real|valid|confirmed|accurate)(?: and (?:correct|right|real|valid|confirmed|accurate|reproducible))?)[.!]$/i;
 /** The first sentence of a summary that says something, so the notes stay easy to scan. */
 const gist = (text) => {
   let rest = oneLine(text);
