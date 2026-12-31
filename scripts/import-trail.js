@@ -231,20 +231,26 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
         summary.skipped++;
         continue;
       }
-      const saved = createLearning(
-        db,
-        ws.id,
-        { id: admin.id, display_name: parsed.author || admin.display_name },
-        {
-          title: parsed.title,
-          body: parsed.body,
-          kind: parsed.kind,
-          repo: repo.repoName,
-          files: parsed.files,
-          tags: parsed.tags,
-          always_follow: parsed.always_follow,
-        },
-      );
+      let saved;
+      try {
+        saved = createLearning(
+          db,
+          ws.id,
+          { id: admin.id, display_name: parsed.author || admin.display_name },
+          {
+            title: parsed.title,
+            body: parsed.body,
+            kind: parsed.kind,
+            repo: repo.repoName,
+            files: parsed.files,
+            tags: parsed.tags,
+            always_follow: parsed.always_follow,
+          },
+        );
+      } catch (err) {
+        recordFailure(filePath, err, summary);
+        continue;
+      }
       // createLearning only saves active or held items, so set a retired status afterwards.
       if (parsed.status !== 'active') {
         db.prepare('UPDATE learnings SET status = ? WHERE id = ?').run(parsed.status, saved.id);
@@ -265,6 +271,12 @@ export function importIntoDatabase(db, discovered, { workspaceOverride = null } 
   return summary;
 }
 
+/** Records a file that could not be imported, so the import can go on without it. */
+function recordFailure(filePath, err, summary) {
+  summary.failed.push({ file: filePath, error: String(err?.message || err) });
+  console.error(`  ! skipped ${filePath}: ${err?.message || err}`);
+}
+
 /**
  * Reads and parses one learning file. A file that cannot be read (permissions,
  * a file removed mid-import) is recorded in `summary.failed` and skipped, so one
@@ -274,8 +286,7 @@ function readLearningFile(filePath, summary) {
   try {
     return parseTrailMarkdown(readFileSync(filePath, 'utf8'), basename(filePath));
   } catch (err) {
-    summary.failed.push({ file: filePath, error: String(err?.message || err) });
-    console.error(`  ! skipped ${filePath}: ${err?.message || err}`);
+    recordFailure(filePath, err, summary);
     return null;
   }
 }
@@ -330,15 +341,20 @@ export async function importViaHttp(baseUrl, token, discovered, { workspaceOverr
         summary.skipped++;
         continue;
       }
-      await api(`/api/v1/workspaces/${encodeURIComponent(ws.slug)}/learnings`, 'POST', {
-        title: parsed.title,
-        body: parsed.body,
-        kind: parsed.kind,
-        repo: repo.repoName,
-        files: parsed.files,
-        tags: parsed.tags,
-        always_follow: parsed.always_follow,
-      });
+      try {
+        await api(`/api/v1/workspaces/${encodeURIComponent(ws.slug)}/learnings`, 'POST', {
+          title: parsed.title,
+          body: parsed.body,
+          kind: parsed.kind,
+          repo: repo.repoName,
+          files: parsed.files,
+          tags: parsed.tags,
+          always_follow: parsed.always_follow,
+        });
+      } catch (err) {
+        recordFailure(filePath, err, summary);
+        continue;
+      }
       existingTitles.add(parsed.title.trim().toLowerCase());
       repoImported++;
       summary.imported++;
