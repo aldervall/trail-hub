@@ -326,7 +326,7 @@ function teamView(db, config, ws, { repo, days }) {
     overlaps: [...fileAuthors]
       .filter(([, names]) => names.size > 1)
       .slice(0, 5)
-      .map(([file, names]) => ({ kind: 'file', text: `${[...names].join(' and ')} have new learnings about ${file}` })),
+      .map(([file, names]) => ({ kind: 'file', text: `${[...names].sort().join(' and ')} have new learnings about ${file}` })),
     url: workspaceInfo(config, ws).url,
   };
 }

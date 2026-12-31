@@ -44,7 +44,10 @@ describe('fixes that got stuck, settled issues and releases', () => {
       getPullCommits: async (i, r, n) => gh.commits[n] || [bot()],
       getCheckRuns: async (i, r, sha) => ({ check_runs: [{ name: 'test', status: gh.ci[sha] === 'pending' ? 'in_progress' : 'completed', conclusion: gh.ci[sha] || 'success' }] }),
       getCombinedStatus: async () => ({ statuses: [] }),
-      compare: async () => ({ behind_by: gh.behind, commits: gh.log, total_commits: gh.log.length }),
+      compare: async () => {
+        if (gh.compareFails) throw gh.compareFails;
+        return { behind_by: gh.behind, commits: gh.log, total_commits: gh.log.length };
+      },
       updateBranch: async (i, r, n, sha) => {
         if (gh.updateFails) throw gh.updateFails;
         gh.updates.push([n, sha]);
@@ -286,6 +289,22 @@ describe('fixes that got stuck, settled issues and releases', () => {
       gh.log = [commit('Fix it'), commit('Merge pull request #101 from acme/x', [1, 2])];
       await pass();
       assert.match(gh.releases[0].body, /Problem 1/);
+    });
+
+    it('releases when the last tag is from before the history was rewritten', async () => {
+      merged(1, 30);
+      gh.compareFails = Object.assign(error(404, 'x'), { reason: 'No common ancestor between v1.2.0 and mainsha1.' });
+      await pass();
+      assert.equal(gh.releases[0].tag, 'v1.2.9');
+      assert.match(gh.releases[0].body, /Problem 1/);
+      assert.doesNotMatch(gh.releases[0].body, /All changes/, 'GitHub cannot show that comparison');
+    });
+
+    it('does not release when the comparison fails for another reason', async () => {
+      merged(1, 30);
+      gh.compareFails = Object.assign(error(404, 'gone'), { reason: 'Not Found' });
+      assert.deepEqual((await reviewer.runTask(ws, 'merge', REPO)).errors, ['release: gone']);
+      assert.equal(gh.releases.length, 0);
     });
 
     it('says what changed, not that the issue was right', () => {
