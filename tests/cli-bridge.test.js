@@ -122,6 +122,53 @@ describe('Trail CLI Bridge (Antigravity agy & Claude Code)', () => {
     assert.equal(h.status, 200);
   });
 
+  it('answers 400 to a body that is not valid JSON, without running a CLI', async () => {
+    lastCall = null;
+    const res = await fetch(`${baseUrl}/agy/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer bridge-secret-123',
+        'Content-Type': 'application/json',
+      },
+      body: '{bad',
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.error.message, 'Invalid JSON');
+    assert.equal(lastCall, null);
+  });
+
+  it('answers 502 when the CLI run fails', async () => {
+    const failing = createBridgeServer({
+      token: 'bridge-secret-123',
+      agyBin: '/mock/agy',
+      claudeBin: '/mock/claude',
+      defaultAgyModel: 'gemini-4-neon-medium',
+      runner: async () => {
+        throw new Error('CLI crashed');
+      },
+    });
+    await new Promise((resolve) => failing.listen(0, '127.0.0.1', resolve));
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${failing.address().port}/agy/v1/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer bridge-secret-123',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+        },
+      );
+      assert.equal(res.status, 502);
+      const data = await res.json();
+      assert.equal(data.error.message, 'CLI crashed');
+    } finally {
+      await new Promise((resolve) => failing.close(resolve));
+    }
+  });
+
   it('routes /claude/v1/chat/completions to claude -p', async () => {
     const res = await fetch(`${baseUrl}/claude/v1/chat/completions`, {
       method: 'POST',
