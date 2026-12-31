@@ -2489,7 +2489,13 @@ export function createGitHubReviewer(
     if (ci === 'pending') releaseAfter.delete(repo);
     if (ci === 'pending' || ci === 'failed') return '';
     const last = latestTag((await client.listTags(inst, repo)).map((t) => t.name));
-    const since = last ? await client.compare(inst, repo, last, head) : null;
+    // A tag from before the repo's history was rewritten can't be compared: it still sets the number, not the notes.
+    const since = last
+      ? await client.compare(inst, repo, last, head).catch((err) => {
+          if (err.status === 404 && /no common ancestor/i.test(err.reason || '')) return null;
+          throw err;
+        })
+      : null;
     const done = (tag) => rows.forEach((row) => noteExtra(row, { release: tag }));
     const commits = (since?.commits || []).map((c) => ({ title: String(c.commit?.message || '').split('\n')[0], login: c.author?.login || '', merge: (c.parents || []).length > 1 }));
     // A fix that is in the last tag already went out with it.
@@ -2506,7 +2512,7 @@ export function createGitHubReviewer(
       if (file) versions.push(readVersion(path, file.text));
     }
     const tag = releaseTag(versions, last);
-    const body = releaseNotes({ repo, web: gh.webUrl || 'https://github.com', last, tag, fixes, commits, header: HEADER });
+    const body = releaseNotes({ repo, web: gh.webUrl || 'https://github.com', last: since ? last : '', tag, fixes, commits, header: HEADER });
     const release = await createOnce(
       () => client.createRelease(inst, repo, { tag, sha: head, name: tag, body }),
       () => client.findRelease(inst, repo, tag),
