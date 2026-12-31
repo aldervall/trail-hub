@@ -295,6 +295,10 @@ describe('fixes that got stuck, settled issues and releases', () => {
       assert.equal(line('Also matches compounds (e.g. "x-key") now. More.'), '  Also matches compounds (e.g. "x-key") now.');
       assert.equal(line('src/db.js 1.2 now closes the file.'), '  src/db.js 1.2 now closes the file.');
       assert.equal(line('The issue is correct.'), '', 'better nothing than that');
+      assert.equal(line('Fixed. The parser now skips empty rows. More.'), '  Fixed. The parser now skips empty rows.', 'a short opener is not the whole note');
+      assert.equal(line('1. The parser now skips empty rows.'), '  1. The parser now skips empty rows.');
+      assert.equal(line('Confirmed. The parser now skips empty rows.'), '  The parser now skips empty rows.');
+      assert.equal(line('Fixed.'), '  Fixed.');
     });
 
     it('picks the tag', () => {
