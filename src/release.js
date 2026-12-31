@@ -30,14 +30,22 @@ const quiet = (text) => text.replace(/@(?=[a-z\d])/gi, '@\u200b');
 const SENTENCE_END = /(?<!\b(?:e\.g|i\.e|etc|vs|t\.ex|bl\.a|d\.v\.s))[.!?](?=\s|$)/;
 // "The issue is correct." is the AI's answer to the issue; a reader of the notes wants to know what changed.
 const VERDICT = /^(?:confirmed|(?:the|this) (?:issue|bug|problem|report|finding)(?: described)? (?:is|was) (?:correct|right|real|valid|confirmed|accurate)(?: and [^.]{0,40})?)[.!]$/i;
+const MIN_GIST = 20; // a shorter opener ("Fixed.", "1.") says too little alone
+/** The text up to the first sentence end after `from`, or all of it. */
+const sentenceFrom = (text, from) => {
+  const end = SENTENCE_END.exec(text.slice(from));
+  return end ? text.slice(0, from + end.index + 1) : text;
+};
 /** The first sentence of a summary that says something, so the notes stay easy to scan. */
 const gist = (text) => {
   let rest = oneLine(text);
   while (rest) {
-    const end = SENTENCE_END.exec(rest);
-    const first = end ? rest.slice(0, end.index + 1) : rest;
-    rest = rest.slice(first.length).trim();
-    if (VERDICT.test(first)) continue;
+    let first = sentenceFrom(rest, 0);
+    if (VERDICT.test(first)) {
+      rest = rest.slice(first.length).trim();
+      continue;
+    }
+    while (first.length < MIN_GIST && first.length < rest.length) first = sentenceFrom(rest, first.length);
     const said = first.replace(/^confirmed: */i, '').replace(/^\p{Ll}/u, (c) => (/^confirmed:/i.test(first) ? c.toUpperCase() : c));
     return said.length > 240 ? `${said.slice(0, 239)}…` : said;
   }
