@@ -9,6 +9,7 @@ import { listLearnings } from '../src/memory.js';
 import {
   discoverTrailRepos,
   importIntoDatabase,
+  importViaHttp,
   parseTrailMarkdown,
 } from '../scripts/import-trail.js';
 
@@ -136,6 +137,80 @@ Always return new state objects.`;
       assert.equal(secondRun.skipped, 3);
       db.close();
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('records a learning rejected by the save gate and imports the rest', () => {
+    const root = mkdtempSync(join(tmpdir(), 'trail-import-test-'));
+    try {
+      const dir = join(root, 'epsilon-app', '.trail', 'learnings');
+      mkdirSync(dir, { recursive: true });
+      // Built at runtime so no token-like text is stored in the repo.
+      const fakeToken = `ghp_${'a1B2c3D4e5F6'.repeat(3)}`;
+      writeFileSync(
+        join(dir, '2026-11-01-first.md'),
+        '---\ntitle: "Cache database queries"\n---\n\nStore results for one minute.',
+      );
+      writeFileSync(
+        join(dir, '2026-11-02-rejected.md'),
+        `---\ntitle: "Deploy access"\n---\n\nSign in with ${fakeToken} before deploying.`,
+      );
+      writeFileSync(
+        join(dir, '2026-11-03-last.md'),
+        '---\ntitle: "Weekly newsletter wording"\n---\n\nGreet subscribers by first name.',
+      );
+      const db = openDatabase(':memory:');
+      createUserWithStarterWorkspace(db, { username: 'nial', password: 'password123', displayName: 'Niklas' });
+
+      const run = importIntoDatabase(db, discoverTrailRepos([root]));
+      assert.equal(run.imported, 2);
+      assert.equal(run.failed.length, 1);
+      assert.match(run.failed[0].file, /2026-11-02-rejected\.md$/);
+      assert.ok(run.failed[0].error);
+
+      const ws = db.prepare("SELECT id FROM workspaces WHERE slug = 'epsilon-app'").get();
+      assert.deepEqual(
+        listLearnings(db, ws.id, { status: 'all' }).map((l) => l.title).sort(),
+        ['Cache database queries', 'Weekly newsletter wording'],
+      );
+      db.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('continues the HTTP import after one learning is rejected by the server', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'trail-import-test-'));
+    const realFetch = globalThis.fetch;
+    try {
+      const dir = join(root, 'zeta-app', '.trail', 'learnings');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, '2026-11-01-first.md'), '---\ntitle: "First"\n---\n\nOne.');
+      writeFileSync(join(dir, '2026-11-02-rejected.md'), '---\ntitle: "Rejected"\n---\n\nTwo.');
+      writeFileSync(join(dir, '2026-11-03-last.md'), '---\ntitle: "Last"\n---\n\nThree.');
+
+      const posted = [];
+      const reply = (status, data) => ({ ok: status < 400, status, json: async () => data });
+      globalThis.fetch = async (url, { method, body }) => {
+        if (method === 'POST') {
+          const { title } = JSON.parse(body);
+          posted.push(title);
+          return title === 'Rejected' ? reply(400, { error: 'Not saved' }) : reply(201, {});
+        }
+        return String(url).endsWith('/api/v1/workspaces')
+          ? reply(200, { workspaces: [{ slug: 'zeta-app' }] })
+          : reply(200, { learnings: [] });
+      };
+
+      const run = await importViaHttp('http://trail.test', 'test-token', discoverTrailRepos([root]));
+      assert.deepEqual(posted, ['First', 'Rejected', 'Last']);
+      assert.equal(run.imported, 2);
+      assert.equal(run.failed.length, 1);
+      assert.match(run.failed[0].file, /2026-11-02-rejected\.md$/);
+      assert.match(run.failed[0].error, /Not saved/);
+    } finally {
+      globalThis.fetch = realFetch;
       rmSync(root, { recursive: true, force: true });
     }
   });
