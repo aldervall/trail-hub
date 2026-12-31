@@ -363,8 +363,10 @@ export function parseMcpConfig(text, { name: nameOverride = '', index = null } =
   if (typeof source !== 'string') {
     doc = source;
   } else {
-    const isToml = source.includes('[mcp_servers.') && !source.trimStart().startsWith('{');
-    const looksJson = source.startsWith('{') || (source.startsWith('[') && !isToml);
+    // Detect on the stripped text: a JSONC config may start with a comment.
+    const json = jsoncToJson(source).trimStart();
+    const isToml = source.includes('[mcp_servers.') && !json.startsWith('{');
+    const looksJson = json.startsWith('{') || (json.startsWith('[') && !isToml);
     if (/^https?:\/\//i.test(source) || (!looksJson && !isToml)) {
       doc = source;
     } else if (isToml) {
@@ -372,7 +374,7 @@ export function parseMcpConfig(text, { name: nameOverride = '', index = null } =
       if (!doc) throw new Error('No [mcp_servers.<name>] tables found in the TOML config');
     } else {
       try {
-        doc = JSON.parse(jsoncToJson(source));
+        doc = JSON.parse(json);
       } catch (err) {
         throw new Error(`Invalid JSON MCP config: ${err.message}`);
       }
