@@ -105,6 +105,17 @@ http_headers = { "X-Channel" = "#general" } # note
     assert.deepEqual(entries[1].headers, { 'X-Channel': '#general' });
   });
 
+  it('parses a JSONC config that starts with a comment', () => {
+    const config = '{ "mcpServers": { "docs": { "url": "https://mcp.example.com/mcp" } } }';
+    for (const comment of ['// team servers', '/* team\n servers */']) {
+      const { entries } = parseMcpConfig(`${comment}\n${config}`);
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].name, 'docs');
+      assert.equal(entries[0].transport, 'http');
+      assert.equal(entries[0].url, 'https://mcp.example.com/mcp');
+    }
+  });
+
   it('strips trailing commas that are followed by comments', () => {
     const line = parseMcpConfig('{"mcpServers":{"a":{"command":"npx", // launcher\n}}}');
     assert.deepEqual(line.entries[0].command, ['npx']);
