@@ -72,6 +72,16 @@ describe('README rules', () => {
     assert.match(readme, /prefers-color-scheme: dark/);
   });
 
+  it('measures the description as a whole line, inline code included', () => {
+    const described = (md) => assessReadme(md).checks.find((c) => c.id === 'description').ok;
+    assert.equal(described('# X\n\nRuns `npm` and `pip` audits.'), true);
+    assert.equal(described('# X\n\nRuns `x <name>` for you.'), true, 'a tag in inline code does not split the line');
+    const long = `Runs \`npm\` audits for every package you have, ${'and then some more '.repeat(6)}with \`pip\` too.`;
+    assert.ok(long.length > 120);
+    assert.equal(described(`# X\n\n${long}`), false);
+    assert.equal(described('# X\n\n```\nRuns all the audits for you.\n```'), false, 'a fenced block is not a description');
+  });
+
   it('finds a link with inline code in its label', () => {
     assert.deepEqual(linksOf('See [`a.js`](src/a.js)'), ['src/a.js']);
     assert.deepEqual(linksOf('See [`a` and `b`](src/a.js "Title") or [c](src/c.js)').sort(), ['src/a.js', 'src/c.js']);
